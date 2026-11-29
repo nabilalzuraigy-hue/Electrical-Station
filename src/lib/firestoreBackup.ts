@@ -21,6 +21,7 @@ import {
   normalizeCodeForHash,
   OperationType,
 } from './firebase';
+import { reconcileSubscribersWithActivity } from './reconcileStation';
 import type {
   AccessCodeRecord,
   CollectorLocationRecord,
@@ -905,6 +906,39 @@ function timestampToIso(val: unknown): string {
   return new Date().toISOString();
 }
 
+function resolveFirestoreCollectorUid(raw: string): string {
+  const trimmed = (raw || 'collector').trim();
+  if (/^[a-zA-Z0-9-]+$/.test(trimmed)) {
+    const upper = normalizeCodeForHash(trimmed);
+    if (upper.length >= 4) return upper;
+  }
+  return sanitizeVaultDocId(trimmed || 'collector');
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
+  return code === 'permission-denied' || msg.includes('permission-denied') || msg.includes('insufficient permissions');
+}
+
+async function doesStationSubDocExistInServer(
+  stationId: string,
+  subName: 'readings' | 'receipts' | 'alerts',
+  docId: string,
+): Promise<boolean> {
+  try {
+    const snap = await getDocsFromServer(
+      collection(db, 'stations', sanitizeVaultDocId(stationId), subName),
+    );
+    return snap.docs.some((d) => d.id === docId);
+  } catch {
+    return false;
+  }
+}
+
 export async function saveCollectorReadingTextToFirestore(params: {
   stationId: string;
   reading: MeterReading;
@@ -913,15 +947,20 @@ export async function saveCollectorReadingTextToFirestore(params: {
     return false;
   }
 
+  const { reading, stationId } = params;
+  const safeStationId = sanitizeVaultDocId(stationId);
+  const safeDocId = sanitizeVaultDocId(reading.id);
+
   try {
-    const { reading, stationId } = params;
     const recordedDate = new Date(reading.recordedAt);
     const recordedAtTs = Timestamp.fromDate(
       Number.isNaN(recordedDate.getTime()) ? new Date() : recordedDate,
     );
-    const collectorUid = sanitizeVaultDocId(
-      reading.collectorUid || 'collector',
-    );
+    const collectorUid = resolveFirestoreCollectorUid(reading.collectorUid || 'collector');
+    const rawMeter = (reading.meterNumber || '00').trim();
+    const safeMeter = rawMeter.length >= 2 ? rawMeter.slice(0, 40) : rawMeter.padStart(2, '0');
+    const rawSubName = (reading.subscriberName || 'مشترك').trim();
+    const safeSubName = rawSubName.length >= 2 ? rawSubName.slice(0, 120) : rawSubName.padEnd(2, '.');
     const aiStatus =
       reading.aiVerificationStatus === 'matched' ||
       reading.aiVerificationStatus === 'mismatch' ||
@@ -931,8 +970,8 @@ export async function saveCollectorReadingTextToFirestore(params: {
 
     const payload: Record<string, unknown> = {
       subscriberId: sanitizeVaultDocId(reading.subscriberId),
-      meterNumber: (reading.meterNumber || '00').slice(0, 40),
-      subscriberName: (reading.subscriberName || 'مشترك').slice(0, 120),
+      meterNumber: safeMeter,
+      subscriberName: safeSubName,
       previousReading: Math.max(0, Number(reading.previousReading) || 0),
       currentReading: Math.max(0, Number(reading.currentReading) || 0),
       consumptionKwh: Math.max(0, Number(reading.consumptionKwh) || 0),
@@ -961,9 +1000,12 @@ export async function saveCollectorReadingTextToFirestore(params: {
       payload.aiVerificationReason = reading.aiVerificationReason.slice(0, 300);
     }
 
-    await setDoc(doc(db, 'stations', stationId, 'readings', sanitizeVaultDocId(reading.id)), payload);
+    await setDoc(doc(db, 'stations', safeStationId, 'readings', safeDocId), payload);
     return true;
-  } catch {
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      return await doesStationSubDocExistInServer(safeStationId, 'readings', safeDocId);
+    }
     return false;
   }
 }
@@ -977,23 +1019,22 @@ export async function saveCollectorReceiptTextToFirestore(params: {
   }
   if (!(Number(params.receipt.amountPaidYer) > 0)) return false;
 
+  const { receipt, stationId } = params;
+  const safeStationId = sanitizeVaultDocId(stationId);
+  const safeDocId = sanitizeVaultDocId(receipt.id);
+
   try {
-    const { receipt, stationId } = params;
     const paidDate = new Date(receipt.paidAt);
     const paidAtTs = Timestamp.fromDate(
       Number.isNaN(paidDate.getTime()) ? new Date() : paidDate,
     );
-    const rawCollectorUid = (receipt.collectorUid || 'collector').trim();
-    const normalizedCollectorUid = /^[a-zA-Z0-9-]+$/.test(rawCollectorUid) && rawCollectorUid.includes('-')
-      ? rawCollectorUid.toUpperCase()
-      : rawCollectorUid;
-    const collectorUid = sanitizeVaultDocId(normalizedCollectorUid);
+    const collectorUid = resolveFirestoreCollectorUid(receipt.collectorUid || 'collector');
     const rawMeter = (receipt.meterNumber || '00').trim();
     const safeMeter = rawMeter.length >= 2 ? rawMeter.slice(0, 40) : rawMeter.padStart(2, '0');
     const rawSubName = (receipt.subscriberName || 'مشترك').trim();
     const safeSubName = rawSubName.length >= 2 ? rawSubName.slice(0, 120) : rawSubName.padEnd(2, '.');
 
-    await setDoc(doc(db, 'stations', stationId, 'receipts', sanitizeVaultDocId(receipt.id)), {
+    await setDoc(doc(db, 'stations', safeStationId, 'receipts', safeDocId), {
       subscriberId: sanitizeVaultDocId(receipt.subscriberId),
       meterNumber: safeMeter,
       subscriberName: safeSubName,
@@ -1006,7 +1047,10 @@ export async function saveCollectorReceiptTextToFirestore(params: {
       createdAt: serverTimestamp(),
     });
     return true;
-  } catch {
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      return await doesStationSubDocExistInServer(safeStationId, 'receipts', safeDocId);
+    }
     return false;
   }
 }
@@ -1022,8 +1066,11 @@ export async function saveCollectorAlertTextToFirestore(params: {
     return true;
   }
 
+  const { alert, stationId } = params;
+  const safeStationId = sanitizeVaultDocId(stationId);
+  const safeDocId = sanitizeVaultDocId(alert.id);
+
   try {
-    const { alert, stationId } = params;
     const msg =
       alert.alertType === 'lower_reading'
         ? `قراءة أقل من السابقة (${alert.editedReading} مقابل ${alert.previousReading})`
@@ -1031,11 +1078,16 @@ export async function saveCollectorAlertTextToFirestore(params: {
           ? `استهلاك مرتفع (${alert.consumptionKwh ?? 0} ك.و.س مقابل متوسط ${alert.avg3MonthsKwh ?? 0})`
           : alert.aiVerificationReason || 'عدم تطابق قراءة العداد مع الصورة';
 
+    const rawMeter = (alert.meterNumber || '00').trim();
+    const safeMeter = rawMeter.length >= 2 ? rawMeter.slice(0, 40) : rawMeter.padStart(2, '0');
+    const rawSubName = (alert.subscriberName || 'مشترك').trim();
+    const safeSubName = rawSubName.length >= 2 ? rawSubName.slice(0, 120) : rawSubName.padEnd(2, '.');
+
     const payload: Record<string, unknown> = {
-      stationId: sanitizeVaultDocId(stationId),
+      stationId: safeStationId,
       subscriberId: sanitizeVaultDocId(alert.subscriberId),
-      meterNumber: (alert.meterNumber || '00').slice(0, 40),
-      subscriberName: (alert.subscriberName || 'مشترك').slice(0, 120),
+      meterNumber: safeMeter,
+      subscriberName: safeSubName,
       collectorName: (alert.collectorName || 'المحصّل').slice(0, 120),
       alertType:
         alert.alertType === 'photo_mismatch' ||
@@ -1045,14 +1097,14 @@ export async function saveCollectorAlertTextToFirestore(params: {
           : 'lower_reading',
       editedReading: Number(alert.editedReading) || 0,
       hasLocalPhoto: true,
-      message: msg.slice(0, 500),
+      message: msg.length >= 2 ? msg.slice(0, 500) : 'تنبيه قراءة',
       severity: alert.severity === 'critical' ? 'critical' : 'warning',
       resolved: alert.status !== 'pending',
       createdAt: serverTimestamp(),
     };
 
     if (alert.collectorCode) {
-      payload.collectorCode = sanitizeVaultDocId(alert.collectorCode).slice(0, 60);
+      payload.collectorCode = resolveFirestoreCollectorUid(alert.collectorCode).slice(0, 60);
     }
     if (typeof alert.aiDetectedReading === 'number' && Number.isFinite(alert.aiDetectedReading)) {
       payload.aiDetectedReading = alert.aiDetectedReading;
@@ -1065,9 +1117,12 @@ export async function saveCollectorAlertTextToFirestore(params: {
       payload.aiVerificationReason = alert.aiVerificationReason.slice(0, 300);
     }
 
-    await setDoc(doc(db, 'stations', stationId, 'alerts', sanitizeVaultDocId(alert.id)), payload);
+    await setDoc(doc(db, 'stations', safeStationId, 'alerts', safeDocId), payload);
     return true;
-  } catch {
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      return await doesStationSubDocExistInServer(safeStationId, 'alerts', safeDocId);
+    }
     return false;
   }
 }
@@ -1273,4 +1328,87 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
 
   return { readings, receipts, alerts, collectorLocations };
 }
+
+export async function mergeCloudActivityIntoAdminBackup(
+  backup: AdminStoreBackupPayload,
+): Promise<AdminStoreBackupPayload> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return backup;
+  }
+
+  const stationIds = Object.keys(backup.stations ?? {});
+  if (stationIds.length === 0) return backup;
+
+  const nextStationData: Record<string, unknown> = { ...(backup.stationData ?? {}) };
+
+  await Promise.all(
+    stationIds.map(async (stationId) => {
+      try {
+        const activity = await loadStationCloudActivityFromFirestore(stationId);
+        const rawBucket = stripPhotosFromStationBucket(nextStationData[stationId] ?? {});
+        const readingsMap: Record<string, MeterReading> = { ...(rawBucket.readings ?? {}) };
+        for (const r of activity.readings) {
+          if (!readingsMap[r.id]) {
+            readingsMap[r.id] = { ...r, syncStatus: 'synced' };
+          }
+        }
+
+        const receiptsMap: Record<string, PaymentReceipt> = { ...(rawBucket.receipts ?? {}) };
+        for (const rc of activity.receipts) {
+          if (!receiptsMap[rc.id]) {
+            receiptsMap[rc.id] = { ...rc, syncStatus: 'synced' };
+          }
+        }
+
+        const alertsMap: Record<string, ManagerAlert> = { ...(rawBucket.alerts ?? {}) };
+        for (const al of activity.alerts) {
+          const existing = alertsMap[al.id];
+          if (!existing) {
+            alertsMap[al.id] = { ...al, syncStatus: 'synced' };
+          } else if (existing.status === 'pending' && al.status !== 'pending') {
+            alertsMap[al.id] = { ...existing, ...al, syncStatus: 'synced' };
+          }
+        }
+
+        const locsMap: Record<string, CollectorLocationRecord> = {
+          ...(rawBucket.collectorLocations ?? {}),
+        };
+        for (const loc of activity.collectorLocations) {
+          const cur = locsMap[loc.collectorCode];
+          if (!cur || String(loc.updatedAt).localeCompare(String(cur.updatedAt)) >= 0) {
+            locsMap[loc.collectorCode] = loc;
+          }
+        }
+
+        const subsList = Object.values(rawBucket.subscribers ?? {});
+        const reconciledSubs = reconcileSubscribersWithActivity(
+          subsList,
+          Object.values(readingsMap),
+          Object.values(receiptsMap),
+        );
+        const subscribersMap: Record<string, Subscriber> = {};
+        for (const s of reconciledSubs) {
+          subscribersMap[s.id] = s;
+        }
+
+        nextStationData[stationId] = {
+          ...rawBucket,
+          subscribers: subscribersMap,
+          readings: readingsMap,
+          receipts: receiptsMap,
+          alerts: alertsMap,
+          collectorLocations: locsMap,
+        };
+      } catch {
+        // Keep original station bucket if Firestore subcollection fetch fails
+      }
+    }),
+  );
+
+  return {
+    ...backup,
+    stationData: nextStationData,
+  };
+}
+
 

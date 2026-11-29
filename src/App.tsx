@@ -24,11 +24,13 @@ import {
 } from './lib/devicePinAuth';
 import {
   loadAdminStoreFromFirestore,
+  mergeCloudActivityIntoAdminBackup,
   saveAdminStoreToFirestore,
 } from './lib/firestoreBackup';
 import {
   fetchCloudAutoBackup,
   loginAdminWithGoogle,
+  refreshStationState,
   restoreCloudAutoBackup,
   saveStationLocalState,
   syncStationPendingBatches,
@@ -74,9 +76,12 @@ function StationWorkspace() {
       ]);
 
       if (cloudSnap && (cloudSnap.stationCount > 0 || cloudSnap.codeCount > 0)) {
+        const enrichedCloud = await mergeCloudActivityIntoAdminBackup(
+          cloudSnap.backup,
+        );
         await restoreCloudAutoBackup({
           adminToken,
-          backup: cloudSnap.backup,
+          backup: enrichedCloud,
           mode: 'merge',
         });
       }
@@ -86,7 +91,13 @@ function StationWorkspace() {
         : serverSnapshot;
 
       if (mergedServer.hasData) {
-        await saveAdminStoreToFirestore(mergedServer);
+        const enrichedMerged = await mergeCloudActivityIntoAdminBackup(mergedServer);
+        await restoreCloudAutoBackup({
+          adminToken,
+          backup: enrichedMerged,
+          mode: 'merge',
+        }).catch(() => null);
+        await saveAdminStoreToFirestore(enrichedMerged);
       }
     } catch {
       // Non-blocking automatic sync
@@ -159,10 +170,14 @@ function StationWorkspace() {
           role: accessRecord.role,
           onProgress: (p) => setSyncProgress(p),
         });
-        setStationState(updatedState);
+        const refreshedState = await refreshStationState(
+          updatedState.station.stationId,
+          staffToken,
+        ).catch(() => updatedState);
+        setStationState(refreshedState);
         if (!silent && syncedCount > 0) {
           setSyncNotice(
-            `تمت المزامنة الآمنة لنسخة ${updatedState.station.stationName} (${syncedCount} سجل).`,
+            `تمت المزامنة الآمنة لنسخة ${refreshedState.station.stationName} (${syncedCount} سجل).`,
           );
           setTimeout(() => setSyncNotice(null), 4000);
         }

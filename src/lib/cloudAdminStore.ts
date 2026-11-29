@@ -6,10 +6,16 @@ import {
 import {
   deleteAccessCodeFromFirestore,
   loadAdminStoreFromFirestore,
+  mergeCloudActivityIntoAdminBackup,
   saveAccessCodeToFirestore,
   saveAdminStoreToFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
+import {
+  mergeAlertLists,
+  mergeSubscriberRecords,
+  reconcileSubscribersWithActivity,
+} from './reconcileStation';
 import { idbDel, idbGet, idbSet } from './indexedDbCache';
 import type {
   AccessCodeRecord,
@@ -126,7 +132,10 @@ async function loadCloudVault(forceServer = false): Promise<CloudAdminVault> {
   try {
     const snap = await loadAdminStoreFromFirestore(true);
     if (snap) {
-      const vault = normalizeVault(snap.backup);
+      const enriched = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
+        () => snap.backup,
+      );
+      const vault = normalizeVault(enriched);
       if (isVaultNonEmpty(vault)) {
         await idbSet(CLOUD_VAULT_CACHE_KEY, vault);
       }
@@ -632,11 +641,34 @@ export async function cloudAdminRestoreBackup(
   };
   for (const [sid, b] of Object.entries(incoming.stationData)) {
     const cur = merged.stationData[sid] ?? emptyBucket();
+    const mergedSubs: Record<string, Subscriber> = { ...cur.subscribers };
+    for (const [subId, sub] of Object.entries(b.subscribers)) {
+      if (sub) {
+        mergedSubs[subId] = mergeSubscriberRecords(mergedSubs[subId], sub);
+      }
+    }
+    const mergedReadings = { ...cur.readings, ...b.readings };
+    const mergedReceipts = { ...cur.receipts, ...b.receipts };
+    const mergedAlertsArr = mergeAlertLists(
+      Object.values(cur.alerts),
+      Object.values(b.alerts),
+    );
+    const mergedAlerts: Record<string, ManagerAlert> = {};
+    for (const al of mergedAlertsArr) mergedAlerts[al.id] = al;
+
+    const reconciledSubsList = reconcileSubscribersWithActivity(
+      Object.values(mergedSubs),
+      Object.values(mergedReadings),
+      Object.values(mergedReceipts),
+    );
+    const finalSubs: Record<string, Subscriber> = {};
+    for (const s of reconciledSubsList) finalSubs[s.id] = s;
+
     merged.stationData[sid] = {
-      subscribers: { ...cur.subscribers, ...b.subscribers },
-      readings: { ...cur.readings, ...b.readings },
-      receipts: { ...cur.receipts, ...b.receipts },
-      alerts: { ...cur.alerts, ...b.alerts },
+      subscribers: finalSubs,
+      readings: mergedReadings,
+      receipts: mergedReceipts,
+      alerts: mergedAlerts,
       expenses: { ...cur.expenses, ...b.expenses },
       collectorLocations: { ...cur.collectorLocations, ...b.collectorLocations },
     };

@@ -2,9 +2,11 @@ import * as XLSX from 'xlsx';
 import { idbGet, idbSet } from './indexedDbCache';
 import {
   loadAccessCodeFromFirestore,
+  loadAdminStoreFromFirestore,
   loadStaffVaultFromFirestore,
   loadStationCloudActivityFromFirestore,
   loadSubscriberPortalFromFirestore,
+  mergeCloudActivityIntoAdminBackup,
   resolveManagerAlertInFirestore,
   saveAccessCodeToFirestore,
   saveCollectorAlertTextToFirestore,
@@ -13,6 +15,11 @@ import {
   saveCollectorReceiptTextToFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
+import {
+  mergeAlertLists,
+  mergeSubscriberRecords,
+  reconcileSubscribersWithActivity,
+} from './reconcileStation';
 import {
   verifyDeveloperPasscodeStatic,
 } from './devicePinAuth';
@@ -39,7 +46,6 @@ import {
   cloudAdminUploadSubscribersChunked,
   isCloudAdminToken,
 } from './cloudAdminStore';
-import { loadAdminStoreFromFirestore } from './firestoreBackup';
 export { CLOUD_ADMIN_TOKEN, isCloudAdminToken };
 import type {
   AccessCodeRecord,
@@ -260,7 +266,10 @@ export async function refreshOverviewFromFirestoreAdmin(
 
   const snap = await loadAdminStoreFromFirestore(true);
   if (snap && (snap.stationCount > 0 || snap.codeCount > 0)) {
-    await restoreAdminBackup(adminToken, snap.backup, 'merge');
+    const enrichedBackup = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
+      () => snap.backup,
+    );
+    await restoreAdminBackup(adminToken, enrichedBackup, 'merge');
   }
   const overview = await fetchAdminOverview(adminToken);
   const subscriberCount = overview.stations.reduce(
@@ -817,7 +826,9 @@ function mergeCloudActivityIntoState(
   },
 ): StationLocalState {
   const rdMap = new Map<string, MeterReading>();
-  activity.readings.forEach((r) => rdMap.set(r.id, { ...r, syncStatus: 'synced' }));
+  activity.readings.forEach((r) =>
+    rdMap.set(r.id, { ...r, syncStatus: 'synced', firestoreSynced: true }),
+  );
   state.readings.forEach((r) => {
     const existing = rdMap.get(r.id);
     if (!existing) {
@@ -829,6 +840,8 @@ function mergeCloudActivityIntoState(
         photoUrl: r.photoUrl || existing.photoUrl || '',
         hasLocalPhoto: Boolean(r.photoUrl || r.hasLocalPhoto || existing.hasLocalPhoto),
         syncStatus: r.syncStatus === 'pending' ? 'pending' : 'synced',
+        firestoreSynced: true,
+        serverSynced: r.serverSynced ?? existing.serverSynced,
       });
     }
   });
@@ -837,30 +850,33 @@ function mergeCloudActivityIntoState(
   );
 
   const rcMap = new Map<string, PaymentReceipt>();
-  activity.receipts.forEach((rc) => rcMap.set(rc.id, { ...rc, syncStatus: 'synced' }));
+  activity.receipts.forEach((rc) =>
+    rcMap.set(rc.id, { ...rc, syncStatus: 'synced', firestoreSynced: true }),
+  );
   state.receipts.forEach((rc) => {
     const existing = rcMap.get(rc.id);
-    if (!existing || rc.syncStatus === 'pending') {
+    if (!existing) {
       rcMap.set(rc.id, rc);
+    } else {
+      rcMap.set(rc.id, {
+        ...existing,
+        ...rc,
+        syncStatus: rc.syncStatus === 'pending' ? 'pending' : 'synced',
+        firestoreSynced: true,
+        serverSynced: rc.serverSynced ?? existing.serverSynced,
+      });
     }
   });
   const receipts = Array.from(rcMap.values()).sort((a, b) =>
     String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
   );
 
-  const alMap = new Map<string, ManagerAlert>();
-  activity.alerts.forEach((al) => alMap.set(al.id, { ...al, syncStatus: 'synced' }));
-  (state.alerts ?? []).forEach((al) => {
-    const existing = alMap.get(al.id);
-    if (!existing || al.syncStatus === 'pending') {
-      alMap.set(al.id, al);
-    } else if (existing.status === 'pending' && al.status !== 'pending') {
-      alMap.set(al.id, al);
-    }
-  });
-  const alerts = Array.from(alMap.values()).sort((a, b) =>
-    String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')),
-  );
+  const cloudAlertsSynced = activity.alerts.map((al) => ({
+    ...al,
+    syncStatus: 'synced' as const,
+    firestoreSynced: true,
+  }));
+  const alerts = mergeAlertLists(state.alerts ?? [], cloudAlertsSynced);
 
   const locMap = new Map<string, CollectorLocationRecord>();
   (state.collectorLocations ?? []).forEach((l) => locMap.set(l.collectorCode, l));
@@ -874,94 +890,11 @@ function mergeCloudActivityIntoState(
     String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')),
   );
 
-  // Reconcile subscriber balances & readings from newer synced cloud readings/receipts
-  const latestReadingBySubId = new Map<string, MeterReading>();
-  const latestReadingByMeter = new Map<string, MeterReading>();
-  for (const r of readings) {
-    if (r.approvalStatus === 'rejected' || r.approvalStatus === 'pending_manager') continue;
-    if (r.subscriberId && !latestReadingBySubId.has(r.subscriberId)) {
-      latestReadingBySubId.set(r.subscriberId, r);
-    }
-    if (r.meterNumber && !latestReadingByMeter.has(r.meterNumber)) {
-      latestReadingByMeter.set(r.meterNumber, r);
-    }
-  }
-
-  const receiptsAscBySubId = new Map<string, PaymentReceipt[]>();
-  const receiptsAscByMeter = new Map<string, PaymentReceipt[]>();
-  for (let i = receipts.length - 1; i >= 0; i--) {
-    const rc = receipts[i];
-    if (rc.subscriberId) {
-      const list = receiptsAscBySubId.get(rc.subscriberId) ?? [];
-      list.push(rc);
-      receiptsAscBySubId.set(rc.subscriberId, list);
-    }
-    if (rc.meterNumber) {
-      const list = receiptsAscByMeter.get(rc.meterNumber) ?? [];
-      list.push(rc);
-      receiptsAscByMeter.set(rc.meterNumber, list);
-    }
-  }
-
-  const subscribers = state.subscribers.map((sub) => {
-    if (sub.syncStatus === 'pending') return sub;
-    const latestRd =
-      latestReadingBySubId.get(sub.id) ?? latestReadingByMeter.get(sub.meterNumber);
-    const subReceiptsAsc =
-      receiptsAscBySubId.get(sub.id) ?? receiptsAscByMeter.get(sub.meterNumber) ?? [];
-
-    const subTs = String(sub.updatedAt ?? '');
-    const rdTs = latestRd ? String(latestRd.recordedAt ?? '') : '';
-
-    let nextPrev = sub.previousReading;
-    let nextCurr = sub.currentReading;
-    let nextDebt = sub.previousDebtYer;
-    let nextUpdatedAt = subTs;
-    let debtChanged = false;
-
-    if (latestRd && rdTs > subTs) {
-      nextPrev = latestRd.previousReading;
-      nextCurr = latestRd.currentReading;
-      nextDebt = latestRd.totalDueYer;
-      nextUpdatedAt = rdTs;
-      debtChanged = true;
-    }
-
-    for (const rc of subReceiptsAsc) {
-      const rcTs = String(rc.paidAt ?? '');
-      // Skip receipts superseded by a newer approved reading (unless paid together with that reading)
-      if (latestRd && rcTs < rdTs && rc.readingId !== latestRd.id) continue;
-
-      const isNewerTs = rcTs > nextUpdatedAt;
-      const isWithLatestReading =
-        Boolean(latestRd) &&
-        rc.readingId === latestRd?.id &&
-        nextDebt > rc.remainingBalanceYer;
-      const matchesPrePaymentBalance =
-        rc.amountPaidYer > 0 &&
-        Math.abs(nextDebt - (rc.remainingBalanceYer + rc.amountPaidYer)) < 1 &&
-        nextDebt > rc.remainingBalanceYer;
-
-      if (isNewerTs || isWithLatestReading || matchesPrePaymentBalance) {
-        nextDebt = rc.remainingBalanceYer;
-        if (rcTs > nextUpdatedAt) {
-          nextUpdatedAt = rcTs;
-        }
-        debtChanged = true;
-      }
-    }
-
-    if (nextUpdatedAt !== subTs || debtChanged) {
-      return {
-        ...sub,
-        previousReading: nextPrev,
-        currentReading: nextCurr,
-        previousDebtYer: nextDebt,
-        updatedAt: nextUpdatedAt,
-      };
-    }
-    return sub;
-  });
+  const subscribers = reconcileSubscribersWithActivity(
+    state.subscribers,
+    readings,
+    receipts,
+  );
 
   return {
     ...state,
@@ -978,8 +911,16 @@ function mergeLocalPendingWithCloud(
   cloud: StationLocalState,
 ): StationLocalState {
   if (!local || local.station.stationId !== cloud.station.stationId) {
-    return cloud;
+    return {
+      ...cloud,
+      subscribers: reconcileSubscribersWithActivity(
+        cloud.subscribers,
+        cloud.readings,
+        cloud.receipts,
+      ),
+    };
   }
+
   const subMap = new Map<string, Subscriber>();
   // Guard: never wipe cached subscribers if cloud returned an empty list unexpectedly
   if (cloud.subscribers.length === 0 && local.subscribers.length > 0) {
@@ -987,8 +928,12 @@ function mergeLocalPendingWithCloud(
   } else {
     cloud.subscribers.forEach((s) => subMap.set(s.id, s));
     local.subscribers.forEach((s) => {
-      if (s.syncStatus === 'pending' || (s.importedLocally && !subMap.has(s.id))) {
-        subMap.set(s.id, s);
+      const existingCloud = subMap.get(s.id);
+      if (s.syncStatus === 'pending' || (s.importedLocally && !existingCloud)) {
+        subMap.set(s.id, mergeSubscriberRecords(existingCloud, s));
+      } else if (existingCloud) {
+        // Always union tracking IDs and never regress debt/reading from an older local/cloud snapshot
+        subMap.set(s.id, mergeSubscriberRecords(s, existingCloud));
       }
     });
   }
@@ -1003,7 +948,10 @@ function mergeLocalPendingWithCloud(
     if (al.photoUrl) localPhotoByAlertId.set(al.id, al.photoUrl);
   });
 
-  const pendingReadings = local.readings.filter((r) => r.syncStatus === 'pending');
+  // Never drop local readings/receipts that are pending OR not yet confirmed in Firestore
+  const keepLocalReadings = local.readings.filter(
+    (r) => r.syncStatus === 'pending' || r.firestoreSynced === false,
+  );
   const rdIds = new Set(cloud.readings.map((r) => r.id));
   const mergedCloudReadings = cloud.readings.map((r) => {
     const localPhoto = localPhotoByReadingId.get(r.id);
@@ -1012,33 +960,41 @@ function mergeLocalPendingWithCloud(
       : r;
   });
   const mergedReadings = [
-    ...pendingReadings.filter((r) => !rdIds.has(r.id)),
+    ...keepLocalReadings.filter((r) => !rdIds.has(r.id)),
     ...mergedCloudReadings,
-  ];
+  ].sort((a, b) =>
+    String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+  );
 
-  const pendingReceipts = local.receipts.filter((rc) => rc.syncStatus === 'pending');
+  const keepLocalReceipts = local.receipts.filter(
+    (rc) => rc.syncStatus === 'pending' || rc.firestoreSynced === false,
+  );
   const rcIds = new Set(cloud.receipts.map((rc) => rc.id));
   const mergedReceipts = [
-    ...pendingReceipts.filter((rc) => !rcIds.has(rc.id)),
+    ...keepLocalReceipts.filter((rc) => !rcIds.has(rc.id)),
     ...cloud.receipts,
-  ];
+  ].sort((a, b) =>
+    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+  );
 
   const pendingAlerts = (local.alerts ?? []).filter(
-    (al) => al.syncStatus === 'pending',
+    (al) => al.syncStatus === 'pending' || al.firestoreSynced === false,
   );
-  const alIds = new Set((cloud.alerts ?? []).map((al) => al.id));
   const mergedCloudAlerts = (cloud.alerts ?? []).map((al) => {
     const localPhoto = localPhotoByAlertId.get(al.id);
     return localPhoto ? { ...al, photoUrl: localPhoto } : al;
   });
-  const mergedAlerts = [
-    ...pendingAlerts.filter((al) => !alIds.has(al.id)),
-    ...mergedCloudAlerts,
-  ].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const mergedAlerts = mergeAlertLists(mergedCloudAlerts, pendingAlerts);
+
+  const reconciledSubscribers = reconcileSubscribersWithActivity(
+    Array.from(subMap.values()),
+    mergedReadings,
+    mergedReceipts,
+  );
 
   return {
     ...cloud,
-    subscribers: Array.from(subMap.values()),
+    subscribers: reconciledSubscribers,
     readings: mergedReadings,
     receipts: mergedReceipts,
     alerts: mergedAlerts,
@@ -1096,7 +1052,15 @@ export async function loginUnified(
     });
 
     if (res.kind === 'staff') {
-      const cloudState = mapServerState(res.state);
+      let cloudState = mapServerState(res.state);
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        const activity = await loadStationCloudActivityFromFirestore(
+          cloudState.station.stationId,
+        ).catch(() => null);
+        if (activity) {
+          cloudState = mergeCloudActivityIntoState(cloudState, activity);
+        }
+      }
       const local = await loadStationLocalState(cloudState.station.stationId);
       const merged = mergeLocalPendingWithCloud(local, cloudState);
       await saveStationLocalState(merged);
@@ -1405,6 +1369,42 @@ export async function refreshStationState(
     let cloudState = mapServerState(res);
     if (activity) {
       cloudState = mergeCloudActivityIntoState(cloudState, activity);
+
+      // Bridge any Firestore field readings/receipts/alerts missing on Express back to Express
+      const serverRdIds = new Set((res.readings ?? []).map((r) => r.id));
+      const serverRcIds = new Set((res.receipts ?? []).map((rc) => rc.id));
+      const serverAlIds = new Set((res.alerts ?? []).map((al) => al.id));
+      const missingRds = activity.readings.filter((r) => !serverRdIds.has(r.id));
+      const missingRcs = activity.receipts.filter((rc) => !serverRcIds.has(rc.id));
+      const missingAls = activity.alerts.filter(
+        (al) => al.alertType !== 'manual_edit' && !serverAlIds.has(al.id),
+      );
+      if (missingRds.length > 0 || missingRcs.length > 0 || missingAls.length > 0) {
+        const subMap = new Map<string, Subscriber>();
+        cloudState.subscribers.forEach((s) => subMap.set(s.id, s));
+        const affectedSubs = Array.from(
+          new Set([
+            ...missingRds.map((r) => r.subscriberId),
+            ...missingRcs.map((rc) => rc.subscriberId),
+          ]),
+        )
+          .map((id) => subMap.get(id))
+          .filter((s): s is Subscriber => Boolean(s));
+
+        void apiRequest(
+          `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              subscribers: affectedSubs.slice(0, 50),
+              readings: missingRds.slice(0, 50).map((r) => ({ ...r, photoUrl: '' })),
+              receipts: missingRcs.slice(0, 50),
+              alerts: missingAls.slice(0, 50).map((al) => ({ ...al, photoUrl: '' })),
+            }),
+          },
+          staffToken,
+        ).catch(() => {});
+      }
     }
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     const merged = mergeLocalPendingWithCloud(freshestLocal, cloudState);
@@ -1869,18 +1869,23 @@ export async function syncStationPendingBatches(params: {
 }> {
   let working = { ...params.state };
   const stationId = working.station.stationId;
+  const isCloudOnly = params.staffToken.startsWith('cloud_');
 
-  if (params.role === 'manager' && !params.staffToken.startsWith('cloud_')) {
+  if (params.role === 'manager' && !isCloudOnly) {
     await saveStationTariffInCloud(params.staffToken, working.station).catch((err) => {
       if (!(err instanceof StaticHostingNoBackendError)) throw err;
     });
   }
 
   const pendingSubs = working.subscribers.filter((s) => s.syncStatus === 'pending');
-  const pendingReadings = working.readings.filter((r) => r.syncStatus === 'pending');
-  const pendingReceipts = working.receipts.filter((rc) => rc.syncStatus === 'pending');
+  const pendingReadings = working.readings.filter(
+    (r) => r.syncStatus === 'pending' || r.firestoreSynced === false,
+  );
+  const pendingReceipts = working.receipts.filter(
+    (rc) => rc.syncStatus === 'pending' || rc.firestoreSynced === false,
+  );
   const pendingAlerts = (working.alerts ?? []).filter(
-    (al) => al.syncStatus === 'pending',
+    (al) => al.syncStatus === 'pending' || al.firestoreSynced === false,
   );
 
   const subChunkSize = 300;
@@ -1921,26 +1926,49 @@ export async function syncStationPendingBatches(params: {
   let currentBatch = 0;
   let syncedCount = 0;
 
+  const subById = new Map(working.subscribers.map((s) => [s.id, s]));
+
   const commitLocalProgress = async (
     syncedSubIds: Set<string>,
-    syncedRdIds: Set<string>,
-    syncedRcIds: Set<string>,
-    syncedAlIds: Set<string>,
+    syncedRdStatus: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
+    syncedRcStatus: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
+    syncedAlStatus: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
   ) => {
     working = {
       ...working,
       subscribers: working.subscribers.map((s) =>
         syncedSubIds.has(s.id) ? { ...s, syncStatus: 'synced' } : s,
       ),
-      readings: working.readings.map((r) =>
-        syncedRdIds.has(r.id) ? { ...r, syncStatus: 'synced' } : r,
-      ),
-      receipts: working.receipts.map((rc) =>
-        syncedRcIds.has(rc.id) ? { ...rc, syncStatus: 'synced' } : rc,
-      ),
-      alerts: (working.alerts ?? []).map((al) =>
-        syncedAlIds.has(al.id) ? { ...al, syncStatus: 'synced' } : al,
-      ),
+      readings: working.readings.map((r) => {
+        const st = syncedRdStatus.get(r.id);
+        if (!st) return r;
+        return {
+          ...r,
+          syncStatus: st.synced ? 'synced' : 'pending',
+          ...(st.serverSynced !== undefined ? { serverSynced: st.serverSynced } : {}),
+          ...(st.firestoreSynced !== undefined ? { firestoreSynced: st.firestoreSynced } : {}),
+        };
+      }),
+      receipts: working.receipts.map((rc) => {
+        const st = syncedRcStatus.get(rc.id);
+        if (!st) return rc;
+        return {
+          ...rc,
+          syncStatus: st.synced ? 'synced' : 'pending',
+          ...(st.serverSynced !== undefined ? { serverSynced: st.serverSynced } : {}),
+          ...(st.firestoreSynced !== undefined ? { firestoreSynced: st.firestoreSynced } : {}),
+        };
+      }),
+      alerts: (working.alerts ?? []).map((al) => {
+        const st = syncedAlStatus.get(al.id);
+        if (!st) return al;
+        return {
+          ...al,
+          syncStatus: st.synced ? 'synced' : 'pending',
+          ...(st.serverSynced !== undefined ? { serverSynced: st.serverSynced } : {}),
+          ...(st.firestoreSynced !== undefined ? { firestoreSynced: st.firestoreSynced } : {}),
+        };
+      }),
     };
     await saveStationLocalState(working);
   };
@@ -1948,7 +1976,7 @@ export async function syncStationPendingBatches(params: {
   for (const batch of subBatches) {
     currentBatch++;
     let subSynced = false;
-    if (!params.staffToken.startsWith('cloud_')) {
+    if (!isCloudOnly) {
       try {
         await apiRequest(
           `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
@@ -1964,10 +1992,12 @@ export async function syncStationPendingBatches(params: {
           throw err;
         }
       }
+    } else {
+      subSynced = true;
     }
     const ids = subSynced ? new Set(batch.map((b) => b.id)) : new Set<string>();
     if (subSynced) {
-      await commitLocalProgress(ids, new Set(), new Set(), new Set());
+      await commitLocalProgress(ids, new Map(), new Map(), new Map());
       syncedCount += batch.length;
     }
     completed += batch.length;
@@ -1976,14 +2006,13 @@ export async function syncStationPendingBatches(params: {
 
   for (const batch of readingBatches) {
     currentBatch++;
-    // Run deferred Gemini Vision-AI verification for offline readings if Admin enabled it
     const verifiedBatch: MeterReading[] = [];
     for (const r of batch) {
       if (
         working.station.aiPhotoVerificationEnabled &&
         r.aiVerificationStatus === 'pending_offline' &&
         r.photoUrl &&
-        !params.staffToken.startsWith('cloud_')
+        !isCloudOnly
       ) {
         try {
           const aiRes = await verifyMeterPhotoWithGemini({
@@ -2028,109 +2057,161 @@ export async function syncStationPendingBatches(params: {
       verifiedBatch.push(r);
     }
 
-    // Strict text-only cloud sync: meter photos remain stored locally in collector phone memory only
     const payloadReadings = verifiedBatch.map((r) => ({
       ...r,
       photoUrl: '',
       hasLocalPhoto: Boolean(r.photoUrl || r.hasLocalPhoto),
     }));
-    let batchSynced = false;
-    if (!params.staffToken.startsWith('cloud_')) {
-      try {
-        await apiRequest(
-          `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              subscribers: [],
-              readings: payloadReadings,
-              receipts: [],
-            }),
-          },
-          params.staffToken,
-        );
-        batchSynced = true;
-      } catch (err) {
-        if (!(err instanceof StaticHostingNoBackendError)) {
-          throw err;
+    const affectedSubs = Array.from(
+      new Set(payloadReadings.map((r) => r.subscriberId)),
+    )
+      .map((id) => subById.get(id))
+      .filter((s): s is Subscriber => Boolean(s));
+
+    let serverOk = false;
+    if (!isCloudOnly) {
+      const serverPayload = payloadReadings.filter(
+        (r) => r.syncStatus === 'pending' || !r.serverSynced,
+      );
+      if (serverPayload.length === 0) {
+        serverOk = true;
+      } else {
+        try {
+          await apiRequest(
+            `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                subscribers: affectedSubs,
+                readings: serverPayload,
+                receipts: [],
+              }),
+            },
+            params.staffToken,
+          );
+          serverOk = true;
+        } catch (err) {
+          if (!(err instanceof StaticHostingNoBackendError)) {
+            throw err;
+          }
         }
       }
     }
 
-    if (!batchSynced) {
-      const firestoreResults = await Promise.all(
-        payloadReadings.map((rd) =>
-          saveCollectorReadingTextToFirestore({ stationId, reading: rd }),
-        ),
-      );
-      batchSynced = firestoreResults.some(Boolean);
-    } else {
-      void Promise.all(
-        payloadReadings.map((rd) =>
-          saveCollectorReadingTextToFirestore({ stationId, reading: rd }),
-        ),
-      );
-    }
+    const firestoreResults = await Promise.all(
+      payloadReadings.map((rd) =>
+        rd.firestoreSynced === true
+          ? Promise.resolve(true)
+          : saveCollectorReadingTextToFirestore({ stationId, reading: rd }),
+      ),
+    );
 
     const verifiedById = new Map(verifiedBatch.map((v) => [v.id, v]));
     working = {
       ...working,
       readings: working.readings.map((r) => verifiedById.get(r.id) ?? r),
     };
-    const syncedRdIds = batchSynced ? new Set(batch.map((b) => b.id)) : new Set<string>();
-    const syncedSubIds = batchSynced
-      ? new Set(batch.map((b) => b.subscriberId))
-      : new Set<string>();
-    await commitLocalProgress(syncedSubIds, syncedRdIds, new Set(), new Set());
+
+    const rdStatusMap = new Map<
+      string,
+      { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }
+    >();
+    const syncedSubIds = new Set<string>();
+
+    payloadReadings.forEach((rd, idx) => {
+      const fsOk = Boolean(firestoreResults[idx]);
+      const overallOk = isCloudOnly ? fsOk : serverOk || fsOk;
+      rdStatusMap.set(rd.id, {
+        synced: overallOk,
+        serverSynced: isCloudOnly ? rd.serverSynced : serverOk,
+        firestoreSynced: fsOk,
+      });
+      if (overallOk) {
+        syncedSubIds.add(rd.subscriberId);
+        syncedCount++;
+      }
+    });
+
+    await commitLocalProgress(syncedSubIds, rdStatusMap, new Map(), new Map());
     completed += batch.length;
-    if (batchSynced) {
-      syncedCount += batch.length;
-    }
     params.onProgress?.({ completed, total: totalItems, currentBatch, totalBatches });
   }
 
   for (const batch of receiptBatches) {
     currentBatch++;
-    let batchSynced = false;
-    if (!params.staffToken.startsWith('cloud_')) {
-      try {
-        await apiRequest(
-          `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
-          {
-            method: 'POST',
-            body: JSON.stringify({ subscribers: [], readings: [], receipts: batch }),
-          },
-          params.staffToken,
-        );
-        batchSynced = true;
-      } catch (err) {
-        if (!(err instanceof StaticHostingNoBackendError)) {
-          throw err;
+    const fallbackCode = isCloudOnly
+      ? normalizeActivationCode(params.staffToken.slice('cloud_'.length))
+      : '';
+    const safeBatch = batch.map((rc) =>
+      fallbackCode && !/^[A-Z0-9-]+$/.test(rc.collectorUid || '')
+        ? { ...rc, collectorUid: fallbackCode }
+        : rc,
+    );
+    const affectedSubs = Array.from(
+      new Set(safeBatch.map((rc) => rc.subscriberId)),
+    )
+      .map((id) => subById.get(id))
+      .filter((s): s is Subscriber => Boolean(s));
+
+    let serverOk = false;
+    if (!isCloudOnly) {
+      const serverPayload = safeBatch.filter(
+        (rc) => rc.syncStatus === 'pending' || !rc.serverSynced,
+      );
+      if (serverPayload.length === 0) {
+        serverOk = true;
+      } else {
+        try {
+          await apiRequest(
+            `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                subscribers: affectedSubs,
+                readings: [],
+                receipts: serverPayload,
+              }),
+            },
+            params.staffToken,
+          );
+          serverOk = true;
+        } catch (err) {
+          if (!(err instanceof StaticHostingNoBackendError)) {
+            throw err;
+          }
         }
       }
     }
 
-    if (!batchSynced) {
-      const firestoreResults = await Promise.all(
-        batch.map((rc) =>
-          saveCollectorReceiptTextToFirestore({ stationId, receipt: rc }),
-        ),
-      );
-      batchSynced = firestoreResults.some(Boolean);
-    } else {
-      void Promise.all(
-        batch.map((rc) =>
-          saveCollectorReceiptTextToFirestore({ stationId, receipt: rc }),
-        ),
-      );
-    }
+    const firestoreResults = await Promise.all(
+      safeBatch.map((rc) =>
+        rc.firestoreSynced === true
+          ? Promise.resolve(true)
+          : saveCollectorReceiptTextToFirestore({ stationId, receipt: rc }),
+      ),
+    );
 
-    if (batchSynced) {
-      const syncedRcIds = new Set(batch.map((b) => b.id));
-      const syncedSubIds = new Set(batch.map((b) => b.subscriberId));
-      await commitLocalProgress(syncedSubIds, new Set(), syncedRcIds, new Set());
-      syncedCount += batch.length;
-    }
+    const rcStatusMap = new Map<
+      string,
+      { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }
+    >();
+    const syncedSubIds = new Set<string>();
+
+    safeBatch.forEach((rc, idx) => {
+      const fsOk = Boolean(firestoreResults[idx]);
+      const overallOk = isCloudOnly ? fsOk : serverOk || fsOk;
+      rcStatusMap.set(rc.id, {
+        synced: overallOk,
+        serverSynced: isCloudOnly ? rc.serverSynced : serverOk,
+        firestoreSynced: fsOk,
+      });
+      if (overallOk) {
+        syncedSubIds.add(rc.subscriberId);
+        syncedCount++;
+      }
+    });
+
+    await commitLocalProgress(syncedSubIds, new Map(), rcStatusMap, new Map());
     completed += batch.length;
     params.onProgress?.({ completed, total: totalItems, currentBatch, totalBatches });
   }
@@ -2140,51 +2221,73 @@ export async function syncStationPendingBatches(params: {
     const textOnlyAlerts = batch
       .filter((al) => al.alertType !== 'manual_edit')
       .map((al) => ({ ...al, photoUrl: '' }));
-    let batchSynced = false;
+    let serverOk = false;
 
-    if (textOnlyAlerts.length > 0 && !params.staffToken.startsWith('cloud_')) {
-      try {
-        await apiRequest(
-          `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              subscribers: [],
-              readings: [],
-              receipts: [],
-              alerts: textOnlyAlerts,
-            }),
-          },
-          params.staffToken,
-        );
-        batchSynced = true;
-      } catch (err) {
-        if (!(err instanceof StaticHostingNoBackendError)) {
-          throw err;
+    if (textOnlyAlerts.length > 0 && !isCloudOnly) {
+      const serverPayload = textOnlyAlerts.filter(
+        (al) => al.syncStatus === 'pending' || !al.serverSynced,
+      );
+      if (serverPayload.length === 0) {
+        serverOk = true;
+      } else {
+        try {
+          await apiRequest(
+            `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                subscribers: [],
+                readings: [],
+                receipts: [],
+                alerts: serverPayload,
+              }),
+            },
+            params.staffToken,
+          );
+          serverOk = true;
+        } catch (err) {
+          if (!(err instanceof StaticHostingNoBackendError)) {
+            throw err;
+          }
         }
       }
     }
 
-    if (textOnlyAlerts.length > 0 && !batchSynced) {
-      const firestoreResults = await Promise.all(
-        textOnlyAlerts.map((al) =>
-          saveCollectorAlertTextToFirestore({ stationId, alert: al }),
-        ),
-      );
-      batchSynced = firestoreResults.some(Boolean);
-    } else if (textOnlyAlerts.length > 0) {
-      void Promise.all(
-        textOnlyAlerts.map((al) =>
-          saveCollectorAlertTextToFirestore({ stationId, alert: al }),
-        ),
-      );
-    }
+    const firestoreResults =
+      textOnlyAlerts.length > 0
+        ? await Promise.all(
+            textOnlyAlerts.map((al) =>
+              al.firestoreSynced === true
+                ? Promise.resolve(true)
+                : saveCollectorAlertTextToFirestore({ stationId, alert: al }),
+            ),
+          )
+        : [];
 
-    if (batchSynced || textOnlyAlerts.length === 0) {
-      const ids = new Set(batch.map((b) => b.id));
-      await commitLocalProgress(new Set(), new Set(), new Set(), ids);
-      syncedCount += batch.length;
-    }
+    const alStatusMap = new Map<
+      string,
+      { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }
+    >();
+    const fsById = new Map<string, boolean>();
+    textOnlyAlerts.forEach((al, idx) => fsById.set(al.id, Boolean(firestoreResults[idx])));
+
+    batch.forEach((al) => {
+      if (al.alertType === 'manual_edit') {
+        alStatusMap.set(al.id, { synced: true, serverSynced: true, firestoreSynced: true });
+        syncedCount++;
+        return;
+      }
+      const fsOk = Boolean(fsById.get(al.id));
+      const overallOk = isCloudOnly ? fsOk : serverOk || fsOk;
+      alStatusMap.set(al.id, {
+        synced: overallOk,
+        serverSynced: isCloudOnly ? al.serverSynced : serverOk,
+        firestoreSynced: fsOk,
+      });
+      if (overallOk) syncedCount++;
+    });
+
+    await commitLocalProgress(new Set(), new Map(), new Map(), alStatusMap);
     completed += batch.length;
     params.onProgress?.({ completed, total: totalItems, currentBatch, totalBatches });
   }
@@ -2203,20 +2306,31 @@ export async function dispatchReadingToCloudBackground(params: {
   subscriber?: Subscriber;
   receipt?: PaymentReceipt;
   alerts?: ManagerAlert[];
-}): Promise<boolean> {
+}): Promise<{
+  synced: boolean;
+  serverSynced: boolean;
+  firestoreReadingSynced: boolean;
+  firestoreReceiptSynced: boolean;
+}> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return false;
+    return {
+      synced: false,
+      serverSynced: false,
+      firestoreReadingSynced: false,
+      firestoreReceiptSynced: false,
+    };
   }
 
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
   const textOnlyReading: MeterReading = {
     ...params.reading,
     photoUrl: '',
     hasLocalPhoto: Boolean(params.reading.photoUrl || params.reading.hasLocalPhoto),
   };
 
-  let synced = false;
+  let serverSynced = false;
 
-  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+  if (!isCloudOnly) {
     try {
       await apiRequest(
         `/api/stations/${encodeURIComponent(params.stationId)}/sync-batch`,
@@ -2231,7 +2345,7 @@ export async function dispatchReadingToCloudBackground(params: {
         },
         params.staffToken,
       );
-      synced = true;
+      serverSynced = true;
     } catch {
       // Keep local pending status if offline or API unreachable
     }
@@ -2256,7 +2370,16 @@ export async function dispatchReadingToCloudBackground(params: {
     ),
   ]);
 
-  return synced || (readingOk && receiptOk);
+  const synced = isCloudOnly
+    ? readingOk && receiptOk
+    : serverSynced || (readingOk && receiptOk);
+
+  return {
+    synced,
+    serverSynced,
+    firestoreReadingSynced: readingOk,
+    firestoreReceiptSynced: receiptOk,
+  };
 }
 
 /**
@@ -2267,11 +2390,16 @@ export async function dispatchReceiptToCloudBackground(params: {
   staffToken: string;
   receipt: PaymentReceipt;
   subscriber?: Subscriber;
-}): Promise<boolean> {
+}): Promise<{
+  synced: boolean;
+  serverSynced: boolean;
+  firestoreSynced: boolean;
+}> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return false;
+    return { synced: false, serverSynced: false, firestoreSynced: false };
   }
 
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
   const fallbackCode = params.staffToken.startsWith('cloud_')
     ? normalizeActivationCode(params.staffToken.slice('cloud_'.length))
     : '';
@@ -2280,8 +2408,8 @@ export async function dispatchReceiptToCloudBackground(params: {
       ? { ...params.receipt, collectorUid: fallbackCode }
       : params.receipt;
 
-  let synced = false;
-  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+  let serverSynced = false;
+  if (!isCloudOnly) {
     try {
       await apiRequest(
         `/api/stations/${encodeURIComponent(params.stationId)}/sync-batch`,
@@ -2295,18 +2423,22 @@ export async function dispatchReceiptToCloudBackground(params: {
         },
         params.staffToken,
       );
-      synced = true;
+      serverSynced = true;
     } catch {
       // fallback to Firestore
     }
   }
 
-  const firestoreOk = await saveCollectorReceiptTextToFirestore({
+  const firestoreSynced = await saveCollectorReceiptTextToFirestore({
     stationId: params.stationId,
     receipt: safeReceipt,
   });
 
-  return synced || firestoreOk;
+  return {
+    synced: isCloudOnly ? firestoreSynced : serverSynced || firestoreSynced,
+    serverSynced,
+    firestoreSynced,
+  };
 }
 
 // ============================================================

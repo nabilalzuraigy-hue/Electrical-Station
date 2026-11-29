@@ -191,6 +191,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const stateRef = useRef(state);
   stateRef.current = state;
   const autoReconnectSyncTriggeredRef = useRef(false);
+  const isSavingLocalRef = useRef(false);
+  const lastLocalSaveAtRef = useRef(0);
 
   // Lower-than-previous modal state
   const [lowerModalOpen, setLowerModalOpen] = useState(false);
@@ -237,12 +239,22 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     }
     let cancelled = false;
     const pullLatest = async () => {
+      if (
+        isSavingLocalRef.current ||
+        Date.now() - lastLocalSaveAtRef.current < 4000
+      ) {
+        return;
+      }
       try {
         const latest = await refreshStationState(
           state.station.stationId,
           staffToken,
         );
-        if (!cancelled) {
+        if (
+          !cancelled &&
+          !isSavingLocalRef.current &&
+          Date.now() - lastLocalSaveAtRef.current >= 4000
+        ) {
           onUpdateStateRef.current(latest);
         }
       } catch {
@@ -905,107 +917,132 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     ) {
       return;
     }
-    const now = new Date().toISOString();
-    const collectorName = resolvedCollectorName;
-    const collectorUid =
-      (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
-        .trim()
-        .toUpperCase() ||
-      activeCollector?.id ||
-      state.station.ownerUid;
-    const nextBalance = Math.max(0, previousDebtYer - cashPaidYer);
+    isSavingLocalRef.current = true;
+    lastLocalSaveAtRef.current = Date.now();
+    try {
+      const now = new Date().toISOString();
+      const collectorName = resolvedCollectorName;
+      const collectorUid =
+        (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
+          .trim()
+          .toUpperCase() ||
+        activeCollector?.id ||
+        state.station.ownerUid;
+      const nextBalance = Math.max(0, previousDebtYer - cashPaidYer);
 
-    const newReceipt: PaymentReceipt = {
-      id: sanitizeFirestoreId(`rc_${Date.now()}`),
-      subscriberId: selectedSubscriber.id,
-      meterNumber: selectedSubscriber.meterNumber,
-      subscriberName: selectedSubscriber.subscriberName,
-      readingId: `cash_${Date.now()}`,
-      amountPaidYer: cashPaidYer,
-      remainingBalanceYer: nextBalance,
-      collectorUid,
-      collectorName,
-      paidAt: now,
-      syncStatus: 'pending',
-    };
-
-    if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
-      void sendCollectorLocationInCloud({
-        staffToken,
-        stationId: state.station.stationId,
-        collectorCode: resolvedCollectorCode || undefined,
+      const newReceipt: PaymentReceipt = {
+        id: sanitizeFirestoreId(`rc_${Date.now()}`),
+        subscriberId: selectedSubscriber.id,
+        meterNumber: selectedSubscriber.meterNumber,
+        subscriberName: selectedSubscriber.subscriberName,
+        readingId: `cash_${Date.now()}`,
+        amountPaidYer: cashPaidYer,
+        remainingBalanceYer: nextBalance,
+        collectorUid,
         collectorName,
-        lat: gpsPosition.lat,
-        lng: gpsPosition.lng,
-        accuracy: gpsPosition.accuracy,
-        lastSubscriberName: selectedSubscriber.subscriberName,
-        lastMeterNumber: selectedSubscriber.meterNumber,
-        zoneStreet: selectedSubscriber.zoneStreet,
-      }).catch(() => {});
-    }
-
-    const updatedSubscribers = state.subscribers.map((s) =>
-      s.id === selectedSubscriber.id
-        ? {
-            ...s,
-            previousDebtYer: nextBalance,
-            syncStatus: 'pending' as const,
-            updatedAt: now,
-          }
-        : s,
-    );
-
-    const updatedSubRecord = updatedSubscribers.find(
-      (s) => s.id === selectedSubscriber.id,
-    );
-
-    const nextLocalState: StationLocalState = {
-      ...state,
-      subscribers: updatedSubscribers,
-      receipts: [newReceipt, ...state.receipts],
-    };
-
-    onUpdateState(nextLocalState);
-    await saveStationLocalState(nextLocalState);
-
-    setCashPaidInput('');
-    setValidationError(null);
-    setSaveSuccessNotice(
-      `تم تسجيل سند قبض بمبلغ ${formatYer(cashPaidYer)} وخصمه من المستحق. المتبقي على المشترك: ${formatYer(nextBalance)}.`,
-    );
-
-    if (permissions.canSendInvoices) {
-      setSavedInvoiceText(
-        `سند قبض فوري — المشترك ${selectedSubscriber.subscriberName} (عداد ${selectedSubscriber.meterNumber}): ` +
-          `المستحق السابق ${Math.round(previousDebtYer)} ريال، ` +
-          `المدفوع نقداً ${Math.round(cashPaidYer)} ريال، ` +
-          `المتبقي المستحق: ${Math.round(nextBalance)} ريال. ` +
-          `محطة ${state.station.stationName}`,
-      );
-    }
-
-    const didSync = await dispatchReceiptToCloudBackground({
-      stationId: state.station.stationId,
-      staffToken,
-      receipt: newReceipt,
-      subscriber: updatedSubRecord,
-    }).catch(() => false);
-
-    if (didSync) {
-      const latest = stateRef.current;
-      const syncedState: StationLocalState = {
-        ...latest,
-        subscribers: latest.subscribers.map((s) =>
-          s.id === selectedSubscriber.id
-            ? { ...s, syncStatus: 'synced' as const }
-            : s,
-        ),
-        receipts: latest.receipts.map((rc) =>
-          rc.id === newReceipt.id ? { ...rc, syncStatus: 'synced' as const } : rc,
-        ),
+        paidAt: now,
+        syncStatus: 'pending',
+        serverSynced: false,
+        firestoreSynced: false,
       };
-      onUpdateStateRef.current(syncedState);
-      await saveStationLocalState(syncedState);
+
+      if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
+        void sendCollectorLocationInCloud({
+          staffToken,
+          stationId: state.station.stationId,
+          collectorCode: resolvedCollectorCode || undefined,
+          collectorName,
+          lat: gpsPosition.lat,
+          lng: gpsPosition.lng,
+          accuracy: gpsPosition.accuracy,
+          lastSubscriberName: selectedSubscriber.subscriberName,
+          lastMeterNumber: selectedSubscriber.meterNumber,
+          zoneStreet: selectedSubscriber.zoneStreet,
+        }).catch(() => {});
+      }
+
+      const updatedSubscribers = state.subscribers.map((s) =>
+        s.id === selectedSubscriber.id
+          ? {
+              ...s,
+              previousDebtYer: nextBalance,
+              appliedReceiptIds: Array.from(
+                new Set([...(s.appliedReceiptIds ?? []), newReceipt.id]),
+              ),
+              syncStatus: 'pending' as const,
+              updatedAt: now,
+            }
+          : s,
+      );
+
+      const updatedSubRecord = updatedSubscribers.find(
+        (s) => s.id === selectedSubscriber.id,
+      );
+
+      const nextLocalState: StationLocalState = {
+        ...state,
+        subscribers: updatedSubscribers,
+        receipts: [newReceipt, ...state.receipts],
+      };
+
+      stateRef.current = nextLocalState;
+      onUpdateState(nextLocalState);
+      await saveStationLocalState(nextLocalState);
+      lastLocalSaveAtRef.current = Date.now();
+
+      setCashPaidInput('');
+      setValidationError(null);
+      setSaveSuccessNotice(
+        `تم تسجيل سند قبض بمبلغ ${formatYer(cashPaidYer)} وخصمه من المستحق. المتبقي على المشترك: ${formatYer(nextBalance)}.`,
+      );
+
+      if (permissions.canSendInvoices) {
+        setSavedInvoiceText(
+          `سند قبض فوري — المشترك ${selectedSubscriber.subscriberName} (عداد ${selectedSubscriber.meterNumber}): ` +
+            `المستحق السابق ${Math.round(previousDebtYer)} ريال، ` +
+            `المدفوع نقداً ${Math.round(cashPaidYer)} ريال، ` +
+            `المتبقي المستحق: ${Math.round(nextBalance)} ريال. ` +
+            `محطة ${state.station.stationName}`,
+        );
+      }
+
+      const syncRes = await dispatchReceiptToCloudBackground({
+        stationId: state.station.stationId,
+        staffToken,
+        receipt: newReceipt,
+        subscriber: updatedSubRecord,
+      }).catch(() => ({
+        synced: false,
+        serverSynced: false,
+        firestoreSynced: false,
+      }));
+
+      if (syncRes.synced || syncRes.serverSynced || syncRes.firestoreSynced) {
+        const latest = stateRef.current;
+        const syncedState: StationLocalState = {
+          ...latest,
+          subscribers: latest.subscribers.map((s) =>
+            s.id === selectedSubscriber.id
+              ? { ...s, syncStatus: syncRes.synced ? ('synced' as const) : s.syncStatus }
+              : s,
+          ),
+          receipts: latest.receipts.map((rc) =>
+            rc.id === newReceipt.id
+              ? {
+                  ...rc,
+                  syncStatus: syncRes.synced ? ('synced' as const) : rc.syncStatus,
+                  serverSynced: syncRes.serverSynced,
+                  firestoreSynced: syncRes.firestoreSynced,
+                }
+              : rc,
+          ),
+        };
+        stateRef.current = syncedState;
+        onUpdateStateRef.current(syncedState);
+        await saveStationLocalState(syncedState);
+      }
+    } finally {
+      isSavingLocalRef.current = false;
     }
   };
 
@@ -1020,329 +1057,392 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       return;
     }
 
-    const now = new Date().toISOString();
-    const readingId = sanitizeFirestoreId(`rd_${Date.now()}`);
-    const collectorName = resolvedCollectorName;
-    const collectorUid =
-      (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
-        .trim()
-        .toUpperCase() ||
-      activeCollector?.id ||
-      state.station.ownerUid;
+    isSavingLocalRef.current = true;
+    lastLocalSaveAtRef.current = Date.now();
+    try {
+      const now = new Date().toISOString();
+      const readingId = sanitizeFirestoreId(`rd_${Date.now()}`);
+      const collectorName = resolvedCollectorName;
+      const collectorUid =
+        (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
+          .trim()
+          .toUpperCase() ||
+        activeCollector?.id ||
+        state.station.ownerUid;
 
-    const isManualWithoutOcr =
-      ocrOriginalReading === null && activeFinalReading !== null;
-    const effectivePhoto = options?.overridePhotoUrl || proofPhotoUrl;
-    const effectiveKb = options?.overridePhotoKb || proofSizeKb;
+      const isManualWithoutOcr =
+        ocrOriginalReading === null && activeFinalReading !== null;
+      const effectivePhoto = options?.overridePhotoUrl || proofPhotoUrl;
+      const effectiveKb = options?.overridePhotoKb || proofSizeKb;
 
-    // 1. Run Gemini Vision-AI photo-vs-reading verification when Admin-enabled
-    let aiVerificationStatus: MeterReading['aiVerificationStatus'] =
-      state.station.aiPhotoVerificationEnabled ? 'pending_offline' : 'skipped';
-    let aiDetectedReading: number | undefined;
-    let aiConfidence: number | undefined;
-    let aiVerificationReason: string | undefined;
-    let aiMismatchTriggered = false;
-    let aiServerAlert: ManagerAlert | null = null;
+      // 1. Run Gemini Vision-AI photo-vs-reading verification when Admin-enabled
+      let aiVerificationStatus: MeterReading['aiVerificationStatus'] =
+        state.station.aiPhotoVerificationEnabled ? 'pending_offline' : 'skipped';
+      let aiDetectedReading: number | undefined;
+      let aiConfidence: number | undefined;
+      let aiVerificationReason: string | undefined;
+      let aiMismatchTriggered = false;
+      let aiServerAlert: ManagerAlert | null = null;
 
-    setAiRedAlertNotice(null);
-    if (
-      state.station.aiPhotoVerificationEnabled &&
-      effectivePhoto &&
-      isOnline &&
-      staffToken &&
-      !isManagerPreview
-    ) {
-      setVerifyingWithAi(true);
-      try {
-        const aiRes = await verifyMeterPhotoWithGemini({
+      setAiRedAlertNotice(null);
+      if (
+        state.station.aiPhotoVerificationEnabled &&
+        effectivePhoto &&
+        isOnline &&
+        staffToken &&
+        !isManagerPreview
+      ) {
+        setVerifyingWithAi(true);
+        try {
+          const aiRes = await verifyMeterPhotoWithGemini({
+            staffToken,
+            stationId: state.station.stationId,
+            imageBase64: effectivePhoto,
+            claimedReading: activeFinalReading,
+            previousReading: prevReading,
+            subscriberId: selectedSubscriber.id,
+            subscriberName: selectedSubscriber.subscriberName,
+            meterNumber: selectedSubscriber.meterNumber,
+            readingId,
+            collectorName,
+          });
+          aiConfidence = aiRes.confidence;
+          if (aiRes.detectedReading !== null) {
+            aiDetectedReading = aiRes.detectedReading;
+          }
+          if (aiRes.matched) {
+            aiVerificationStatus = 'matched';
+          } else {
+            aiVerificationStatus = 'mismatch';
+            aiVerificationReason = aiRes.discrepancyReason;
+            aiMismatchTriggered = true;
+            if (aiRes.alert) {
+              aiServerAlert = {
+                ...aiRes.alert,
+                syncStatus: 'synced',
+                serverSynced: true,
+                firestoreSynced: false,
+              };
+            }
+            setAiRedAlertNotice(
+              `تنبيه أحمر فوري: ${aiRes.discrepancyReason || `صورة العداد (${aiRes.detectedReading ?? 'غير مقروءة'}) لا تطابق القراءة المدخلة (${activeFinalReading})`}`,
+            );
+          }
+        } catch {
+          aiVerificationStatus = 'pending_offline';
+        } finally {
+          setVerifyingWithAi(false);
+        }
+      }
+
+      // Manual edit by collector NO LONGER sends a manual_edit alert or blocks approval;
+      // only lower-than-previous readings or Gemini Vision-AI photo mismatch require manager review.
+      const requiresManagerApproval =
+        Boolean(options?.lowerReason) || aiMismatchTriggered;
+
+      const newReading: MeterReading = {
+        id: readingId,
+        subscriberId: selectedSubscriber.id,
+        meterNumber: selectedSubscriber.meterNumber,
+        subscriberName: selectedSubscriber.subscriberName,
+        previousReading: prevReading,
+        currentReading: activeFinalReading,
+        consumptionKwh,
+        kwhPriceYer: state.station.kwhPriceYer,
+        currentBillYer,
+        previousDebtYer,
+        totalDueYer,
+        // Kept strictly on collector's phone local memory (stripped before Firestore/cloud upload)
+        photoUrl: effectivePhoto,
+        photoSizeKb: effectiveKb,
+        hasLocalPhoto: Boolean(effectivePhoto),
+        readingSource:
+          isManuallyEdited || isManualWithoutOcr ? 'manual_override' : 'camera_ocr',
+        ocrConfidence: ocrResult?.confidence ?? 0,
+        ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
+        wasManuallyEdited: isManuallyEdited || isManualWithoutOcr,
+        ...(isManuallyEdited || isManualWithoutOcr ? { editedAt: now } : {}),
+        approvalStatus: requiresManagerApproval ? 'pending_manager' : 'approved',
+        ...(options?.lowerReason ? { lowerReadingReason: options.lowerReason } : {}),
+        ...(options?.newMeterNumber
+          ? { newMeterNumber: options.newMeterNumber }
+          : {}),
+        ...(typeof options?.openingReading === 'number'
+          ? { openingReading: options.openingReading }
+          : {}),
+        isClosedHouseZero,
+        ...(isClosedHouseZero
+          ? { zeroConsumptionNote: 'استهلاك صفر - بيت مغلق' }
+          : {}),
+        highConsumptionWarning: isHighConsumptionWarning,
+        aiVerificationStatus,
+        ...(typeof aiDetectedReading === 'number' ? { aiDetectedReading } : {}),
+        ...(typeof aiConfidence === 'number' ? { aiConfidence } : {}),
+        ...(aiVerificationReason ? { aiVerificationReason } : {}),
+        ...(gpsPosition
+          ? {
+              gpsLat: gpsPosition.lat,
+              gpsLng: gpsPosition.lng,
+              ...(typeof gpsPosition.accuracy === 'number'
+                ? { gpsAccuracy: Math.round(gpsPosition.accuracy) }
+                : {}),
+            }
+          : {}),
+        collectorUid,
+        collectorName,
+        recordedAt: now,
+        syncStatus: 'pending',
+        serverSynced: false,
+        firestoreSynced: false,
+      };
+
+      if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
+        void sendCollectorLocationInCloud({
           staffToken,
           stationId: state.station.stationId,
-          imageBase64: effectivePhoto,
-          claimedReading: activeFinalReading,
-          previousReading: prevReading,
+          collectorCode: resolvedCollectorCode || undefined,
+          collectorName,
+          lat: gpsPosition.lat,
+          lng: gpsPosition.lng,
+          accuracy: gpsPosition.accuracy,
+          lastSubscriberName: selectedSubscriber.subscriberName,
+          lastMeterNumber: selectedSubscriber.meterNumber,
+          zoneStreet: selectedSubscriber.zoneStreet,
+        }).catch(() => {});
+      }
+
+      const alertsToQueue: ManagerAlert[] = [];
+
+      // 1) Immediate alert ONLY when reading is lower than previous (manual_edit alert removed)
+      if (options?.lowerReason) {
+        alertsToQueue.push({
+          id: sanitizeFirestoreId(`al_low_${Date.now()}`),
+          stationId: state.station.stationId,
+          alertType: 'lower_reading',
+          severity: 'critical',
+          status: 'pending',
+          readingId,
           subscriberId: selectedSubscriber.id,
           subscriberName: selectedSubscriber.subscriberName,
           meterNumber: selectedSubscriber.meterNumber,
-          readingId,
           collectorName,
+          collectorCode: resolvedCollectorCode || undefined,
+          ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
+          editedReading: activeFinalReading,
+          previousReading: prevReading,
+          difference: Math.round((activeFinalReading - prevReading) * 100) / 100,
+          lowerReadingReason: options.lowerReason,
+          ...(options.newMeterNumber
+            ? { newMeterNumber: options.newMeterNumber }
+            : {}),
+          ...(typeof options.openingReading === 'number'
+            ? { openingReading: options.openingReading }
+            : {}),
+          photoUrl: '',
+          createdAt: now,
+          syncStatus: 'pending',
+          serverSynced: false,
+          firestoreSynced: false,
         });
-        aiConfidence = aiRes.confidence;
-        if (aiRes.detectedReading !== null) {
-          aiDetectedReading = aiRes.detectedReading;
-        }
-        if (aiRes.matched) {
-          aiVerificationStatus = 'matched';
-        } else {
-          aiVerificationStatus = 'mismatch';
-          aiVerificationReason = aiRes.discrepancyReason;
-          aiMismatchTriggered = true;
-          if (aiRes.alert) {
-            aiServerAlert = { ...aiRes.alert, syncStatus: 'synced' };
-          }
-          setAiRedAlertNotice(
-            `تنبيه أحمر فوري: ${aiRes.discrepancyReason || `صورة العداد (${aiRes.detectedReading ?? 'غير مقروءة'}) لا تطابق القراءة المدخلة (${activeFinalReading})`}`,
-          );
-        }
-      } catch {
-        aiVerificationStatus = 'pending_offline';
-      } finally {
-        setVerifyingWithAi(false);
       }
-    }
 
-    // Manual edit by collector NO LONGER sends a manual_edit alert or blocks approval;
-    // only lower-than-previous readings or Gemini Vision-AI photo mismatch require manager review.
-    const requiresManagerApproval =
-      Boolean(options?.lowerReason) || aiMismatchTriggered;
+      // 2) Yellow alert if consumption > 3x last-3-months average
+      if (isHighConsumptionWarning) {
+        alertsToQueue.push({
+          id: sanitizeFirestoreId(`al_high_${Date.now() + 1}`),
+          stationId: state.station.stationId,
+          alertType: 'high_consumption',
+          severity: 'warning',
+          status: 'pending',
+          readingId,
+          subscriberId: selectedSubscriber.id,
+          subscriberName: selectedSubscriber.subscriberName,
+          meterNumber: selectedSubscriber.meterNumber,
+          collectorName,
+          collectorCode: resolvedCollectorCode || undefined,
+          editedReading: activeFinalReading,
+          previousReading: prevReading,
+          consumptionKwh,
+          avg3MonthsKwh,
+          photoUrl: '',
+          createdAt: now,
+          syncStatus: 'pending',
+          serverSynced: false,
+          firestoreSynced: false,
+        });
+      }
 
-    const newReading: MeterReading = {
-      id: readingId,
-      subscriberId: selectedSubscriber.id,
-      meterNumber: selectedSubscriber.meterNumber,
-      subscriberName: selectedSubscriber.subscriberName,
-      previousReading: prevReading,
-      currentReading: activeFinalReading,
-      consumptionKwh,
-      kwhPriceYer: state.station.kwhPriceYer,
-      currentBillYer,
-      previousDebtYer,
-      totalDueYer,
-      // Kept strictly on collector's phone local memory (stripped before Firestore/cloud upload)
-      photoUrl: effectivePhoto,
-      photoSizeKb: effectiveKb,
-      hasLocalPhoto: Boolean(effectivePhoto),
-      readingSource:
-        isManuallyEdited || isManualWithoutOcr ? 'manual_override' : 'camera_ocr',
-      ocrConfidence: ocrResult?.confidence ?? 0,
-      ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
-      wasManuallyEdited: isManuallyEdited || isManualWithoutOcr,
-      ...(isManuallyEdited || isManualWithoutOcr ? { editedAt: now } : {}),
-      approvalStatus: requiresManagerApproval ? 'pending_manager' : 'approved',
-      ...(options?.lowerReason ? { lowerReadingReason: options.lowerReason } : {}),
-      ...(options?.newMeterNumber
-        ? { newMeterNumber: options.newMeterNumber }
-        : {}),
-      ...(typeof options?.openingReading === 'number'
-        ? { openingReading: options.openingReading }
-        : {}),
-      isClosedHouseZero,
-      ...(isClosedHouseZero
-        ? { zeroConsumptionNote: 'استهلاك صفر - بيت مغلق' }
-        : {}),
-      highConsumptionWarning: isHighConsumptionWarning,
-      aiVerificationStatus,
-      ...(typeof aiDetectedReading === 'number' ? { aiDetectedReading } : {}),
-      ...(typeof aiConfidence === 'number' ? { aiConfidence } : {}),
-      ...(aiVerificationReason ? { aiVerificationReason } : {}),
-      ...(gpsPosition
-        ? {
-            gpsLat: gpsPosition.lat,
-            gpsLng: gpsPosition.lng,
-            ...(typeof gpsPosition.accuracy === 'number'
-              ? { gpsAccuracy: Math.round(gpsPosition.accuracy) }
-              : {}),
+      // Instant dispatch when online so manager gets notified right away (text-only)
+      let syncedAlerts: ManagerAlert[] = aiServerAlert ? [aiServerAlert] : [];
+      if (isOnline && staffToken && alertsToQueue.length > 0) {
+        const updatedAlerts: ManagerAlert[] = [];
+        for (const al of alertsToQueue) {
+          try {
+            await sendInstantManagerAlert({
+              staffToken,
+              stationId: state.station.stationId,
+              alert: al,
+              reading: newReading,
+            });
+            updatedAlerts.push({
+              ...al,
+              syncStatus: 'synced',
+              serverSynced: true,
+              firestoreSynced: false,
+            });
+          } catch {
+            updatedAlerts.push(al);
           }
-        : {}),
-      collectorUid,
-      collectorName,
-      recordedAt: now,
-      syncStatus: 'pending',
-    };
+        }
+        syncedAlerts = [...syncedAlerts, ...updatedAlerts];
+      } else if (alertsToQueue.length > 0) {
+        syncedAlerts = [...syncedAlerts, ...alertsToQueue];
+      }
 
-    if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
-      void sendCollectorLocationInCloud({
+      const nextReceipts = [...state.receipts];
+      const debtAfterCashOnly = Math.max(0, previousDebtYer - cashPaidYer);
+      const effectiveRemainingAfterSave = requiresManagerApproval
+        ? debtAfterCashOnly
+        : remainingBalanceYer;
+
+      let createdReceipt: PaymentReceipt | undefined;
+      if (cashPaidYer > 0 && permissions.canCollectCash) {
+        createdReceipt = {
+          id: sanitizeFirestoreId(`rc_${Date.now()}`),
+          subscriberId: selectedSubscriber.id,
+          meterNumber: selectedSubscriber.meterNumber,
+          subscriberName: selectedSubscriber.subscriberName,
+          readingId,
+          amountPaidYer: cashPaidYer,
+          remainingBalanceYer: effectiveRemainingAfterSave,
+          collectorUid,
+          collectorName,
+          paidAt: now,
+          syncStatus: 'pending',
+          serverSynced: false,
+          firestoreSynced: false,
+        };
+        nextReceipts.unshift(createdReceipt);
+      }
+
+      const updatedSubscribers = state.subscribers.map((s) => {
+        if (s.id !== selectedSubscriber.id) return s;
+        if (requiresManagerApproval) {
+          if (createdReceipt) {
+            return {
+              ...s,
+              previousDebtYer: debtAfterCashOnly,
+              appliedReceiptIds: Array.from(
+                new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]),
+              ),
+              syncStatus: 'pending' as const,
+              updatedAt: now,
+            };
+          }
+          return s;
+        }
+        const nextAppliedRd = Array.from(
+          new Set([...(s.appliedReadingIds ?? []), readingId]),
+        );
+        const nextAppliedRc = createdReceipt
+          ? Array.from(new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]))
+          : s.appliedReceiptIds;
+        return {
+          ...s,
+          previousReading: prevReading,
+          currentReading: activeFinalReading,
+          previousDebtYer: remainingBalanceYer,
+          appliedReadingIds: nextAppliedRd,
+          ...(nextAppliedRc ? { appliedReceiptIds: nextAppliedRc } : {}),
+          syncStatus: 'pending' as const,
+          updatedAt: now,
+        };
+      });
+
+      const updatedSubRecord = updatedSubscribers.find(
+        (s) => s.id === selectedSubscriber.id,
+      );
+
+      const nextLocalState: StationLocalState = {
+        ...state,
+        subscribers: updatedSubscribers,
+        readings: [newReading, ...state.readings],
+        receipts: nextReceipts,
+        alerts: [...syncedAlerts, ...(state.alerts ?? [])],
+      };
+
+      stateRef.current = nextLocalState;
+      onUpdateState(nextLocalState);
+      await saveStationLocalState(nextLocalState);
+      lastLocalSaveAtRef.current = Date.now();
+
+      // Keep meter photo permanently in IndexedDB and attach the approved reading value
+      if (currentPhotoEntryId) {
+        void updateLocalMeterPhotoReading(
+          state.station.stationId,
+          currentPhotoEntryId,
+          activeFinalReading,
+        ).then(setLocalPhotos);
+      }
+
+      // Immediate non-blocking background dispatch (number + meterNumber + recordedAt ONLY, zero photo)
+      void dispatchReadingToCloudBackground({
+        stationId: state.station.stationId,
         staffToken,
-        stationId: state.station.stationId,
-        collectorCode: resolvedCollectorCode || undefined,
-        collectorName,
-        lat: gpsPosition.lat,
-        lng: gpsPosition.lng,
-        accuracy: gpsPosition.accuracy,
-        lastSubscriberName: selectedSubscriber.subscriberName,
-        lastMeterNumber: selectedSubscriber.meterNumber,
-        zoneStreet: selectedSubscriber.zoneStreet,
-      }).catch(() => {});
-    }
-
-    const alertsToQueue: ManagerAlert[] = [];
-
-    // 1) Immediate alert ONLY when reading is lower than previous (manual_edit alert removed)
-    if (options?.lowerReason) {
-      alertsToQueue.push({
-        id: sanitizeFirestoreId(`al_low_${Date.now()}`),
-        stationId: state.station.stationId,
-        alertType: 'lower_reading',
-        severity: 'critical',
-        status: 'pending',
-        readingId,
-        subscriberId: selectedSubscriber.id,
-        subscriberName: selectedSubscriber.subscriberName,
-        meterNumber: selectedSubscriber.meterNumber,
-        collectorName,
-        collectorCode: resolvedCollectorCode || undefined,
-        ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
-        editedReading: activeFinalReading,
-        previousReading: prevReading,
-        difference: Math.round((activeFinalReading - prevReading) * 100) / 100,
-        lowerReadingReason: options.lowerReason,
-        ...(options.newMeterNumber
-          ? { newMeterNumber: options.newMeterNumber }
-          : {}),
-        ...(typeof options.openingReading === 'number'
-          ? { openingReading: options.openingReading }
-          : {}),
-        photoUrl: '',
-        createdAt: now,
-        syncStatus: 'pending',
-      });
-    }
-
-    // 2) Yellow alert if consumption > 3x last-3-months average
-    if (isHighConsumptionWarning) {
-      alertsToQueue.push({
-        id: sanitizeFirestoreId(`al_high_${Date.now() + 1}`),
-        stationId: state.station.stationId,
-        alertType: 'high_consumption',
-        severity: 'warning',
-        status: 'pending',
-        readingId,
-        subscriberId: selectedSubscriber.id,
-        subscriberName: selectedSubscriber.subscriberName,
-        meterNumber: selectedSubscriber.meterNumber,
-        collectorName,
-        collectorCode: resolvedCollectorCode || undefined,
-        editedReading: activeFinalReading,
-        previousReading: prevReading,
-        consumptionKwh,
-        avg3MonthsKwh,
-        photoUrl: '',
-        createdAt: now,
-        syncStatus: 'pending',
-      });
-    }
-
-    // Instant dispatch when online so manager gets notified right away (text-only)
-    let syncedAlerts: ManagerAlert[] = aiServerAlert ? [aiServerAlert] : [];
-    if (isOnline && staffToken && alertsToQueue.length > 0) {
-      const updatedAlerts: ManagerAlert[] = [];
-      for (const al of alertsToQueue) {
-        try {
-          await sendInstantManagerAlert({
-            staffToken,
-            stationId: state.station.stationId,
-            alert: al,
-            reading: newReading,
-          });
-          updatedAlerts.push({ ...al, syncStatus: 'synced' });
-        } catch {
-          updatedAlerts.push(al);
+        reading: newReading,
+        subscriber: updatedSubRecord,
+        receipt: createdReceipt,
+        alerts: syncedAlerts,
+      }).then(async (res) => {
+        if (
+          !res.synced &&
+          !res.serverSynced &&
+          !res.firestoreReadingSynced &&
+          !res.firestoreReceiptSynced
+        ) {
+          return;
         }
-      }
-      syncedAlerts = [...syncedAlerts, ...updatedAlerts];
-    } else if (alertsToQueue.length > 0) {
-      syncedAlerts = [...syncedAlerts, ...alertsToQueue];
-    }
-
-    const nextReceipts = [...state.receipts];
-    const debtAfterCashOnly = Math.max(0, previousDebtYer - cashPaidYer);
-    const effectiveRemainingAfterSave = requiresManagerApproval
-      ? debtAfterCashOnly
-      : remainingBalanceYer;
-
-    let createdReceipt: PaymentReceipt | undefined;
-    if (cashPaidYer > 0 && permissions.canCollectCash) {
-      createdReceipt = {
-        id: sanitizeFirestoreId(`rc_${Date.now()}`),
-        subscriberId: selectedSubscriber.id,
-        meterNumber: selectedSubscriber.meterNumber,
-        subscriberName: selectedSubscriber.subscriberName,
-        readingId,
-        amountPaidYer: cashPaidYer,
-        remainingBalanceYer: effectiveRemainingAfterSave,
-        collectorUid,
-        collectorName,
-        paidAt: now,
-        syncStatus: 'pending',
-      };
-      nextReceipts.unshift(createdReceipt);
-    }
-
-    const updatedSubscribers = state.subscribers.map((s) => {
-      if (s.id !== selectedSubscriber.id) return s;
-      if (requiresManagerApproval) {
-        if (cashPaidYer > 0 && permissions.canCollectCash) {
-          return {
-            ...s,
-            previousDebtYer: debtAfterCashOnly,
-            syncStatus: 'pending' as const,
-            updatedAt: now,
-          };
-        }
-        return s;
-      }
-      return {
-        ...s,
-        previousReading: prevReading,
-        currentReading: activeFinalReading,
-        previousDebtYer: remainingBalanceYer,
-        syncStatus: 'pending' as const,
-        updatedAt: now,
-      };
-    });
-
-    const updatedSubRecord = updatedSubscribers.find(
-      (s) => s.id === selectedSubscriber.id,
-    );
-
-    const nextLocalState: StationLocalState = {
-      ...state,
-      subscribers: updatedSubscribers,
-      readings: [newReading, ...state.readings],
-      receipts: nextReceipts,
-      alerts: [...syncedAlerts, ...(state.alerts ?? [])],
-    };
-
-    onUpdateState(nextLocalState);
-
-    // Keep meter photo permanently in IndexedDB and attach the approved reading value
-    if (currentPhotoEntryId) {
-      void updateLocalMeterPhotoReading(
-        state.station.stationId,
-        currentPhotoEntryId,
-        activeFinalReading,
-      ).then(setLocalPhotos);
-    }
-
-    // Immediate non-blocking background dispatch (number + meterNumber + recordedAt ONLY, zero photo)
-    void dispatchReadingToCloudBackground({
-      stationId: state.station.stationId,
-      staffToken,
-      reading: newReading,
-      subscriber: updatedSubRecord,
-      receipt: createdReceipt,
-      alerts: syncedAlerts,
-    }).then((didSync) => {
-      if (!didSync) return;
-      const latest = stateRef.current;
-      onUpdateStateRef.current({
-        ...latest,
-        readings: latest.readings.map((r) =>
-          r.id === readingId ? { ...r, syncStatus: 'synced' as const } : r,
-        ),
-        subscribers: latest.subscribers.map((s) =>
-          s.id === selectedSubscriber.id
-            ? { ...s, syncStatus: 'synced' as const }
-            : s,
-        ),
-        receipts: createdReceipt
-          ? latest.receipts.map((rc) =>
-              rc.id === createdReceipt.id
-                ? { ...rc, syncStatus: 'synced' as const }
-                : rc,
-            )
-          : latest.receipts,
+        const latest = stateRef.current;
+        const syncedState: StationLocalState = {
+          ...latest,
+          readings: latest.readings.map((r) =>
+            r.id === readingId
+              ? {
+                  ...r,
+                  syncStatus: res.synced ? ('synced' as const) : r.syncStatus,
+                  serverSynced: res.serverSynced,
+                  firestoreSynced: res.firestoreReadingSynced,
+                }
+              : r,
+          ),
+          subscribers: latest.subscribers.map((s) =>
+            s.id === selectedSubscriber.id
+              ? {
+                  ...s,
+                  syncStatus: res.synced ? ('synced' as const) : s.syncStatus,
+                }
+              : s,
+          ),
+          receipts: createdReceipt
+            ? latest.receipts.map((rc) =>
+                rc.id === createdReceipt.id
+                  ? {
+                      ...rc,
+                      syncStatus:
+                        res.serverSynced || res.firestoreReceiptSynced
+                          ? ('synced' as const)
+                          : rc.syncStatus,
+                      serverSynced: res.serverSynced,
+                      firestoreSynced: res.firestoreReceiptSynced,
+                    }
+                  : rc,
+              )
+            : latest.receipts,
+        };
+        stateRef.current = syncedState;
+        onUpdateStateRef.current(syncedState);
+        await saveStationLocalState(syncedState);
       });
-    });
 
     setFinalReadingInput('');
     setOcrResult(null);
@@ -1393,26 +1493,29 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         : 'تم حفظ القراءة والصورة محلياً في الهاتف — ستُرسل القراءة تلقائياً فور عودة الإنترنت.',
     );
 
-    if (permissions.canSendInvoices) {
-      const invoiceMsg = buildArabicInvoiceMessage({
-        subscriberName: selectedSubscriber.subscriberName,
-        meterNumber: selectedSubscriber.meterNumber,
-        previousReading: prevReading,
-        currentReading: activeFinalReading,
-        consumptionKwh,
-        currentBillYer,
-        previousDebtYer,
-        totalDueYer,
-        ...(cashPaidYer > 0
-          ? { paidYer: cashPaidYer, remainingBalanceYer }
-          : {}),
-        stationName: state.station.stationName,
-      });
-      setSavedInvoiceText(
-        isClosedHouseZero
-          ? `${invoiceMsg}\nملاحظة الحالة: استهلاك صفر - بيت مغلق.`
-          : invoiceMsg,
-      );
+      if (permissions.canSendInvoices) {
+        const invoiceMsg = buildArabicInvoiceMessage({
+          subscriberName: selectedSubscriber.subscriberName,
+          meterNumber: selectedSubscriber.meterNumber,
+          previousReading: prevReading,
+          currentReading: activeFinalReading,
+          consumptionKwh,
+          currentBillYer,
+          previousDebtYer,
+          totalDueYer,
+          ...(cashPaidYer > 0
+            ? { paidYer: cashPaidYer, remainingBalanceYer }
+            : {}),
+          stationName: state.station.stationName,
+        });
+        setSavedInvoiceText(
+          isClosedHouseZero
+            ? `${invoiceMsg}\nملاحظة الحالة: استهلاك صفر - بيت مغلق.`
+            : invoiceMsg,
+        );
+      }
+    } finally {
+      isSavingLocalRef.current = false;
     }
   };
 

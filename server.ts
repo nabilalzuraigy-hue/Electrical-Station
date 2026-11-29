@@ -56,6 +56,8 @@ interface SubscriberRecord {
   last3MonthsAvgKwh?: number;
   zoneStreet: string;
   sequenceOrder: number;
+  appliedReadingIds?: string[];
+  appliedReceiptIds?: string[];
   updatedAt: string;
 }
 
@@ -585,29 +587,44 @@ async function requireAdminOrFirebaseAdmin(
   res.status(401).json({ error: 'جلسة الأدمن المطور مطلوبة.' });
 }
 
-function requireStaff(req: Request, res: Response, next: NextFunction): void {
-  const session = extractBearer(req);
-  if (!session) {
-    res.status(401).json({ error: 'جلسة الدخول منتهية أو غير صالحة.' });
-    return;
-  }
-  const stationId = req.params.stationId;
-  if (
-    session.role !== 'admin' &&
-    (!session.stationId || session.stationId !== stationId)
-  ) {
-    res.status(403).json({ error: 'غير مصرح بالوصول إلى بيانات محطة أخرى.' });
-    return;
-  }
-  if (session.role !== 'admin' && session.code) {
-    const codeRec = store.codes[session.code];
-    if (!codeRec || !codeRec.active) {
-      res.status(403).json({ error: 'تم إيقاف هذا الكود من قِبل الإدارة.' });
+async function requireStaff(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const session = extractBearer(req);
+    if (!session) {
+      res.status(401).json({ error: 'جلسة الدخول منتهية أو غير صالحة.' });
       return;
     }
+    const stationId = req.params.stationId;
+    if (
+      session.role !== 'admin' &&
+      (!session.stationId || session.stationId !== stationId)
+    ) {
+      res.status(403).json({ error: 'غير مصرح بالوصول إلى بيانات محطة أخرى.' });
+      return;
+    }
+    if (session.role !== 'admin') {
+      const missingStation = !store.stations[stationId];
+      const missingCode = Boolean(session.code && !store.codes[session.code]);
+      if ((missingStation || missingCode) && session.code) {
+        await tryHydrateStaffCodeFromFirestore(session.code);
+      }
+      if (session.code) {
+        const codeRec = store.codes[session.code];
+        if (!codeRec || !codeRec.active) {
+          res.status(403).json({ error: 'تم إيقاف هذا الكود من قِبل الإدارة.' });
+          return;
+        }
+      }
+    }
+    (req as Request & { session: SessionPayload }).session = session;
+    next();
+  } catch (err) {
+    next(err);
   }
-  (req as Request & { session: SessionPayload }).session = session;
-  next();
 }
 
 function normalizeCode(raw: unknown): string {
@@ -763,6 +780,262 @@ interface FirestoreRestValue {
   timestampValue?: string;
 }
 
+function dedupeStringsServer(items: string[] | undefined): string[] {
+  if (!items || items.length === 0) return [];
+  return Array.from(new Set(items.filter(Boolean)));
+}
+
+function mergeSubscriberRecordsServer(
+  existing: SubscriberRecord | undefined,
+  incoming: SubscriberRecord,
+): SubscriberRecord {
+  if (!existing) return incoming;
+  const mergedAppliedRd = dedupeStringsServer([
+    ...(existing.appliedReadingIds ?? []),
+    ...(incoming.appliedReadingIds ?? []),
+  ]);
+  const mergedAppliedRc = dedupeStringsServer([
+    ...(existing.appliedReceiptIds ?? []),
+    ...(incoming.appliedReceiptIds ?? []),
+  ]);
+
+  const exTs = String(existing.updatedAt ?? '');
+  const inTs = String(incoming.updatedAt ?? '');
+
+  const incomingIsNewer =
+    inTs > exTs ||
+    (inTs === exTs &&
+      (incoming.appliedReceiptIds?.length ?? 0) +
+        (incoming.appliedReadingIds?.length ?? 0) >=
+        (existing.appliedReceiptIds?.length ?? 0) +
+          (existing.appliedReadingIds?.length ?? 0));
+
+  const base = incomingIsNewer ? incoming : existing;
+  const other = incomingIsNewer ? existing : incoming;
+
+  return {
+    ...other,
+    ...base,
+    ...(mergedAppliedRd.length > 0 ? { appliedReadingIds: mergedAppliedRd } : {}),
+    ...(mergedAppliedRc.length > 0 ? { appliedReceiptIds: mergedAppliedRc } : {}),
+    updatedAt: inTs >= exTs ? inTs : exTs,
+  };
+}
+
+function reconcileBucketSubscribersServer(bucket: StationDataBucket): void {
+  const readings = Object.values(bucket.readings ?? {});
+  const receipts = Object.values(bucket.receipts ?? {});
+
+  const rdBySubId = new Map<string, MeterReadingRecord[]>();
+  const rdByMeter = new Map<string, MeterReadingRecord[]>();
+  for (const r of readings) {
+    if (!r?.id) continue;
+    if (r.approvalStatus === 'rejected' || r.approvalStatus === 'pending_manager') {
+      continue;
+    }
+    if (r.subscriberId) {
+      const list = rdBySubId.get(r.subscriberId) ?? [];
+      list.push(r);
+      rdBySubId.set(r.subscriberId, list);
+    }
+    if (r.meterNumber) {
+      const list = rdByMeter.get(r.meterNumber) ?? [];
+      list.push(r);
+      rdByMeter.set(r.meterNumber, list);
+    }
+  }
+
+  const rcBySubId = new Map<string, PaymentReceiptRecord[]>();
+  const rcByMeter = new Map<string, PaymentReceiptRecord[]>();
+  for (const rc of receipts) {
+    if (!rc?.id || !(Number(rc.amountPaidYer) > 0)) continue;
+    if (rc.subscriberId) {
+      const list = rcBySubId.get(rc.subscriberId) ?? [];
+      list.push(rc);
+      rcBySubId.set(rc.subscriberId, list);
+    }
+    if (rc.meterNumber) {
+      const list = rcByMeter.get(rc.meterNumber) ?? [];
+      list.push(rc);
+      rcByMeter.set(rc.meterNumber, list);
+    }
+  }
+
+  for (const [subKey, sub] of Object.entries(bucket.subscribers ?? {})) {
+    const subReadingsMap = new Map<string, MeterReadingRecord>();
+    for (const r of rdBySubId.get(sub.id) ?? []) subReadingsMap.set(r.id, r);
+    for (const r of rdByMeter.get(sub.meterNumber) ?? []) {
+      if (!r.subscriberId || r.subscriberId === sub.id || !subReadingsMap.has(r.id)) {
+        subReadingsMap.set(r.id, r);
+      }
+    }
+
+    const subReceiptsMap = new Map<string, PaymentReceiptRecord>();
+    for (const rc of rcBySubId.get(sub.id) ?? []) subReceiptsMap.set(rc.id, rc);
+    for (const rc of rcByMeter.get(sub.meterNumber) ?? []) {
+      if (!rc.subscriberId || rc.subscriberId === sub.id || !subReceiptsMap.has(rc.id)) {
+        subReceiptsMap.set(rc.id, rc);
+      }
+    }
+
+    const subReadings = Array.from(subReadingsMap.values());
+    const subReceipts = Array.from(subReceiptsMap.values());
+    if (subReadings.length === 0 && subReceipts.length === 0) continue;
+
+    type TimelineEvent =
+      | { kind: 'reading'; ts: string; reading: MeterReadingRecord }
+      | { kind: 'receipt'; ts: string; receipt: PaymentReceiptRecord };
+
+    const timeline: TimelineEvent[] = [
+      ...subReadings.map((reading) => ({
+        kind: 'reading' as const,
+        ts: String(reading.recordedAt ?? ''),
+        reading,
+      })),
+      ...subReceipts.map((receipt) => ({
+        kind: 'receipt' as const,
+        ts: String(receipt.paidAt ?? ''),
+        receipt,
+      })),
+    ];
+
+    timeline.sort((a, b) => {
+      const cmp = a.ts.localeCompare(b.ts);
+      if (cmp !== 0) return cmp;
+      if (a.kind === b.kind) return 0;
+      return a.kind === 'reading' ? -1 : 1;
+    });
+
+    const appliedRd = new Set<string>(sub.appliedReadingIds ?? []);
+    const appliedRc = new Set<string>(sub.appliedReceiptIds ?? []);
+    const hadTracking = appliedRd.size > 0 || appliedRc.size > 0;
+
+    let nextPrev = Number(sub.previousReading) || 0;
+    let nextCurr = Number(sub.currentReading) || 0;
+    let nextDebt = Math.max(0, Number(sub.previousDebtYer) || 0);
+    let nextUpdatedAt = String(sub.updatedAt ?? '');
+    let changed = false;
+
+    const latestApprovedReading =
+      subReadings.length > 0
+        ? [...subReadings].sort((a, b) =>
+            String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+          )[0]
+        : null;
+
+    for (const ev of timeline) {
+      if (ev.kind === 'reading') {
+        const rd = ev.reading;
+        if (appliedRd.has(rd.id)) continue;
+
+        const rdTs = String(rd.recordedAt ?? '');
+        const alreadyMatchesLegacy =
+          !hadTracking &&
+          nextUpdatedAt >= rdTs &&
+          Math.abs(nextCurr - rd.currentReading) < 0.01 &&
+          Math.abs(nextPrev - rd.previousReading) < 0.01;
+
+        if (alreadyMatchesLegacy) {
+          appliedRd.add(rd.id);
+          continue;
+        }
+
+        const canApplyReading =
+          rdTs > nextUpdatedAt ||
+          (!hadTracking &&
+            Math.abs(nextCurr - rd.previousReading) < 0.01 &&
+            rd.currentReading >= nextCurr);
+
+        if (canApplyReading) {
+          nextPrev = Number(rd.previousReading) || 0;
+          nextCurr = Number(rd.currentReading) || 0;
+          if (Math.abs(nextDebt - (Number(rd.previousDebtYer) || 0)) < 0.5) {
+            nextDebt = Math.max(0, Number(rd.totalDueYer) || 0);
+          } else {
+            nextDebt = Math.max(0, nextDebt + (Number(rd.currentBillYer) || 0));
+          }
+          if (rdTs > nextUpdatedAt) {
+            nextUpdatedAt = rdTs;
+          }
+          changed = true;
+        }
+        appliedRd.add(rd.id);
+      } else {
+        const rc = ev.receipt;
+        if (appliedRc.has(rc.id)) continue;
+
+        const rcTs = String(rc.paidAt ?? '');
+        const alreadyMatchesLegacy =
+          !hadTracking &&
+          nextUpdatedAt >= rcTs &&
+          Math.abs(nextDebt - rc.remainingBalanceYer) < 0.5;
+
+        if (alreadyMatchesLegacy) {
+          appliedRc.add(rc.id);
+          continue;
+        }
+
+        const supersededByAlreadyAppliedNewerReading =
+          Boolean(latestApprovedReading) &&
+          latestApprovedReading!.id !== rc.readingId &&
+          String(latestApprovedReading!.recordedAt ?? '') > rcTs &&
+          appliedRd.has(latestApprovedReading!.id) &&
+          Number(latestApprovedReading!.previousDebtYer) <=
+            Number(rc.remainingBalanceYer) + 0.5 &&
+          nextUpdatedAt >= String(latestApprovedReading!.recordedAt ?? '');
+
+        if (supersededByAlreadyAppliedNewerReading) {
+          appliedRc.add(rc.id);
+          continue;
+        }
+
+        const paid = Math.max(0, Number(rc.amountPaidYer) || 0);
+        if (paid > 0) {
+          nextDebt = Math.max(0, nextDebt - paid);
+          if (rcTs > nextUpdatedAt) {
+            nextUpdatedAt = rcTs;
+          }
+          changed = true;
+        }
+        appliedRc.add(rc.id);
+      }
+    }
+
+    const nextAppliedRdArr = Array.from(appliedRd);
+    const nextAppliedRcArr = Array.from(appliedRc);
+    const trackingChanged =
+      nextAppliedRdArr.length !== (sub.appliedReadingIds?.length ?? 0) ||
+      nextAppliedRcArr.length !== (sub.appliedReceiptIds?.length ?? 0);
+
+    if (changed || trackingChanged) {
+      bucket.subscribers[subKey] = {
+        ...sub,
+        previousReading: nextPrev,
+        currentReading: nextCurr,
+        previousDebtYer: nextDebt,
+        appliedReadingIds: nextAppliedRdArr,
+        appliedReceiptIds: nextAppliedRcArr,
+        updatedAt: nextUpdatedAt,
+      };
+    }
+  }
+}
+
+function findBucketSubscriber(
+  bucket: StationDataBucket,
+  subId: string,
+  meterNumber?: unknown,
+): SubscriberRecord | undefined {
+  if (subId && bucket.subscribers[subId]) {
+    return bucket.subscribers[subId];
+  }
+  const meter = String(meterNumber ?? '').trim();
+  if (!meter) return undefined;
+  return Object.values(bucket.subscribers).find(
+    (s) => s.meterNumber.trim() === meter,
+  );
+}
+
 function mergeBucketDataIntoStore(
   stationId: string,
   bucketIn: Partial<StationDataBucket>,
@@ -776,15 +1049,210 @@ function mergeBucketDataIntoStore(
     collectorLocations: bucketIn.collectorLocations ?? {},
   });
   const target = getBucket(stationId);
-  Object.assign(target.subscribers, cleanBucket.subscribers);
-  Object.assign(target.readings, cleanBucket.readings);
-  Object.assign(target.receipts, cleanBucket.receipts);
-  Object.assign(target.alerts, cleanBucket.alerts);
+
+  for (const [subKey, incomingSub] of Object.entries(cleanBucket.subscribers)) {
+    if (!incomingSub) continue;
+    target.subscribers[subKey] = mergeSubscriberRecordsServer(
+      target.subscribers[subKey],
+      incomingSub,
+    );
+  }
+
+  for (const [rdKey, incomingRd] of Object.entries(cleanBucket.readings)) {
+    if (!incomingRd) continue;
+    const existing = target.readings[rdKey];
+    if (!existing) {
+      target.readings[rdKey] = incomingRd;
+    } else {
+      const keepStatus =
+        existing.approvalStatus === 'approved' || existing.approvalStatus === 'rejected'
+          ? existing.approvalStatus
+          : incomingRd.approvalStatus;
+      target.readings[rdKey] = {
+        ...existing,
+        ...incomingRd,
+        approvalStatus: keepStatus,
+        hasLocalPhoto: Boolean(existing.hasLocalPhoto || incomingRd.hasLocalPhoto),
+      };
+    }
+  }
+
+  for (const [rcKey, incomingRc] of Object.entries(cleanBucket.receipts)) {
+    if (!incomingRc) continue;
+    if (!target.receipts[rcKey]) {
+      target.receipts[rcKey] = incomingRc;
+    }
+  }
+
+  for (const [alKey, incomingAl] of Object.entries(cleanBucket.alerts)) {
+    if (!incomingAl) continue;
+    const existing = target.alerts[alKey];
+    if (!existing || (existing.status === 'pending' && incomingAl.status !== 'pending')) {
+      target.alerts[alKey] = incomingAl;
+    }
+  }
+
   Object.assign(target.expenses ?? {}, cleanBucket.expenses ?? {});
-  Object.assign(
-    target.collectorLocations ?? {},
+  for (const [locKey, incomingLoc] of Object.entries(
     cleanBucket.collectorLocations ?? {},
-  );
+  )) {
+    if (!incomingLoc) continue;
+    if (!target.collectorLocations) target.collectorLocations = {};
+    const existing = target.collectorLocations[locKey];
+    if (
+      !existing ||
+      String(incomingLoc.updatedAt ?? '') >= String(existing.updatedAt ?? '')
+    ) {
+      target.collectorLocations[locKey] = incomingLoc;
+    }
+  }
+
+  reconcileBucketSubscribersServer(target);
+}
+
+function readRestNum(v?: FirestoreRestValue): number {
+  if (!v) return 0;
+  if (typeof v.doubleValue === 'number') return v.doubleValue;
+  if (typeof v.integerValue === 'string') return Number(v.integerValue) || 0;
+  return 0;
+}
+
+function readRestStr(v?: FirestoreRestValue): string {
+  return typeof v?.stringValue === 'string' ? v.stringValue : '';
+}
+
+function readRestTs(v?: FirestoreRestValue): string {
+  if (typeof v?.timestampValue === 'string') return v.timestampValue;
+  if (typeof v?.stringValue === 'string') return v.stringValue;
+  return new Date().toISOString();
+}
+
+async function fetchFirestoreSubcollectionDocs(
+  stationId: string,
+  subcollection: 'readings' | 'receipts' | 'alerts',
+): Promise<Array<{ id: string; fields: Record<string, FirestoreRestValue> }>> {
+  const results: Array<{ id: string; fields: Record<string, FirestoreRestValue> }> = [];
+  let pageToken = '';
+  for (let page = 0; page < 4; page++) {
+    const url =
+      `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}/${subcollection}?pageSize=500` +
+      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+    const resp = await fetch(url);
+    if (!resp.ok) break;
+    const json = (await resp.json()) as {
+      documents?: Array<{
+        name?: string;
+        fields?: Record<string, FirestoreRestValue>;
+      }>;
+      nextPageToken?: string;
+    };
+    for (const d of json.documents ?? []) {
+      const id = d.name?.split('/').pop();
+      if (id && d.fields) {
+        results.push({ id, fields: d.fields });
+      }
+    }
+    if (!json.nextPageToken) break;
+    pageToken = json.nextPageToken;
+  }
+  return results;
+}
+
+async function hydrateStationActivityFromFirestore(stationId: string): Promise<void> {
+  try {
+    const [rdDocs, rcDocs, alDocs] = await Promise.all([
+      fetchFirestoreSubcollectionDocs(stationId, 'readings'),
+      fetchFirestoreSubcollectionDocs(stationId, 'receipts'),
+      fetchFirestoreSubcollectionDocs(stationId, 'alerts'),
+    ]);
+
+    if (rdDocs.length === 0 && rcDocs.length === 0 && alDocs.length === 0) {
+      return;
+    }
+
+    const readings: Record<string, MeterReadingRecord> = {};
+    for (const d of rdDocs) {
+      const f = d.fields;
+      const aiStatus = readRestStr(f.aiVerificationStatus);
+      readings[d.id] = {
+        id: d.id,
+        subscriberId: readRestStr(f.subscriberId),
+        meterNumber: readRestStr(f.meterNumber),
+        subscriberName: readRestStr(f.subscriberName),
+        previousReading: readRestNum(f.previousReading),
+        currentReading: readRestNum(f.currentReading),
+        consumptionKwh: readRestNum(f.consumptionKwh),
+        kwhPriceYer: readRestNum(f.kwhPriceYer),
+        currentBillYer: readRestNum(f.currentBillYer),
+        previousDebtYer: readRestNum(f.previousDebtYer),
+        totalDueYer: readRestNum(f.totalDueYer),
+        photoUrl: '',
+        photoSizeKb: 0,
+        hasLocalPhoto: Boolean(f.hasLocalPhoto?.booleanValue),
+        ...(aiStatus === 'matched' ||
+        aiStatus === 'mismatch' ||
+        aiStatus === 'pending_offline'
+          ? { aiVerificationStatus: aiStatus }
+          : {}),
+        collectorCode: readRestStr(f.collectorUid),
+        collectorName: readRestStr(f.collectorName) || 'المحصّل',
+        recordedAt: readRestTs(f.recordedAt ?? f.createdAt),
+      };
+    }
+
+    const receipts: Record<string, PaymentReceiptRecord> = {};
+    for (const d of rcDocs) {
+      const f = d.fields;
+      const paid = readRestNum(f.amountPaidYer);
+      if (!(paid > 0)) continue;
+      receipts[d.id] = {
+        id: d.id,
+        subscriberId: readRestStr(f.subscriberId),
+        meterNumber: readRestStr(f.meterNumber),
+        subscriberName: readRestStr(f.subscriberName),
+        readingId: readRestStr(f.readingId),
+        amountPaidYer: paid,
+        remainingBalanceYer: readRestNum(f.remainingBalanceYer),
+        collectorCode: readRestStr(f.collectorUid),
+        collectorName: readRestStr(f.collectorName) || 'المحصّل',
+        paidAt: readRestTs(f.paidAt ?? f.createdAt),
+      };
+    }
+
+    const alerts: Record<string, ManagerAlertRecord> = {};
+    for (const d of alDocs) {
+      const f = d.fields;
+      const alertTypeRaw = readRestStr(f.alertType);
+      alerts[d.id] = {
+        id: d.id,
+        stationId: readRestStr(f.stationId) || stationId,
+        alertType:
+          alertTypeRaw === 'photo_mismatch' ||
+          alertTypeRaw === 'high_consumption' ||
+          alertTypeRaw === 'lower_reading'
+            ? alertTypeRaw
+            : 'lower_reading',
+        severity: readRestStr(f.severity) === 'critical' ? 'critical' : 'warning',
+        status: f.resolved?.booleanValue === true ? 'approved' : 'pending',
+        readingId: readRestStr(f.readingId) || d.id,
+        subscriberId: readRestStr(f.subscriberId),
+        subscriberName: readRestStr(f.subscriberName),
+        meterNumber: readRestStr(f.meterNumber),
+        collectorName: readRestStr(f.collectorName) || 'المحصّل',
+        ...(readRestStr(f.collectorCode)
+          ? { collectorCode: readRestStr(f.collectorCode) }
+          : {}),
+        editedReading: readRestNum(f.editedReading),
+        previousReading: readRestNum(f.previousReading),
+        photoUrl: '',
+        createdAt: readRestTs(f.createdAt),
+      };
+    }
+
+    mergeBucketDataIntoStore(stationId, { readings, receipts, alerts });
+  } catch {
+    // Non-blocking Firestore subcollection hydration
+  }
 }
 
 async function tryHydrateStaffCodeFromFirestore(
@@ -872,6 +1340,7 @@ async function tryHydrateStaffCodeFromFirestore(
       getBucket(station.stationId);
     }
 
+    await hydrateStationActivityFromFirestore(station.stationId);
     saveStore(store);
     return true;
   } catch {
@@ -1585,7 +2054,7 @@ async function startServer() {
     }
 
     for (const stId of Object.keys(store.stations)) {
-      getBucket(stId);
+      reconcileBucketSubscribersServer(getBucket(stId));
     }
     saveStore(store);
 
@@ -2833,10 +3302,15 @@ Inspect the attached electric meter photo carefully:
             .filter((rc) => rc.readingId === reading.id)
             .reduce((sum, rc) => sum + rc.amountPaidYer, 0);
           sub.previousDebtYer = Math.max(0, reading.totalDueYer - paidForReading);
+          sub.appliedReadingIds = dedupeStringsServer([
+            ...(sub.appliedReadingIds ?? []),
+            reading.id,
+          ]);
         }
         sub.updatedAt = now;
       }
 
+      reconcileBucketSubscribersServer(bucket);
       saveStore(store);
       res.json({ ok: true, alert, reading: reading ?? null, subscriber: sub ?? null });
     },
@@ -2885,23 +3359,37 @@ Inspect the attached electric meter photo carefully:
 
     for (const sub of subscribers) {
       const subId = normalizeId(sub?.id);
-      const existing = bucket.subscribers[subId];
+      const existing = findBucketSubscriber(bucket, subId, sub?.meterNumber);
       if (existing) {
-        const incomingPrev =
-          typeof sub?.previousReading === 'number' && Number.isFinite(sub.previousReading)
-            ? Math.max(0, sub.previousReading)
-            : existing.previousReading;
-        const incomingCurr =
-          typeof sub?.currentReading === 'number' && Number.isFinite(sub.currentReading)
-            ? Math.max(0, sub.currentReading)
-            : existing.currentReading;
-        existing.previousReading = incomingPrev;
-        existing.currentReading = Math.max(existing.previousReading, incomingCurr);
-        existing.previousDebtYer = Math.max(0, Number(sub?.previousDebtYer) || 0);
-        existing.updatedAt =
-          typeof sub?.updatedAt === 'string' && sub.updatedAt
-            ? sub.updatedAt
-            : new Date().toISOString();
+        const incomingMerged: SubscriberRecord = {
+          ...existing,
+          previousReading:
+            typeof sub?.previousReading === 'number' && Number.isFinite(sub.previousReading)
+              ? Math.max(0, sub.previousReading)
+              : existing.previousReading,
+          currentReading:
+            typeof sub?.currentReading === 'number' && Number.isFinite(sub.currentReading)
+              ? Math.max(0, sub.currentReading)
+              : existing.currentReading,
+          previousDebtYer:
+            typeof sub?.previousDebtYer === 'number' && Number.isFinite(sub.previousDebtYer)
+              ? Math.max(0, sub.previousDebtYer)
+              : existing.previousDebtYer,
+          ...(Array.isArray(sub?.appliedReadingIds)
+            ? { appliedReadingIds: sub.appliedReadingIds.map(String) }
+            : {}),
+          ...(Array.isArray(sub?.appliedReceiptIds)
+            ? { appliedReceiptIds: sub.appliedReceiptIds.map(String) }
+            : {}),
+          updatedAt:
+            typeof sub?.updatedAt === 'string' && sub.updatedAt
+              ? sub.updatedAt
+              : new Date().toISOString(),
+        };
+        bucket.subscribers[existing.id] = mergeSubscriberRecordsServer(
+          existing,
+          incomingMerged,
+        );
         syncedCount++;
       }
     }
@@ -2914,7 +3402,7 @@ Inspect the attached electric meter photo carefully:
       for (const rd of readings) {
         const rdId = normalizeId(rd?.id);
         const subId = normalizeId(rd?.subscriberId);
-        const sub = bucket.subscribers[subId];
+        const sub = findBucketSubscriber(bucket, subId, rd?.meterNumber);
         if (!sub) continue;
 
         const prev = Math.max(0, Number(rd?.previousReading) || 0);
@@ -2940,7 +3428,7 @@ Inspect the attached electric meter photo carefully:
 
         bucket.readings[rdId] = {
           id: rdId,
-          subscriberId: subId,
+          subscriberId: sub.id,
           meterNumber: String(rd?.meterNumber ?? sub.meterNumber),
           subscriberName: String(rd?.subscriberName ?? sub.subscriberName),
           previousReading: prev,
@@ -2997,18 +3485,6 @@ Inspect the attached electric meter photo carefully:
           collectorName: String(rd?.collectorName ?? session.name),
           recordedAt: String(rd?.recordedAt ?? new Date().toISOString()),
         };
-
-        const rdRecordedAt = String(rd?.recordedAt ?? '');
-        if (
-          approvalStatus === 'approved' &&
-          (!sub.updatedAt || rdRecordedAt >= sub.updatedAt)
-        ) {
-          sub.previousReading = prev;
-          sub.currentReading = cur;
-          if (rdRecordedAt) {
-            sub.updatedAt = rdRecordedAt;
-          }
-        }
 
         if (
           typeof rd?.gpsLat === 'number' &&
@@ -3107,14 +3583,7 @@ Inspect the attached electric meter photo carefully:
       for (const rc of receipts) {
         const rcId = normalizeId(rc?.id);
         const subId = normalizeId(rc?.subscriberId);
-        const targetSub =
-          bucket.subscribers[subId] ??
-          Object.values(bucket.subscribers).find(
-            (s) => s.meterNumber === String(rc?.meterNumber ?? ''),
-          );
-        if (!targetSub) continue;
-
-        const existingRc = bucket.receipts[rcId];
+        const targetSub = findBucketSubscriber(bucket, subId, rc?.meterNumber);
         const amountPaidYer = Math.max(1, Number(rc?.amountPaidYer) || 0);
         const remainingBalanceYer = Math.max(
           0,
@@ -3125,9 +3594,9 @@ Inspect the attached electric meter photo carefully:
 
         bucket.receipts[rcId] = {
           id: rcId,
-          subscriberId: targetSub.id,
-          meterNumber: String(rc?.meterNumber ?? targetSub.meterNumber),
-          subscriberName: String(rc?.subscriberName ?? targetSub.subscriberName),
+          subscriberId: targetSub ? targetSub.id : subId,
+          meterNumber: String(rc?.meterNumber ?? targetSub?.meterNumber ?? ''),
+          subscriberName: String(rc?.subscriberName ?? targetSub?.subscriberName ?? ''),
           readingId,
           amountPaidYer,
           remainingBalanceYer,
@@ -3135,33 +3604,11 @@ Inspect the attached electric meter photo carefully:
           collectorName: String(rc?.collectorName ?? session.name),
           paidAt,
         };
-
-        const hasNewerReading = Object.values(bucket.readings).some(
-          (r) =>
-            r.subscriberId === targetSub.id &&
-            r.approvalStatus !== 'rejected' &&
-            r.id !== readingId &&
-            String(r.recordedAt ?? '') > paidAt,
-        );
-        const subTs = String(targetSub.updatedAt ?? '');
-        const matchesPrePay =
-          Math.abs(
-            targetSub.previousDebtYer - (remainingBalanceYer + amountPaidYer),
-          ) < 1 && targetSub.previousDebtYer > remainingBalanceYer;
-
-        if (
-          !hasNewerReading &&
-          (paidAt >= subTs || (!existingRc && matchesPrePay))
-        ) {
-          targetSub.previousDebtYer = remainingBalanceYer;
-          if (paidAt > subTs) {
-            targetSub.updatedAt = paidAt;
-          }
-        }
         syncedCount++;
       }
     }
 
+    reconcileBucketSubscribersServer(bucket);
     saveStore(store);
     res.json({ ok: true, syncedCount });
   });

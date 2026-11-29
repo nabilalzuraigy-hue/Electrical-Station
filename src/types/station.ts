@@ -144,6 +144,8 @@ export interface ManagerAlert {
   resolvedBy?: string;
   managerNote?: string;
   syncStatus: SyncStatus;
+  serverSynced?: boolean;
+  firestoreSynced?: boolean;
 }
 
 export interface Subscriber {
@@ -159,6 +161,8 @@ export interface Subscriber {
   sequenceOrder: number;
   assignedCollectorId?: string;
   importedLocally?: boolean;
+  appliedReadingIds?: string[];
+  appliedReceiptIds?: string[];
   syncStatus: SyncStatus;
   updatedAt: string;
 }
@@ -201,6 +205,8 @@ export interface MeterReading {
   collectorName: string;
   recordedAt: string;
   syncStatus: SyncStatus;
+  serverSynced?: boolean;
+  firestoreSynced?: boolean;
 }
 
 export interface PaymentReceipt {
@@ -215,6 +221,8 @@ export interface PaymentReceipt {
   collectorName: string;
   paidAt: string;
   syncStatus: SyncStatus;
+  serverSynced?: boolean;
+  firestoreSynced?: boolean;
 }
 
 export interface SubscriberLookupResult {

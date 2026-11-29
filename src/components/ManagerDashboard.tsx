@@ -328,9 +328,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       });
   }, [state.subscribers, searchQuery, zoneFilter]);
 
-  // Auto-poll server & Firestore every 15s (and on reconnect) for seamless silent sync
+  // Auto-poll server & Firestore on mount, visibility focus, reconnect & every 15s
   useEffect(() => {
     if (!staffToken) return;
+    let active = true;
     const syncAndPull = async () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       try {
@@ -341,21 +342,32 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           state.station.stationId,
           staffToken,
         );
-        onUpdateState(updated);
+        if (active) {
+          onUpdateState(updated);
+        }
       } catch {
         // silent background poll
       }
     };
+    void syncAndPull();
     const timer = window.setInterval(() => {
       void syncAndPull();
     }, 15000);
     const onOnline = () => {
       void syncAndPull();
     };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncAndPull();
+      }
+    };
     window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      active = false;
       window.clearInterval(timer);
       window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [
     state.station.stationId,
@@ -1735,6 +1747,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <div>
               <h2 className="text-lg font-bold text-slate-900">
                 سجل المشتركين والعدادات ({filteredSubscribers.length})
+                {state.receipts.length > 0 && (
+                  <span className="mr-2 text-xs font-semibold text-emerald-700">
+                    · سندات القبض: {state.receipts.length}
+                  </span>
+                )}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 مرتّب حسب تسلسل خط السير الميداني · تُرفع القراءات من تطبيق المحصّل الميداني فقط (عرض النتائج للمدير فقط)
