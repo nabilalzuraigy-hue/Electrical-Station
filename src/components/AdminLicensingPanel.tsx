@@ -1,11 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
-  Cloud,
-  CloudDownload,
-  CloudUpload,
   Copy,
-  Database,
   Download,
   FileSpreadsheet,
   FileText,
@@ -13,7 +9,6 @@ import {
   Lock,
   LogOut,
   PlusCircle,
-  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -39,7 +34,6 @@ import {
   parseSubscribersExcelFile,
   refreshOverviewFromFirestoreAdmin,
   resetCodePinAdmin,
-  restoreAdminBackup,
   toggleAccessCodeAdmin,
   toggleStationAiVerificationAdmin,
   toggleStationStatusAdmin,
@@ -48,22 +42,16 @@ import {
 import {
   ADMIN_GOOGLE_EMAIL,
   auth,
-  FIREBASE_DATABASE_ID,
-  FIREBASE_PROJECT_ID,
   formatAuthError,
   formatFirestoreUserMessage,
   isAuthorizedAdminUser,
   signInWithGooglePopup,
 } from '../lib/firebase';
-import {
-  clearCloudVaultLocalCache,
-  isCloudAdminToken,
-} from '../lib/cloudAdminStore';
+import { isCloudAdminToken } from '../lib/cloudAdminStore';
 import { saveDeveloperSession } from '../lib/devicePinAuth';
 import {
-  loadAdminStoreFromFirestore,
+  loadStationTariffSettingsFromFirestore,
   saveAdminStoreToFirestore,
-  type AdminStoreBackupPayload,
 } from '../lib/firestoreBackup';
 import { StationOwnerBrochureModal } from './StationOwnerBrochureModal';
 import type {
@@ -79,22 +67,24 @@ interface AdminLicensingPanelProps {
   adminToken: string | null;
   onAdminAuthenticated: (token: string) => void;
   onLogoutAdmin: () => void;
+  cloudSyncTick?: number;
+  isOnline?: boolean;
 }
 
 export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   adminToken,
   onAdminAuthenticated,
   onLogoutAdmin,
+  cloudSyncTick = 0,
+  isOnline = true,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const jsonBackupInputRef = useRef<HTMLInputElement>(null);
 
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [stations, setStations] = useState<StationConfig[]>([]);
   const [codes, setCodes] = useState<AccessCodeRecord[]>([]);
-  const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [confirmDeleteCode, setConfirmDeleteCode] = useState<string | null>(null);
@@ -105,10 +95,6 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [togglingAiStationId, setTogglingAiStationId] = useState<string | null>(null);
   const [brochureOpen, setBrochureOpen] = useState(false);
 
-  // Cloud Firestore Vault State
-  const [cloudBusy, setCloudBusy] = useState(false);
-  const [cloudStatus, setCloudStatus] = useState<string | null>(null);
-  const [cloudLastSyncAt, setCloudLastSyncAt] = useState<string | null>(null);
   const autoRestoredRef = useRef(false);
 
   // Manual code generation state
@@ -160,83 +146,70 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
   const syncBackupToFirestoreSilently = useCallback(async () => {
     if (!adminToken || !isAuthorizedAdminUser(auth.currentUser)) return;
-    if (isCloudAdminToken(adminToken)) {
-      setCloudLastSyncAt(new Date().toISOString());
-      setCloudStatus(
-        `المزامنة السحابية التلقائية فعّالة مباشرة في مشروع ${FIREBASE_PROJECT_ID}.`,
-      );
-      return;
-    }
+    if (isCloudAdminToken(adminToken)) return;
     try {
       const backup = await fetchAdminBackup(adminToken);
-      const res = await saveAdminStoreToFirestore(backup);
-      if (res.skippedEmptyOverwrite) return;
-      setCloudLastSyncAt(res.updatedAtIso);
-      setCloudStatus(
-        `المزامنة السحابية التلقائية فعّالة في مشروع ${FIREBASE_PROJECT_ID} (${res.stationCount} محطة · ${res.codeCount} كود · ${res.subscriberCount} مشترك).`,
-      );
+      await saveAdminStoreToFirestore(backup);
     } catch {
-      // ignore silent background errors; manual button surfaces details
+      // silent background sync
     }
   }, [adminToken]);
 
+  const enrichStationsWithLiveTariff = useCallback(async (list: StationConfig[]) => {
+    const tariffs = await Promise.all(
+      list.map((st) => loadStationTariffSettingsFromFirestore(st.stationId).catch(() => null)),
+    );
+    return list.map((st, idx) => {
+      const t = tariffs[idx];
+      if (!t) return st;
+      return {
+        ...st,
+        stationName: t.stationName || st.stationName,
+        kwhPriceYer: t.pricePerKwh,
+        minimumFeeYer: t.minCharge,
+        mainGeneratorKwh: t.mainGeneratorKwh,
+      };
+    });
+  }, []);
+
   const loadAdminData = useCallback(async () => {
     if (!adminToken) return;
-    setLoading(true);
     try {
       const data = await fetchAdminOverview(adminToken);
-      setStations(data.stations);
+      const enriched = await enrichStationsWithLiveTariff(data.stations);
+      setStations(enriched);
       setCodes(data.codes);
-      if (data.stations.length > 0) {
-        setTargetStationId((prev) => prev || data.stations[0].stationId);
-        setExcelStationId((prev) => prev || data.stations[0].stationId);
-        setManualSubStationId((prev) => prev || data.stations[0].stationId);
-        setInspectStationId((prev) => prev || data.stations[0].stationId);
+      if (enriched.length > 0) {
+        setTargetStationId((prev) => prev || enriched[0].stationId);
+        setExcelStationId((prev) => prev || enriched[0].stationId);
+        setManualSubStationId((prev) => prev || enriched[0].stationId);
+        setInspectStationId((prev) => prev || enriched[0].stationId);
       }
     } catch (err) {
       setFeedback(
         formatFirestoreUserMessage(err, 'تعذر تحميل بيانات الإدارة.'),
       );
-    } finally {
-      setLoading(false);
     }
-  }, [adminToken]);
+  }, [adminToken, enrichStationsWithLiveTariff]);
 
-  const handleRefreshFromFirestore = useCallback(async () => {
+  const syncOverviewSilentlyOnMount = useCallback(async () => {
     if (!adminToken) return;
-    setLoading(true);
-    setCloudBusy(true);
-    setFeedback(null);
-    setCloudStatus(null);
     try {
       const refreshed = await refreshOverviewFromFirestoreAdmin(adminToken);
-      setStations(refreshed.stations);
+      const enriched = await enrichStationsWithLiveTariff(refreshed.stations);
+      setStations(enriched);
       setCodes(refreshed.codes);
-      const firstId = refreshed.stations[0]?.stationId ?? '';
+      const firstId = enriched[0]?.stationId ?? '';
       if (firstId) {
         setTargetStationId((prev) => prev || firstId);
         setExcelStationId((prev) => prev || firstId);
         setManualSubStationId((prev) => prev || firstId);
         setInspectStationId((prev) => prev || firstId);
       }
-      if (refreshed.updatedAtIso) {
-        setCloudLastSyncAt(refreshed.updatedAtIso);
-      }
-      const msg = `تم تحديث وجلب البيانات من السحابة بنجاح (${refreshed.stations.length} محطة · ${refreshed.codes.length} كود · ${refreshed.subscriberCount} مشترك).`;
-      setCloudStatus(msg);
-      setFeedback(msg);
-    } catch (err) {
-      const msg = formatFirestoreUserMessage(
-        err,
-        'تعذر جلب البيانات من السحابة.',
-      );
-      setCloudStatus(msg);
-      setFeedback(msg);
-    } finally {
-      setLoading(false);
-      setCloudBusy(false);
+    } catch {
+      // silent fallback
     }
-  }, [adminToken]);
+  }, [adminToken, enrichStationsWithLiveTariff]);
 
   const loadStationSubscribers = useCallback(
     async (stationId: string) => {
@@ -286,12 +259,12 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
     if (adminToken && isAuthorizedAdminUser(auth.currentUser)) {
       if (!autoRestoredRef.current) {
         autoRestoredRef.current = true;
-        void handleRefreshFromFirestore();
+        void syncOverviewSilentlyOnMount();
       } else {
         void loadAdminData();
       }
     }
-  }, [adminToken, handleRefreshFromFirestore, loadAdminData]);
+  }, [adminToken, cloudSyncTick, syncOverviewSilentlyOnMount, loadAdminData]);
 
   useEffect(() => {
     if (adminToken && manualSubStationId) {
@@ -303,7 +276,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
     if (adminToken && inspectStationId) {
       void loadStationDetails(inspectStationId);
     }
-  }, [adminToken, inspectStationId, loadStationDetails]);
+  }, [adminToken, inspectStationId, cloudSyncTick, loadStationDetails]);
 
   const handleGoogleAdminLogin = async () => {
     setAuthSubmitting(true);
@@ -677,123 +650,6 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
 
 
-  const handleCloudBackupNow = async () => {
-    if (!adminToken) return;
-    setCloudBusy(true);
-    setCloudStatus(null);
-    try {
-      const backup = await fetchAdminBackup(adminToken);
-      const res = await saveAdminStoreToFirestore(backup);
-      if (res.skippedEmptyOverwrite) {
-        if (res.stationCount > 0 || res.codeCount > 0) {
-          const snap = await loadAdminStoreFromFirestore();
-          if (snap) {
-            const restored = await restoreAdminBackup(adminToken, snap.backup, 'merge');
-            setCloudLastSyncAt(snap.updatedAtIso);
-            setCloudStatus(
-              `تمت حماية بيانات السحابة واستعادتها تلقائياً (${restored.stationCount} محطة · ${restored.codeCount} كود · ${restored.subscriberCount} مشترك).`,
-            );
-            await loadAdminData();
-            if (manualSubStationId) await loadStationSubscribers(manualSubStationId);
-            if (inspectStationId) await loadStationDetails(inspectStationId);
-            return;
-          }
-        }
-        setCloudStatus('لا توجد محطات أو أكواد مسجلة حالياً للحفظ في السحابة.');
-        return;
-      }
-      setCloudLastSyncAt(res.updatedAtIso);
-      setCloudStatus(
-        `تمت المزامنة الفورية مع ${FIREBASE_PROJECT_ID} بنجاح (${res.stationCount} محطة، ${res.codeCount} كود، ${res.subscriberCount} مشترك).`,
-      );
-    } catch (err) {
-      setCloudStatus(
-        formatFirestoreUserMessage(err, 'تعذر حفظ النسخة في سحابة Firebase.'),
-      );
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleCloudRestoreNow = async () => {
-    if (!adminToken) return;
-    setCloudBusy(true);
-    setCloudStatus(null);
-    try {
-      await clearCloudVaultLocalCache();
-      const snap = await loadAdminStoreFromFirestore(true);
-      if (!snap) {
-        setCloudStatus('لا توجد نسخة احتياطية محفوظة في سحابة Firebase حتى الآن.');
-        return;
-      }
-      const res = await restoreAdminBackup(adminToken, snap.backup, 'merge');
-      setCloudLastSyncAt(snap.updatedAtIso);
-      setCloudStatus(
-        `تمت استعادة البيانات من سحابة Firebase بنجاح (${res.stationCount} محطة، ${res.codeCount} كود، ${res.subscriberCount} مشترك).`,
-      );
-      await loadAdminData();
-      if (manualSubStationId) await loadStationSubscribers(manualSubStationId);
-      if (inspectStationId) await loadStationDetails(inspectStationId);
-    } catch (err) {
-      setCloudStatus(
-        formatFirestoreUserMessage(err, 'تعذر الاستعادة من سحابة Firebase.'),
-      );
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleDownloadJsonBackup = async () => {
-    if (!adminToken) return;
-    try {
-      const backup = await fetchAdminBackup(adminToken);
-      const blob = new Blob([JSON.stringify(backup, null, 2)], {
-        type: 'application/json',
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `electricity-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setCloudStatus('تم تنزيل ملف النسخة الاحتياطية (JSON) على جهازك.');
-    } catch (err) {
-      setCloudStatus(
-        err instanceof Error ? err.message : 'تعذر تنزيل النسخة الاحتياطية.',
-      );
-    }
-  };
-
-  const handleImportJsonBackup = async (
-    event: React.ChangeEvent<HTMLInputElement>,
-  ) => {
-    const file = event.target.files?.[0];
-    if (!file || !adminToken) return;
-    setCloudBusy(true);
-    setCloudStatus(null);
-    try {
-      const raw = await file.text();
-      const parsed = JSON.parse(raw) as AdminStoreBackupPayload;
-      const res = await restoreAdminBackup(adminToken, parsed, 'merge');
-      setCloudStatus(
-        `تمت استعادة النسخة من ملف JSON (${res.stationCount} محطة، ${res.codeCount} كود، ${res.subscriberCount} مشترك).`,
-      );
-      await loadAdminData();
-      if (manualSubStationId) await loadStationSubscribers(manualSubStationId);
-      if (inspectStationId) await loadStationDetails(inspectStationId);
-      void syncBackupToFirestoreSilently();
-    } catch (err) {
-      setCloudStatus(
-        err instanceof Error ? err.message : 'ملف JSON غير صالح للاستعادة.',
-      );
-    } finally {
-      setCloudBusy(false);
-      event.target.value = '';
-    }
-  };
-
   if (!adminToken || !isAuthorizedAdminUser(auth.currentUser)) {
     return (
       <div className="max-w-md mx-auto py-10">
@@ -848,6 +704,12 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <span
+            aria-label={isOnline ? 'online' : 'offline'}
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+              isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+            }`}
+          />
           <button
             type="button"
             onClick={() => setBrochureOpen(true)}
@@ -855,15 +717,6 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
           >
             <FileText className="w-4 h-4" />
             دليل أصحاب المحطات (PDF بالصور)
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleRefreshFromFirestore()}
-            disabled={loading || cloudBusy}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-bold bg-white border border-teal-300 text-teal-900 rounded-lg hover:bg-teal-50 disabled:opacity-60 cursor-pointer"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            {loading ? 'جاري التحديث...' : 'تحديث'}
           </button>
           <button
             type="button"
@@ -910,85 +763,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </div>
       )}
 
-      {/* Automatic Live Cloud Firestore Sync Vault (electricity-station-f5a90) */}
-      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-4">
-          <div>
-            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-              <Database className="w-5 h-5 text-teal-700" />
-              المزامنة السحابية التلقائية الدائمة
-            </h2>
-            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              المشروع السحابي المرتبط:{' '}
-              <span dir="ltr" className="font-mono-nums font-bold text-teal-800">
-                {FIREBASE_PROJECT_ID} / {FIREBASE_DATABASE_ID}
-              </span>{' '}
-              — جميع النصوص (المحطات، الأكواد المفعّلة، المشتركين، القراءات، المتأخرات، وسندات القبض) تتزامن تلقائياً وتُستعاد فوراً من أي جهاز بدون تذكير أو نسخ يدوي. صور العدادات تبقى محلياً في هاتف المحصّل مع إمكانية مشاركتها لمدير المحطة.
-            </p>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5">
-              <Cloud className="w-4 h-4 text-teal-700" />
-              <span className="text-[11px] font-bold text-emerald-700">المزامنة السحابية نشطة</span>
-            </span>
-            <button
-              type="button"
-              disabled={cloudBusy}
-              onClick={() => void handleCloudBackupNow()}
-              className="min-h-[40px] px-3.5 py-2 text-xs font-bold bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <CloudUpload className="w-4 h-4" />
-              مزامنة فورية
-            </button>
-            <button
-              type="button"
-              disabled={cloudBusy}
-              onClick={() => void handleCloudRestoreNow()}
-              className="min-h-[40px] px-3.5 py-2 text-xs font-bold bg-white border border-teal-300 text-teal-900 hover:bg-teal-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <CloudDownload className="w-4 h-4" />
-              جلب من السحابة
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleDownloadJsonBackup()}
-              className="min-h-[40px] px-3.5 py-2 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download className="w-4 h-4 text-teal-700" />
-              تصدير JSON
-            </button>
-            <input
-              ref={jsonBackupInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={handleImportJsonBackup}
-              className="hidden"
-            />
-            <button
-              type="button"
-              disabled={cloudBusy}
-              onClick={() => jsonBackupInputRef.current?.click()}
-              className="min-h-[40px] px-3.5 py-2 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Upload className="w-4 h-4 text-teal-700" />
-              استيراد JSON
-            </button>
-          </div>
-        </div>
-
-        {(cloudStatus || cloudLastSyncAt) && (
-          <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-            <span>{cloudStatus || 'المزامنة السحابية التلقائية متصلة بالسحابة.'}</span>
-            {cloudLastSyncAt && (
-              <span className="font-mono-nums text-[11px] text-slate-500">
-                آخر مزامنة تلقائية: {new Date(cloudLastSyncAt).toLocaleString('ar-YE')}
-              </span>
-            )}
-          </div>
-        )}
-      </section>
 
       {/* Main Grid: Manual Code Generator + Admin-Exclusive Excel Upload */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

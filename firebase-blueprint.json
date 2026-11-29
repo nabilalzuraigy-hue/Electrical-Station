@@ -100,16 +100,37 @@
       "description": "Field collector account with assigned zones and manager-controlled permissions.",
       "type": "object",
       "properties": {
+        "code": { "type": "string", "maxLength": 40 },
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
-        "email": { "type": "string", "minLength": 5, "maxLength": 150 },
-        "phone": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 25 },
         "assignedZones": { "type": "array" },
+        "permission": { "type": "string", "enum": ["full", "read_only", "record_no_send", "suspended"] },
         "permissions": { "type": "object" },
         "active": { "type": "boolean" },
         "inviteCode": { "type": "string", "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "email", "phone", "assignedZones", "permissions", "active", "createdAt"]
+    },
+    "StationTariffSettings": {
+      "title": "StationTariffSettings",
+      "description": "Station electricity tariff and generator settings controlled exclusively by the station manager.",
+      "type": "object",
+      "properties": {
+        "pricePerKwh": { "type": "number" },
+        "minCharge": { "type": "number" },
+        "stationName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "mainGeneratorKwh": { "type": "number" },
+        "zoneGeneratorKwh": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "version": { "type": "number" },
+        "managerCode": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["pricePerKwh", "minCharge", "stationName", "mainGeneratorKwh", "updatedAt", "updatedBy", "version"]
     },
     "Subscriber": {
       "title": "Subscriber",
@@ -343,6 +364,10 @@
     "/stations/{stationId}/collectors/{collectorId}": {
       "schema": { "$ref": "#/entities/CollectorProfile" },
       "description": "Collectors and their manager-defined permissions under an isolated station."
+    },
+    "/stations/{stationId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StationTariffSettings" },
+      "description": "Live station tariff settings edited exclusively by the station manager."
     },
     "/stations/{stationId}/subscribers/{subscriberId}": {
       "schema": { "$ref": "#/entities/Subscriber" },

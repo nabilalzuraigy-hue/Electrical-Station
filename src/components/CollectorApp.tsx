@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
-  CheckCircle2,
-  CloudUpload,
   Copy,
   Download,
   Eye,
@@ -19,8 +17,6 @@ import {
   Share2,
   ShieldAlert,
   User,
-  Wifi,
-  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -30,7 +26,6 @@ import {
   exportCollectorReadingsExcel,
   getSubscriberPreviousBaseline,
   parseSubscribersExcelFile,
-  refreshStationState,
   sanitizeFirestoreId,
   saveStationLocalState,
   sendCollectorLocationInCloud,
@@ -58,24 +53,24 @@ import {
   getSmsInvoiceUrl,
   getWhatsAppInvoiceUrl,
 } from '../lib/formatters';
-import type {
-  AccessCodeRecord,
-  CollectorPermissions,
-  CollectorProfile,
-  LowerReadingReason,
-  ManagerAlert,
-  MeterReading,
-  PaymentReceipt,
-  Subscriber,
+import {
+  applyCollectorPermissionMode,
+  resolveCollectorPermissionMode,
+  type AccessCodeRecord,
+  type CollectorPermissions,
+  type CollectorProfile,
+  type LowerReadingReason,
+  type ManagerAlert,
+  type MeterReading,
+  type PaymentReceipt,
+  type Subscriber,
 } from '../types/station';
 
 interface CollectorAppProps {
   state: StationLocalState;
   staffToken: string;
   onUpdateState: (next: StationLocalState) => void;
-  onSyncNow: (options?: { silent?: boolean }) => Promise<void>;
-  isSyncing: boolean;
-  syncProgress: import('../types/station').SyncProgress | null;
+  onTriggerSilentSync?: () => void;
   activeCollector?: CollectorProfile;
   collectorAccess?: AccessCodeRecord;
   isManagerPreview?: boolean;
@@ -134,9 +129,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   state,
   staffToken,
   onUpdateState,
-  onSyncNow,
-  isSyncing,
-  syncProgress,
+  onTriggerSilentSync,
   activeCollector,
   collectorAccess,
   isManagerPreview = false,
@@ -150,9 +143,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   );
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedZone, setSelectedZone] = useState('all');
-  const [selectedSubscriberId, setSelectedSubscriberId] = useState<string>(
-    state.subscribers[0]?.id ?? '',
-  );
+  const [selectedSubscriberId, setSelectedSubscriberId] = useState<string>('');
 
   // OCR & Native Camera Capture State
   const [ocrResult, setOcrResult] = useState<MeterOcrResult | null>(null);
@@ -170,9 +161,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [photoStatus, setPhotoStatus] = useState<string | null>(null);
   const [cashPaidInput, setCashPaidInput] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(
-    null,
-  );
   const [aiRedAlertNotice, setAiRedAlertNotice] = useState<string | null>(null);
   const [verifyingWithAi, setVerifyingWithAi] = useState(false);
   const [savedInvoiceText, setSavedInvoiceText] = useState<string | null>(null);
@@ -185,17 +173,30 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     accuracy?: number;
   } | null>(null);
   const [gpsStatusText, setGpsStatusText] = useState<string | null>(null);
+  const [approvedReadingSession, setApprovedReadingSession] = useState<{
+    subscriberId: string;
+    readingId: string;
+    previousReading: number;
+    currentReading: number;
+    debtBeforeReadingYer: number;
+    currentBillYer: number;
+    consumptionKwh: number;
+    kwhPriceYer: number;
+    isClosedHouseZero: boolean;
+  } | null>(null);
 
   const onUpdateStateRef = useRef(onUpdateState);
   onUpdateStateRef.current = onUpdateState;
   const stateRef = useRef(state);
   stateRef.current = state;
-  const autoReconnectSyncTriggeredRef = useRef(false);
-  const isSavingLocalRef = useRef(false);
-  const lastLocalSaveAtRef = useRef(0);
+  const onTriggerSilentSyncRef = useRef(onTriggerSilentSync);
+  onTriggerSilentSyncRef.current = onTriggerSilentSync;
 
   // Lower-than-previous modal state
   const [lowerModalOpen, setLowerModalOpen] = useState(false);
+  const [lowerModalSubmitMode, setLowerModalSubmitMode] = useState<
+    'approve_only' | 'save_and_close'
+  >('save_and_close');
   const [lowerReason, setLowerReason] =
     useState<LowerReadingReason>('meter_replaced');
   const [newMeterNumberInput, setNewMeterNumberInput] = useState('');
@@ -205,14 +206,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [lowerModalError, setLowerModalError] = useState<string | null>(null);
 
   useEffect(() => {
-    const handleOnline = () => {
-      setIsOnline(true);
-      autoReconnectSyncTriggeredRef.current = false;
-    };
-    const handleOffline = () => {
-      setIsOnline(false);
-      autoReconnectSyncTriggeredRef.current = false;
-    };
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     return () => {
@@ -231,52 +226,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       active = false;
     };
   }, [state.station.stationId]);
-
-  // Auto-refresh subscribers, readings, and collector assignment silently on mount, focus, reconnect & every 15s
-  useEffect(() => {
-    if (!isOnline || isManagerPreview || !staffToken || !state.station.stationId) {
-      return;
-    }
-    let cancelled = false;
-    const pullLatest = async () => {
-      if (
-        isSavingLocalRef.current ||
-        Date.now() - lastLocalSaveAtRef.current < 4000
-      ) {
-        return;
-      }
-      try {
-        const latest = await refreshStationState(
-          state.station.stationId,
-          staffToken,
-        );
-        if (
-          !cancelled &&
-          !isSavingLocalRef.current &&
-          Date.now() - lastLocalSaveAtRef.current >= 4000
-        ) {
-          onUpdateStateRef.current(latest);
-        }
-      } catch {
-        // Offline / transient network errors keep cached local state intact
-      }
-    };
-    void pullLatest();
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void pullLatest();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    const timer = window.setInterval(() => {
-      void pullLatest();
-    }, 15000);
-    return () => {
-      cancelled = true;
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.clearInterval(timer);
-    };
-  }, [isOnline, isManagerPreview, staffToken, state.station.stationId]);
 
 
   const resolvedCollectorName =
@@ -338,6 +287,16 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     resolvedCollectorName,
   ]);
 
+  const resolvedCollectorMode = isManagerPreview
+    ? 'full'
+    : resolveCollectorPermissionMode(
+        activeCollector
+          ? activeCollector.active
+          : collectorAccess?.active !== false,
+        activeCollector?.permissions ?? collectorAccess?.permissions,
+        activeCollector?.permissionMode ?? collectorAccess?.permissionMode,
+      );
+
   const permissions: CollectorPermissions = isManagerPreview
     ? {
         canRecordReadings: true,
@@ -345,19 +304,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         canSendInvoices: true,
         canViewDebts: true,
       }
-    : (activeCollector?.permissions ??
-        collectorAccess?.permissions ?? {
-          canRecordReadings: false,
-          canCollectCash: false,
-          canSendInvoices: false,
-          canViewDebts: false,
-        });
+    : applyCollectorPermissionMode(resolvedCollectorMode).permissions;
 
   const collectorActive = isManagerPreview
     ? true
-    : Boolean(
-        activeCollector ? activeCollector.active : collectorAccess?.active,
-      );
+    : resolvedCollectorMode !== 'suspended';
   const assignedZones = isManagerPreview
     ? []
     : (activeCollector?.assignedZones ?? collectorAccess?.assignedZones ?? []);
@@ -405,46 +356,23 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   }, [state.subscribers, searchTerm, selectedZone, assignedZones]);
 
   const selectedSubscriber: Subscriber | undefined = useMemo(
-    () =>
-      routeSubscribers.find((s) => s.id === selectedSubscriberId) ??
-      routeSubscribers[0],
+    () => routeSubscribers.find((s) => s.id === selectedSubscriberId),
     [routeSubscribers, selectedSubscriberId],
   );
 
   const pendingCount = useMemo(() => {
-    const r = state.readings.filter((x) => x.syncStatus === 'pending').length;
-    const rc = state.receipts.filter((x) => x.syncStatus === 'pending').length;
+    const r = state.readings.filter(
+      (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
+    ).length;
+    const rc = state.receipts.filter(
+      (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
+    ).length;
     const s = state.subscribers.filter((x) => x.syncStatus === 'pending').length;
     const al = (state.alerts ?? []).filter(
-      (x) => x.syncStatus === 'pending',
+      (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
     ).length;
     return r + rc + s + al;
   }, [state]);
-
-  // Auto-sync offline pending readings/receipts silently in batches as soon as internet connectivity returns
-  useEffect(() => {
-    if (!isOnline || pendingCount === 0 || isManagerPreview || !staffToken) {
-      if (pendingCount === 0) {
-        autoReconnectSyncTriggeredRef.current = false;
-      }
-      return;
-    }
-
-    if (!isSyncing && !autoReconnectSyncTriggeredRef.current) {
-      autoReconnectSyncTriggeredRef.current = true;
-      void onSyncNow({ silent: true }).catch(() => {
-        autoReconnectSyncTriggeredRef.current = false;
-      });
-    }
-
-    const retryTimer = window.setInterval(() => {
-      if (!isSyncing) {
-        void onSyncNow({ silent: true }).catch(() => {});
-      }
-    }, 20000);
-
-    return () => window.clearInterval(retryTimer);
-  }, [isOnline, pendingCount, isSyncing, isManagerPreview, staffToken, onSyncNow]);
 
   const currentLocalPhotoEntry = useMemo(() => {
     if (currentPhotoEntryId) {
@@ -504,10 +432,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setCurrentPhotoEntryId(null);
     setPhotoStatus(null);
     setValidationError(null);
-    setSaveSuccessNotice(null);
     setAiRedAlertNotice(null);
     setVerifyingWithAi(false);
     setSavedInvoiceText(null);
+    setApprovedReadingSession(null);
     setLowerModalOpen(false);
     setNewMeterNumberInput('');
     setOpeningReadingInput('');
@@ -521,6 +449,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     resetReadingWorkspace();
   };
 
+  const closeSubscriberWorkspace = () => {
+    setSelectedSubscriberId('');
+    resetReadingWorkspace();
+  };
+
   const handleRecapture = () => {
     setOcrResult(null);
     setExtractingReading(false);
@@ -531,7 +464,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setCurrentPhotoEntryId(null);
     setPhotoStatus(null);
     setValidationError(null);
-    setSaveSuccessNotice(null);
+    setApprovedReadingSession(null);
     cameraInputRef.current?.click();
   };
 
@@ -548,8 +481,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setOcrResult(null);
     setFinalReadingInput('');
     setValidationError(null);
-    setSaveSuccessNotice(null);
-    setPhotoStatus('جاري قص شاشة العداد وتحسين التباين وقراءة الأرقام...');
+    setPhotoStatus(null);
 
     const result = await extractMeterReadingFromImage({
       imageDataUrl: dataUrl,
@@ -570,9 +502,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     }
 
     setFinalReadingInput(String(result.reading));
-    setPhotoStatus(
-      `تمت قراءة الأرقام المقترحة: ${result.reading} (نسبة الثقة ${result.confidence}%) — يمكنك التعديل أو الضغط على اعتماد القراءة`,
-    );
+    setPhotoStatus(null);
   };
 
   const handlePhotoUpload = async (
@@ -866,9 +796,17 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     }
   };
 
-  const prevReading = selectedSubscriber
-    ? getSubscriberPreviousBaseline(selectedSubscriber, state.readings)
-    : 0;
+  const activeApprovedSession =
+    selectedSubscriber &&
+    approvedReadingSession?.subscriberId === selectedSubscriber.id
+      ? approvedReadingSession
+      : null;
+
+  const prevReading = activeApprovedSession
+    ? activeApprovedSession.previousReading
+    : selectedSubscriber
+      ? getSubscriberPreviousBaseline(selectedSubscriber, state.readings)
+      : 0;
   const ocrOriginalReading = ocrResult?.accepted ? ocrResult.reading : null;
   const parsedFinalInput = Number(finalReadingInput);
 
@@ -884,150 +822,170 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     activeFinalReading !== null &&
     activeFinalReading !== ocrOriginalReading;
 
-  const isClosedHouseZero =
-    activeFinalReading !== null && activeFinalReading === prevReading;
+  const isClosedHouseZero = activeApprovedSession
+    ? activeApprovedSession.isClosedHouseZero
+    : activeFinalReading !== null && activeFinalReading === prevReading;
   const isLowerThanPrev =
-    activeFinalReading !== null && activeFinalReading < prevReading;
+    !activeApprovedSession &&
+    activeFinalReading !== null &&
+    activeFinalReading < prevReading;
 
-  const consumptionKwh =
-    activeFinalReading !== null && activeFinalReading >= prevReading
+  const consumptionKwh = activeApprovedSession
+    ? activeApprovedSession.consumptionKwh
+    : activeFinalReading !== null && activeFinalReading >= prevReading
       ? Math.max(0, Math.round((activeFinalReading - prevReading) * 100) / 100)
       : 0;
   const isHighConsumptionWarning =
-    avg3MonthsKwh > 0 && consumptionKwh > avg3MonthsKwh * 3;
+    !activeApprovedSession &&
+    avg3MonthsKwh > 0 &&
+    consumptionKwh > avg3MonthsKwh * 3;
 
-  const rawBillYer = Math.round(consumptionKwh * state.station.kwhPriceYer);
-  const currentBillYer =
-    consumptionKwh > 0
+  const effectiveKwhPrice = activeApprovedSession
+    ? activeApprovedSession.kwhPriceYer
+    : state.station.kwhPriceYer;
+  const rawBillYer = Math.round(consumptionKwh * effectiveKwhPrice);
+  const currentBillYer = activeApprovedSession
+    ? activeApprovedSession.currentBillYer
+    : consumptionKwh > 0
       ? Math.max(rawBillYer, state.station.minimumFeeYer)
       : 0;
-  const previousDebtYer = selectedSubscriber?.previousDebtYer ?? 0;
-  const totalDueYer = currentBillYer + previousDebtYer;
+  const previousDebtYer = activeApprovedSession
+    ? activeApprovedSession.debtBeforeReadingYer
+    : selectedSubscriber?.previousDebtYer ?? 0;
+  const totalBeforeCashYer = currentBillYer + previousDebtYer;
   const cashPaidYer = permissions.canCollectCash
     ? Math.max(0, Number(cashPaidInput) || 0)
     : 0;
-  const remainingBalanceYer = Math.max(0, totalDueYer - cashPaidYer);
+  const netTotalDueYer = Math.max(0, totalBeforeCashYer - cashPaidYer);
 
-  const persistCashReceiptOnly = async () => {
+  const persistCashReceiptOnly = (options?: {
+    closeImmediately?: boolean;
+    linkedReadingId?: string;
+  }) => {
     if (
       isManagerPreview ||
       !selectedSubscriber ||
       !permissions.canCollectCash ||
       cashPaidYer <= 0
     ) {
+      if (options?.closeImmediately) {
+        closeSubscriberWorkspace();
+      }
       return;
     }
-    isSavingLocalRef.current = true;
-    lastLocalSaveAtRef.current = Date.now();
-    try {
-      const now = new Date().toISOString();
-      const collectorName = resolvedCollectorName;
-      const collectorUid =
-        (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
-          .trim()
-          .toUpperCase() ||
-        activeCollector?.id ||
-        state.station.ownerUid;
-      const nextBalance = Math.max(0, previousDebtYer - cashPaidYer);
 
-      const newReceipt: PaymentReceipt = {
-        id: sanitizeFirestoreId(`rc_${Date.now()}`),
-        subscriberId: selectedSubscriber.id,
-        meterNumber: selectedSubscriber.meterNumber,
-        subscriberName: selectedSubscriber.subscriberName,
-        readingId: `cash_${Date.now()}`,
-        amountPaidYer: cashPaidYer,
-        remainingBalanceYer: nextBalance,
-        collectorUid,
-        collectorName,
-        paidAt: now,
-        syncStatus: 'pending',
-        serverSynced: false,
-        firestoreSynced: false,
-      };
+    const targetSub = selectedSubscriber;
+    const targetSubId = targetSub.id;
+    const paidAmount = cashPaidYer;
+    const now = new Date().toISOString();
+    const collectorName = resolvedCollectorName;
+    const collectorUid =
+      (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
+        .trim()
+        .toUpperCase() ||
+      activeCollector?.id ||
+      state.station.ownerUid;
 
-      if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
-        void sendCollectorLocationInCloud({
-          staffToken,
-          stationId: state.station.stationId,
-          collectorCode: resolvedCollectorCode || undefined,
-          collectorName,
-          lat: gpsPosition.lat,
-          lng: gpsPosition.lng,
-          accuracy: gpsPosition.accuracy,
-          lastSubscriberName: selectedSubscriber.subscriberName,
-          lastMeterNumber: selectedSubscriber.meterNumber,
-          zoneStreet: selectedSubscriber.zoneStreet,
-        }).catch(() => {});
+    // Note: if reading was just approved, targetSub.previousDebtYer ALREADY includes currentBillYer
+    const baseDebtToDeduct = targetSub.previousDebtYer ?? 0;
+    const nextBalance = Math.max(0, baseDebtToDeduct - paidAmount);
+    const receiptId = sanitizeFirestoreId(`rc_${Date.now()}`);
+
+    // Deduplicate against existing receipts
+    if (stateRef.current.receipts.some((rc) => rc.id === receiptId)) {
+      if (options?.closeImmediately) {
+        closeSubscriberWorkspace();
       }
+      return;
+    }
 
-      const updatedSubscribers = state.subscribers.map((s) =>
-        s.id === selectedSubscriber.id
-          ? {
-              ...s,
-              previousDebtYer: nextBalance,
-              appliedReceiptIds: Array.from(
-                new Set([...(s.appliedReceiptIds ?? []), newReceipt.id]),
-              ),
-              syncStatus: 'pending' as const,
-              updatedAt: now,
-            }
-          : s,
-      );
+    const newReceipt: PaymentReceipt = {
+      id: receiptId,
+      subscriberId: targetSubId,
+      meterNumber: targetSub.meterNumber,
+      subscriberName: targetSub.subscriberName,
+      readingId: options?.linkedReadingId || activeApprovedSession?.readingId || `cash_${Date.now()}`,
+      amountPaidYer: paidAmount,
+      remainingBalanceYer: nextBalance,
+      collectorUid,
+      collectorName,
+      paidAt: now,
+      syncStatus: 'pending',
+      serverSynced: false,
+      firestoreSynced: false,
+    };
 
-      const updatedSubRecord = updatedSubscribers.find(
-        (s) => s.id === selectedSubscriber.id,
-      );
+    const currentState = stateRef.current;
+    const updatedSubscribers = currentState.subscribers.map((s) =>
+      s.id === targetSubId
+        ? {
+            ...s,
+            previousDebtYer: nextBalance,
+            appliedReceiptIds: Array.from(
+              new Set([...(s.appliedReceiptIds ?? []), receiptId]),
+            ),
+            syncStatus: 'pending' as const,
+            updatedAt: now,
+          }
+        : s,
+    );
 
-      const nextLocalState: StationLocalState = {
-        ...state,
-        subscribers: updatedSubscribers,
-        receipts: [newReceipt, ...state.receipts],
-      };
+    const updatedSubRecord = updatedSubscribers.find((s) => s.id === targetSubId);
+    const nextLocalState: StationLocalState = {
+      ...currentState,
+      subscribers: updatedSubscribers,
+      receipts: [newReceipt, ...currentState.receipts],
+    };
 
-      stateRef.current = nextLocalState;
-      onUpdateState(nextLocalState);
-      await saveStationLocalState(nextLocalState);
-      lastLocalSaveAtRef.current = Date.now();
+    // Instant local state + UI update (debt drops & cash rises immediately)
+    stateRef.current = nextLocalState;
+    onUpdateStateRef.current(nextLocalState);
+    void saveStationLocalState(nextLocalState);
 
+    if (options?.closeImmediately) {
+      closeSubscriberWorkspace();
+    } else {
       setCashPaidInput('');
       setValidationError(null);
-      setSaveSuccessNotice(
-        `تم تسجيل سند قبض بمبلغ ${formatYer(cashPaidYer)} وخصمه من المستحق. المتبقي على المشترك: ${formatYer(nextBalance)}.`,
-      );
+    }
 
-      if (permissions.canSendInvoices) {
-        setSavedInvoiceText(
-          `سند قبض فوري — المشترك ${selectedSubscriber.subscriberName} (عداد ${selectedSubscriber.meterNumber}): ` +
-            `المستحق السابق ${Math.round(previousDebtYer)} ريال، ` +
-            `المدفوع نقداً ${Math.round(cashPaidYer)} ريال، ` +
-            `المتبقي المستحق: ${Math.round(nextBalance)} ريال. ` +
-            `محطة ${state.station.stationName}`,
-        );
-      }
-
-      const syncRes = await dispatchReceiptToCloudBackground({
-        stationId: state.station.stationId,
+    if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
+      void sendCollectorLocationInCloud({
         staffToken,
-        receipt: newReceipt,
-        subscriber: updatedSubRecord,
-      }).catch(() => ({
-        synced: false,
-        serverSynced: false,
-        firestoreSynced: false,
-      }));
+        stationId: currentState.station.stationId,
+        collectorCode: resolvedCollectorCode || undefined,
+        collectorName,
+        lat: gpsPosition.lat,
+        lng: gpsPosition.lng,
+        accuracy: gpsPosition.accuracy,
+        lastSubscriberName: targetSub.subscriberName,
+        lastMeterNumber: targetSub.meterNumber,
+        zoneStreet: targetSub.zoneStreet,
+      }).catch(() => {});
+    }
 
-      if (syncRes.synced || syncRes.serverSynced || syncRes.firestoreSynced) {
+    // Silent background queue dispatch with 10s -> 30s retry on failure
+    void dispatchReceiptToCloudBackground({
+      stationId: currentState.station.stationId,
+      staffToken,
+      receipt: newReceipt,
+      subscriber: updatedSubRecord,
+    })
+      .then(async (syncRes) => {
+        if (!syncRes.synced && !syncRes.serverSynced && !syncRes.firestoreSynced) {
+          onTriggerSilentSyncRef.current?.();
+          return;
+        }
         const latest = stateRef.current;
         const syncedState: StationLocalState = {
           ...latest,
           subscribers: latest.subscribers.map((s) =>
-            s.id === selectedSubscriber.id
+            s.id === targetSubId
               ? { ...s, syncStatus: syncRes.synced ? ('synced' as const) : s.syncStatus }
               : s,
           ),
           receipts: latest.receipts.map((rc) =>
-            rc.id === newReceipt.id
+            rc.id === receiptId
               ? {
                   ...rc,
                   syncStatus: syncRes.synced ? ('synced' as const) : rc.syncStatus,
@@ -1040,10 +998,13 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         stateRef.current = syncedState;
         onUpdateStateRef.current(syncedState);
         await saveStationLocalState(syncedState);
-      }
-    } finally {
-      isSavingLocalRef.current = false;
-    }
+        if (!syncRes.synced) {
+          onTriggerSilentSyncRef.current?.();
+        }
+      })
+      .catch(() => {
+        onTriggerSilentSyncRef.current?.();
+      });
   };
 
   const persistAndDispatchReading = async (options?: {
@@ -1052,269 +1013,241 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     openingReading?: number;
     overridePhotoUrl?: string;
     overridePhotoKb?: number;
+    keepOpen?: boolean;
   }) => {
     if (isManagerPreview || !selectedSubscriber || activeFinalReading === null) {
       return;
     }
 
-    isSavingLocalRef.current = true;
-    lastLocalSaveAtRef.current = Date.now();
-    try {
-      const now = new Date().toISOString();
-      const readingId = sanitizeFirestoreId(`rd_${Date.now()}`);
-      const collectorName = resolvedCollectorName;
-      const collectorUid =
-        (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
-          .trim()
-          .toUpperCase() ||
-        activeCollector?.id ||
-        state.station.ownerUid;
+    const targetSub = selectedSubscriber;
+    const targetSubId = targetSub.id;
+    const currentBaseline = getSubscriberPreviousBaseline(
+      targetSub,
+      stateRef.current.readings,
+    );
+    const computedConsumption =
+      activeFinalReading >= currentBaseline
+        ? Math.max(0, Math.round((activeFinalReading - currentBaseline) * 100) / 100)
+        : 0;
+    const priceYer = stateRef.current.station.kwhPriceYer;
+    const rawBill = Math.round(computedConsumption * priceYer);
+    const computedBill =
+      computedConsumption > 0
+        ? Math.max(rawBill, stateRef.current.station.minimumFeeYer)
+        : 0;
+    const debtBeforeReading = targetSub.previousDebtYer ?? 0;
+    const computedTotalDue = computedBill + debtBeforeReading;
+    const includeCashNow = !options?.keepOpen && cashPaidYer > 0 && permissions.canCollectCash;
+    const cashToApply = includeCashNow ? cashPaidYer : 0;
+    const effectiveRemainingAfterSave = Math.max(0, computedTotalDue - cashToApply);
 
-      const isManualWithoutOcr =
-        ocrOriginalReading === null && activeFinalReading !== null;
-      const effectivePhoto = options?.overridePhotoUrl || proofPhotoUrl;
-      const effectiveKb = options?.overridePhotoKb || proofSizeKb;
+    const now = new Date().toISOString();
+    const readingId = sanitizeFirestoreId(`rd_${Date.now()}`);
+    const collectorName = resolvedCollectorName;
+    const collectorUid =
+      (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
+        .trim()
+        .toUpperCase() ||
+      activeCollector?.id ||
+      stateRef.current.station.ownerUid;
 
-      // 1. Run Gemini Vision-AI photo-vs-reading verification when Admin-enabled
-      let aiVerificationStatus: MeterReading['aiVerificationStatus'] =
-        state.station.aiPhotoVerificationEnabled ? 'pending_offline' : 'skipped';
-      let aiDetectedReading: number | undefined;
-      let aiConfidence: number | undefined;
-      let aiVerificationReason: string | undefined;
-      let aiMismatchTriggered = false;
-      let aiServerAlert: ManagerAlert | null = null;
+    const isManualWithoutOcr =
+      ocrOriginalReading === null && activeFinalReading !== null;
+    const effectivePhoto = options?.overridePhotoUrl || proofPhotoUrl;
+    const effectiveKb = options?.overridePhotoKb || proofSizeKb;
+    const photoEntryIdToUpdate = currentPhotoEntryId;
+    const enteredReadingVal = activeFinalReading;
 
-      setAiRedAlertNotice(null);
-      if (
-        state.station.aiPhotoVerificationEnabled &&
-        effectivePhoto &&
-        isOnline &&
-        staffToken &&
-        !isManagerPreview
-      ) {
-        setVerifyingWithAi(true);
-        try {
-          const aiRes = await verifyMeterPhotoWithGemini({
-            staffToken,
-            stationId: state.station.stationId,
-            imageBase64: effectivePhoto,
-            claimedReading: activeFinalReading,
-            previousReading: prevReading,
-            subscriberId: selectedSubscriber.id,
-            subscriberName: selectedSubscriber.subscriberName,
-            meterNumber: selectedSubscriber.meterNumber,
-            readingId,
-            collectorName,
-          });
-          aiConfidence = aiRes.confidence;
-          if (aiRes.detectedReading !== null) {
-            aiDetectedReading = aiRes.detectedReading;
-          }
-          if (aiRes.matched) {
-            aiVerificationStatus = 'matched';
-          } else {
-            aiVerificationStatus = 'mismatch';
-            aiVerificationReason = aiRes.discrepancyReason;
-            aiMismatchTriggered = true;
-            if (aiRes.alert) {
-              aiServerAlert = {
-                ...aiRes.alert,
-                syncStatus: 'synced',
-                serverSynced: true,
-                firestoreSynced: false,
-              };
-            }
-            setAiRedAlertNotice(
-              `تنبيه أحمر فوري: ${aiRes.discrepancyReason || `صورة العداد (${aiRes.detectedReading ?? 'غير مقروءة'}) لا تطابق القراءة المدخلة (${activeFinalReading})`}`,
-            );
-          }
-        } catch {
-          aiVerificationStatus = 'pending_offline';
-        } finally {
-          setVerifyingWithAi(false);
-        }
-      }
+    // Run Vision verification when Admin-enabled (keep instant when disabled or offline)
+    let aiVerificationStatus: MeterReading['aiVerificationStatus'] =
+      stateRef.current.station.aiPhotoVerificationEnabled ? 'pending_offline' : 'skipped';
+    let aiDetectedReading: number | undefined;
+    let aiConfidence: number | undefined;
+    let aiVerificationReason: string | undefined;
+    let aiMismatchTriggered = false;
+    let aiServerAlert: ManagerAlert | null = null;
 
-      // Manual edit by collector NO LONGER sends a manual_edit alert or blocks approval;
-      // only lower-than-previous readings or Gemini Vision-AI photo mismatch require manager review.
-      const requiresManagerApproval =
-        Boolean(options?.lowerReason) || aiMismatchTriggered;
-
-      const newReading: MeterReading = {
-        id: readingId,
-        subscriberId: selectedSubscriber.id,
-        meterNumber: selectedSubscriber.meterNumber,
-        subscriberName: selectedSubscriber.subscriberName,
-        previousReading: prevReading,
-        currentReading: activeFinalReading,
-        consumptionKwh,
-        kwhPriceYer: state.station.kwhPriceYer,
-        currentBillYer,
-        previousDebtYer,
-        totalDueYer,
-        // Kept strictly on collector's phone local memory (stripped before Firestore/cloud upload)
-        photoUrl: effectivePhoto,
-        photoSizeKb: effectiveKb,
-        hasLocalPhoto: Boolean(effectivePhoto),
-        readingSource:
-          isManuallyEdited || isManualWithoutOcr ? 'manual_override' : 'camera_ocr',
-        ocrConfidence: ocrResult?.confidence ?? 0,
-        ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
-        wasManuallyEdited: isManuallyEdited || isManualWithoutOcr,
-        ...(isManuallyEdited || isManualWithoutOcr ? { editedAt: now } : {}),
-        approvalStatus: requiresManagerApproval ? 'pending_manager' : 'approved',
-        ...(options?.lowerReason ? { lowerReadingReason: options.lowerReason } : {}),
-        ...(options?.newMeterNumber
-          ? { newMeterNumber: options.newMeterNumber }
-          : {}),
-        ...(typeof options?.openingReading === 'number'
-          ? { openingReading: options.openingReading }
-          : {}),
-        isClosedHouseZero,
-        ...(isClosedHouseZero
-          ? { zeroConsumptionNote: 'استهلاك صفر - بيت مغلق' }
-          : {}),
-        highConsumptionWarning: isHighConsumptionWarning,
-        aiVerificationStatus,
-        ...(typeof aiDetectedReading === 'number' ? { aiDetectedReading } : {}),
-        ...(typeof aiConfidence === 'number' ? { aiConfidence } : {}),
-        ...(aiVerificationReason ? { aiVerificationReason } : {}),
-        ...(gpsPosition
-          ? {
-              gpsLat: gpsPosition.lat,
-              gpsLng: gpsPosition.lng,
-              ...(typeof gpsPosition.accuracy === 'number'
-                ? { gpsAccuracy: Math.round(gpsPosition.accuracy) }
-                : {}),
-            }
-          : {}),
-        collectorUid,
-        collectorName,
-        recordedAt: now,
-        syncStatus: 'pending',
-        serverSynced: false,
-        firestoreSynced: false,
-      };
-
-      if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
-        void sendCollectorLocationInCloud({
+    setAiRedAlertNotice(null);
+    if (
+      stateRef.current.station.aiPhotoVerificationEnabled &&
+      effectivePhoto &&
+      isOnline &&
+      staffToken &&
+      !isManagerPreview
+    ) {
+      setVerifyingWithAi(true);
+      try {
+        const aiRes = await verifyMeterPhotoWithGemini({
           staffToken,
-          stationId: state.station.stationId,
-          collectorCode: resolvedCollectorCode || undefined,
-          collectorName,
-          lat: gpsPosition.lat,
-          lng: gpsPosition.lng,
-          accuracy: gpsPosition.accuracy,
-          lastSubscriberName: selectedSubscriber.subscriberName,
-          lastMeterNumber: selectedSubscriber.meterNumber,
-          zoneStreet: selectedSubscriber.zoneStreet,
-        }).catch(() => {});
-      }
-
-      const alertsToQueue: ManagerAlert[] = [];
-
-      // 1) Immediate alert ONLY when reading is lower than previous (manual_edit alert removed)
-      if (options?.lowerReason) {
-        alertsToQueue.push({
-          id: sanitizeFirestoreId(`al_low_${Date.now()}`),
-          stationId: state.station.stationId,
-          alertType: 'lower_reading',
-          severity: 'critical',
-          status: 'pending',
+          stationId: stateRef.current.station.stationId,
+          imageBase64: effectivePhoto,
+          claimedReading: enteredReadingVal,
+          previousReading: currentBaseline,
+          subscriberId: targetSubId,
+          subscriberName: targetSub.subscriberName,
+          meterNumber: targetSub.meterNumber,
           readingId,
-          subscriberId: selectedSubscriber.id,
-          subscriberName: selectedSubscriber.subscriberName,
-          meterNumber: selectedSubscriber.meterNumber,
           collectorName,
-          collectorCode: resolvedCollectorCode || undefined,
-          ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
-          editedReading: activeFinalReading,
-          previousReading: prevReading,
-          difference: Math.round((activeFinalReading - prevReading) * 100) / 100,
-          lowerReadingReason: options.lowerReason,
-          ...(options.newMeterNumber
-            ? { newMeterNumber: options.newMeterNumber }
-            : {}),
-          ...(typeof options.openingReading === 'number'
-            ? { openingReading: options.openingReading }
-            : {}),
-          photoUrl: '',
-          createdAt: now,
-          syncStatus: 'pending',
-          serverSynced: false,
-          firestoreSynced: false,
         });
-      }
-
-      // 2) Yellow alert if consumption > 3x last-3-months average
-      if (isHighConsumptionWarning) {
-        alertsToQueue.push({
-          id: sanitizeFirestoreId(`al_high_${Date.now() + 1}`),
-          stationId: state.station.stationId,
-          alertType: 'high_consumption',
-          severity: 'warning',
-          status: 'pending',
-          readingId,
-          subscriberId: selectedSubscriber.id,
-          subscriberName: selectedSubscriber.subscriberName,
-          meterNumber: selectedSubscriber.meterNumber,
-          collectorName,
-          collectorCode: resolvedCollectorCode || undefined,
-          editedReading: activeFinalReading,
-          previousReading: prevReading,
-          consumptionKwh,
-          avg3MonthsKwh,
-          photoUrl: '',
-          createdAt: now,
-          syncStatus: 'pending',
-          serverSynced: false,
-          firestoreSynced: false,
-        });
-      }
-
-      // Instant dispatch when online so manager gets notified right away (text-only)
-      let syncedAlerts: ManagerAlert[] = aiServerAlert ? [aiServerAlert] : [];
-      if (isOnline && staffToken && alertsToQueue.length > 0) {
-        const updatedAlerts: ManagerAlert[] = [];
-        for (const al of alertsToQueue) {
-          try {
-            await sendInstantManagerAlert({
-              staffToken,
-              stationId: state.station.stationId,
-              alert: al,
-              reading: newReading,
-            });
-            updatedAlerts.push({
-              ...al,
+        aiConfidence = aiRes.confidence;
+        if (aiRes.detectedReading !== null) {
+          aiDetectedReading = aiRes.detectedReading;
+        }
+        if (aiRes.matched) {
+          aiVerificationStatus = 'matched';
+        } else {
+          aiVerificationStatus = 'mismatch';
+          aiVerificationReason = aiRes.discrepancyReason;
+          aiMismatchTriggered = true;
+          if (aiRes.alert) {
+            aiServerAlert = {
+              ...aiRes.alert,
               syncStatus: 'synced',
               serverSynced: true,
               firestoreSynced: false,
-            });
-          } catch {
-            updatedAlerts.push(al);
+            };
           }
+          setAiRedAlertNotice(
+            `تنبيه أحمر فوري: ${aiRes.discrepancyReason || `صورة العداد (${aiRes.detectedReading ?? 'غير مقروءة'}) لا تطابق القراءة المدخلة (${enteredReadingVal})`}`,
+          );
         }
-        syncedAlerts = [...syncedAlerts, ...updatedAlerts];
-      } else if (alertsToQueue.length > 0) {
-        syncedAlerts = [...syncedAlerts, ...alertsToQueue];
+      } catch {
+        aiVerificationStatus = 'pending_offline';
+      } finally {
+        setVerifyingWithAi(false);
       }
+    }
 
-      const nextReceipts = [...state.receipts];
-      const debtAfterCashOnly = Math.max(0, previousDebtYer - cashPaidYer);
-      const effectiveRemainingAfterSave = requiresManagerApproval
-        ? debtAfterCashOnly
-        : remainingBalanceYer;
+    const requiresManagerApproval =
+      Boolean(options?.lowerReason) || aiMismatchTriggered;
 
-      let createdReceipt: PaymentReceipt | undefined;
-      if (cashPaidYer > 0 && permissions.canCollectCash) {
+    const newReading: MeterReading = {
+      id: readingId,
+      subscriberId: targetSubId,
+      meterNumber: targetSub.meterNumber,
+      subscriberName: targetSub.subscriberName,
+      previousReading: currentBaseline,
+      currentReading: enteredReadingVal,
+      consumptionKwh: computedConsumption,
+      kwhPriceYer: priceYer,
+      currentBillYer: computedBill,
+      previousDebtYer: debtBeforeReading,
+      totalDueYer: computedTotalDue,
+      photoUrl: effectivePhoto,
+      photoSizeKb: effectiveKb,
+      hasLocalPhoto: Boolean(effectivePhoto),
+      readingSource:
+        isManuallyEdited || isManualWithoutOcr ? 'manual_override' : 'camera_ocr',
+      ocrConfidence: ocrResult?.confidence ?? 0,
+      ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
+      wasManuallyEdited: isManuallyEdited || isManualWithoutOcr,
+      ...(isManuallyEdited || isManualWithoutOcr ? { editedAt: now } : {}),
+      approvalStatus: requiresManagerApproval ? 'pending_manager' : 'approved',
+      ...(options?.lowerReason ? { lowerReadingReason: options.lowerReason } : {}),
+      ...(options?.newMeterNumber ? { newMeterNumber: options.newMeterNumber } : {}),
+      ...(typeof options?.openingReading === 'number'
+        ? { openingReading: options.openingReading }
+        : {}),
+      isClosedHouseZero: enteredReadingVal === currentBaseline,
+      ...(enteredReadingVal === currentBaseline
+        ? { zeroConsumptionNote: 'استهلاك صفر - بيت مغلق' }
+        : {}),
+      highConsumptionWarning:
+        avg3MonthsKwh > 0 && computedConsumption > avg3MonthsKwh * 3,
+      aiVerificationStatus,
+      ...(typeof aiDetectedReading === 'number' ? { aiDetectedReading } : {}),
+      ...(typeof aiConfidence === 'number' ? { aiConfidence } : {}),
+      ...(aiVerificationReason ? { aiVerificationReason } : {}),
+      ...(gpsPosition
+        ? {
+            gpsLat: gpsPosition.lat,
+            gpsLng: gpsPosition.lng,
+            ...(typeof gpsPosition.accuracy === 'number'
+              ? { gpsAccuracy: Math.round(gpsPosition.accuracy) }
+              : {}),
+          }
+        : {}),
+      collectorUid,
+      collectorName,
+      recordedAt: now,
+      syncStatus: 'pending',
+      serverSynced: false,
+      firestoreSynced: false,
+    };
+
+    const alertsToQueue: ManagerAlert[] = [];
+    if (options?.lowerReason) {
+      alertsToQueue.push({
+        id: sanitizeFirestoreId(`al_low_${Date.now()}`),
+        stationId: stateRef.current.station.stationId,
+        alertType: 'lower_reading',
+        severity: 'critical',
+        status: 'pending',
+        readingId,
+        subscriberId: targetSubId,
+        subscriberName: targetSub.subscriberName,
+        meterNumber: targetSub.meterNumber,
+        collectorName,
+        collectorCode: resolvedCollectorCode || undefined,
+        ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
+        editedReading: enteredReadingVal,
+        previousReading: currentBaseline,
+        difference: Math.round((enteredReadingVal - currentBaseline) * 100) / 100,
+        lowerReadingReason: options.lowerReason,
+        ...(options.newMeterNumber ? { newMeterNumber: options.newMeterNumber } : {}),
+        ...(typeof options.openingReading === 'number'
+          ? { openingReading: options.openingReading }
+          : {}),
+        photoUrl: '',
+        createdAt: now,
+        syncStatus: 'pending',
+        serverSynced: false,
+        firestoreSynced: false,
+      });
+    }
+
+    if (avg3MonthsKwh > 0 && computedConsumption > avg3MonthsKwh * 3) {
+      alertsToQueue.push({
+        id: sanitizeFirestoreId(`al_high_${Date.now() + 1}`),
+        stationId: stateRef.current.station.stationId,
+        alertType: 'high_consumption',
+        severity: 'warning',
+        status: 'pending',
+        readingId,
+        subscriberId: targetSubId,
+        subscriberName: targetSub.subscriberName,
+        meterNumber: targetSub.meterNumber,
+        collectorName,
+        collectorCode: resolvedCollectorCode || undefined,
+        editedReading: enteredReadingVal,
+        previousReading: currentBaseline,
+        consumptionKwh: computedConsumption,
+        avg3MonthsKwh,
+        photoUrl: '',
+        createdAt: now,
+        syncStatus: 'pending',
+        serverSynced: false,
+        firestoreSynced: false,
+      });
+    }
+
+    const latestBeforeSave = stateRef.current;
+    const nextReceipts = [...latestBeforeSave.receipts];
+    const debtAfterCashOnly = Math.max(0, debtBeforeReading - cashToApply);
+    let createdReceipt: PaymentReceipt | undefined;
+    if (cashToApply > 0) {
+      const rcId = sanitizeFirestoreId(`rc_${Date.now()}`);
+      if (!nextReceipts.some((rc) => rc.id === rcId)) {
         createdReceipt = {
-          id: sanitizeFirestoreId(`rc_${Date.now()}`),
-          subscriberId: selectedSubscriber.id,
-          meterNumber: selectedSubscriber.meterNumber,
-          subscriberName: selectedSubscriber.subscriberName,
+          id: rcId,
+          subscriberId: targetSubId,
+          meterNumber: targetSub.meterNumber,
+          subscriberName: targetSub.subscriberName,
           readingId,
-          amountPaidYer: cashPaidYer,
-          remainingBalanceYer: effectiveRemainingAfterSave,
+          amountPaidYer: cashToApply,
+          remainingBalanceYer: requiresManagerApproval
+            ? debtAfterCashOnly
+            : effectiveRemainingAfterSave,
           collectorUid,
           collectorName,
           paidAt: now,
@@ -1324,82 +1257,144 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         };
         nextReceipts.unshift(createdReceipt);
       }
+    }
 
-      const updatedSubscribers = state.subscribers.map((s) => {
-        if (s.id !== selectedSubscriber.id) return s;
-        if (requiresManagerApproval) {
-          if (createdReceipt) {
-            return {
-              ...s,
-              previousDebtYer: debtAfterCashOnly,
-              appliedReceiptIds: Array.from(
-                new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]),
-              ),
-              syncStatus: 'pending' as const,
-              updatedAt: now,
-            };
-          }
-          return s;
+    const updatedSubscribers = latestBeforeSave.subscribers.map((s) => {
+      if (s.id !== targetSubId) return s;
+      if (requiresManagerApproval) {
+        if (createdReceipt) {
+          return {
+            ...s,
+            previousDebtYer: debtAfterCashOnly,
+            appliedReceiptIds: Array.from(
+              new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]),
+            ),
+            syncStatus: 'pending' as const,
+            updatedAt: now,
+          };
         }
-        const nextAppliedRd = Array.from(
-          new Set([...(s.appliedReadingIds ?? []), readingId]),
-        );
-        const nextAppliedRc = createdReceipt
-          ? Array.from(new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]))
-          : s.appliedReceiptIds;
-        return {
-          ...s,
-          previousReading: prevReading,
-          currentReading: activeFinalReading,
-          previousDebtYer: remainingBalanceYer,
-          appliedReadingIds: nextAppliedRd,
-          ...(nextAppliedRc ? { appliedReceiptIds: nextAppliedRc } : {}),
-          syncStatus: 'pending' as const,
-          updatedAt: now,
-        };
-      });
-
-      const updatedSubRecord = updatedSubscribers.find(
-        (s) => s.id === selectedSubscriber.id,
-      );
-
-      const nextLocalState: StationLocalState = {
-        ...state,
-        subscribers: updatedSubscribers,
-        readings: [newReading, ...state.readings],
-        receipts: nextReceipts,
-        alerts: [...syncedAlerts, ...(state.alerts ?? [])],
-      };
-
-      stateRef.current = nextLocalState;
-      onUpdateState(nextLocalState);
-      await saveStationLocalState(nextLocalState);
-      lastLocalSaveAtRef.current = Date.now();
-
-      // Keep meter photo permanently in IndexedDB and attach the approved reading value
-      if (currentPhotoEntryId) {
-        void updateLocalMeterPhotoReading(
-          state.station.stationId,
-          currentPhotoEntryId,
-          activeFinalReading,
-        ).then(setLocalPhotos);
+        return s;
       }
+      const nextAppliedRd = Array.from(
+        new Set([...(s.appliedReadingIds ?? []), readingId]),
+      );
+      const nextAppliedRc = createdReceipt
+        ? Array.from(new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]))
+        : s.appliedReceiptIds;
+      return {
+        ...s,
+        previousReading: currentBaseline,
+        currentReading: enteredReadingVal,
+        previousDebtYer: effectiveRemainingAfterSave,
+        appliedReadingIds: nextAppliedRd,
+        ...(nextAppliedRc ? { appliedReceiptIds: nextAppliedRc } : {}),
+        syncStatus: 'pending' as const,
+        updatedAt: now,
+      };
+    });
 
-      // Immediate non-blocking background dispatch (number + meterNumber + recordedAt ONLY, zero photo)
-      void dispatchReadingToCloudBackground({
-        stationId: state.station.stationId,
+    const updatedSubRecord = updatedSubscribers.find((s) => s.id === targetSubId);
+    const localAlerts = aiServerAlert ? [aiServerAlert, ...alertsToQueue] : alertsToQueue;
+
+    const nextLocalState: StationLocalState = {
+      ...latestBeforeSave,
+      subscribers: updatedSubscribers,
+      readings: [newReading, ...latestBeforeSave.readings],
+      receipts: nextReceipts,
+      alerts: [...localAlerts, ...(latestBeforeSave.alerts ?? [])],
+    };
+
+    // Instant local save + UI state update
+    stateRef.current = nextLocalState;
+    onUpdateStateRef.current(nextLocalState);
+    void saveStationLocalState(nextLocalState);
+
+    if (photoEntryIdToUpdate) {
+      void updateLocalMeterPhotoReading(
+        nextLocalState.station.stationId,
+        photoEntryIdToUpdate,
+        enteredReadingVal,
+      ).then(setLocalPhotos);
+    }
+
+    if (options?.keepOpen) {
+      setValidationError(null);
+      setApprovedReadingSession({
+        subscriberId: targetSubId,
+        readingId,
+        previousReading: currentBaseline,
+        currentReading: enteredReadingVal,
+        debtBeforeReadingYer: debtBeforeReading,
+        currentBillYer: computedBill,
+        consumptionKwh: computedConsumption,
+        kwhPriceYer: priceYer,
+        isClosedHouseZero: enteredReadingVal === currentBaseline,
+      });
+      if (permissions.canSendInvoices) {
+        const invoiceMsg = buildArabicInvoiceMessage({
+          subscriberName: targetSub.subscriberName,
+          meterNumber: targetSub.meterNumber,
+          previousReading: currentBaseline,
+          currentReading: enteredReadingVal,
+          consumptionKwh: computedConsumption,
+          currentBillYer: computedBill,
+          previousDebtYer: debtBeforeReading,
+          totalDueYer: computedTotalDue,
+          stationName: nextLocalState.station.stationName,
+        });
+        setSavedInvoiceText(
+          enteredReadingVal === currentBaseline
+            ? `${invoiceMsg}\nملاحظة الحالة: استهلاك صفر - بيت مغلق.`
+            : invoiceMsg,
+        );
+      }
+    } else {
+      closeSubscriberWorkspace();
+    }
+
+    if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
+      void sendCollectorLocationInCloud({
         staffToken,
-        reading: newReading,
-        subscriber: updatedSubRecord,
-        receipt: createdReceipt,
-        alerts: syncedAlerts,
-      }).then(async (res) => {
+        stationId: nextLocalState.station.stationId,
+        collectorCode: resolvedCollectorCode || undefined,
+        collectorName,
+        lat: gpsPosition.lat,
+        lng: gpsPosition.lng,
+        accuracy: gpsPosition.accuracy,
+        lastSubscriberName: targetSub.subscriberName,
+        lastMeterNumber: targetSub.meterNumber,
+        zoneStreet: targetSub.zoneStreet,
+      }).catch(() => {});
+    }
+
+    if (isOnline && staffToken && alertsToQueue.length > 0) {
+      for (const al of alertsToQueue) {
+        void sendInstantManagerAlert({
+          staffToken,
+          stationId: nextLocalState.station.stationId,
+          alert: al,
+          reading: newReading,
+        }).catch(() => {});
+      }
+    }
+
+    // Immediate non-blocking background dispatch (text-only) + 10s -> 30s silent retry if queued
+    void dispatchReadingToCloudBackground({
+      stationId: nextLocalState.station.stationId,
+      staffToken,
+      reading: newReading,
+      subscriber: updatedSubRecord,
+      receipt: createdReceipt,
+      alerts: localAlerts,
+    })
+      .then(async (res) => {
         if (
           !res.synced &&
           !res.serverSynced &&
           !res.firestoreReadingSynced &&
           !res.firestoreReceiptSynced
         ) {
+          onTriggerSilentSyncRef.current?.();
           return;
         }
         const latest = stateRef.current;
@@ -1416,7 +1411,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               : r,
           ),
           subscribers: latest.subscribers.map((s) =>
-            s.id === selectedSubscriber.id
+            s.id === targetSubId
               ? {
                   ...s,
                   syncStatus: res.synced ? ('synced' as const) : s.syncStatus,
@@ -1442,100 +1437,17 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         stateRef.current = syncedState;
         onUpdateStateRef.current(syncedState);
         await saveStationLocalState(syncedState);
+        if (!res.synced) {
+          onTriggerSilentSyncRef.current?.();
+        }
+      })
+      .catch(() => {
+        onTriggerSilentSyncRef.current?.();
       });
-
-    setFinalReadingInput('');
-    setOcrResult(null);
-    setProofPhotoUrl('');
-    setProofSizeKb(0);
-    setCurrentPhotoEntryId(null);
-    setPhotoStatus(null);
-    setShowEnhancedPreview(false);
-    setValidationError(null);
-    setCashPaidInput('');
-
-    if (aiMismatchTriggered) {
-      const cashNote =
-        cashPaidYer > 0
-          ? ` وتم تسجيل وخصم سند القبض (${formatYer(cashPaidYer)}).`
-          : '';
-      setSaveSuccessNotice(
-        'تم اعتماد القراءة محلياً وإرسال تنبيه أحمر فوري لمدير المحطة لعدم تطابق الصورة مع الرقم.' +
-          cashNote,
-      );
-      setSavedInvoiceText(null);
-      return;
-    }
-
-    if (requiresManagerApproval) {
-      const cashNote =
-        cashPaidYer > 0
-          ? ` وتم تسجيل وخصم سند القبض (${formatYer(cashPaidYer)}).`
-          : '';
-      setSaveSuccessNotice(
-        (isOnline
-          ? 'تم إرسال قراءة العداد الأقل من السابقة لمراجعة مدير المحطة.'
-          : 'تم حفظ القراءة المعلقة محلياً.') + cashNote,
-      );
-      setSavedInvoiceText(null);
-      return;
-    }
-
-    setSaveSuccessNotice(
-      isOnline
-        ? isClosedHouseZero
-          ? 'تم اعتماد القراءة (بيت مغلق) وإرسال الأرقام في الخلفية — الصورة محفوظة بهاتفك.'
-          : isHighConsumptionWarning
-            ? 'تم اعتماد القراءة وإرسال الأرقام وتنبيه ارتفاع الاستهلاك للمدير.'
-            : cashPaidYer > 0
-              ? `تم اعتماد القراءة وسند القبض (${formatYer(cashPaidYer)}) وإرسال الأرقام في الخلفية. المتبقي: ${formatYer(remainingBalanceYer)}.`
-              : 'تم اعتماد القراءة وإرسالها إلى السحابة في الخلفية — الصورة محفوظة في هاتفك.'
-        : 'تم حفظ القراءة والصورة محلياً في الهاتف — ستُرسل القراءة تلقائياً فور عودة الإنترنت.',
-    );
-
-      if (permissions.canSendInvoices) {
-        const invoiceMsg = buildArabicInvoiceMessage({
-          subscriberName: selectedSubscriber.subscriberName,
-          meterNumber: selectedSubscriber.meterNumber,
-          previousReading: prevReading,
-          currentReading: activeFinalReading,
-          consumptionKwh,
-          currentBillYer,
-          previousDebtYer,
-          totalDueYer,
-          ...(cashPaidYer > 0
-            ? { paidYer: cashPaidYer, remainingBalanceYer }
-            : {}),
-          stationName: state.station.stationName,
-        });
-        setSavedInvoiceText(
-          isClosedHouseZero
-            ? `${invoiceMsg}\nملاحظة الحالة: استهلاك صفر - بيت مغلق.`
-            : invoiceMsg,
-        );
-      }
-    } finally {
-      isSavingLocalRef.current = false;
-    }
   };
 
-  const handleSaveFormSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedSubscriber) return;
-
-    // Allow cash-only receipt submission without taking a meter reading
-    if (
-      permissions.canCollectCash &&
-      cashPaidYer > 0 &&
-      !proofPhotoUrl &&
-      activeFinalReading === null
-    ) {
-      await persistCashReceiptOnly();
-      return;
-    }
-
-    if (!permissions.canRecordReadings) return;
-
+  const handleApproveReadingOnly = async () => {
+    if (!selectedSubscriber || !permissions.canRecordReadings) return;
     if (!proofPhotoUrl) {
       setValidationError('يرجى التقاط صورة العداد أولاً.');
       return;
@@ -1550,19 +1462,74 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     }
     setValidationError(null);
 
-    // If new reading < previous reading: pause and ask reason instead of rejecting permanently
     if (activeFinalReading < prevReading) {
+      setLowerModalSubmitMode('approve_only');
       setOpeningReadingInput(String(activeFinalReading));
       setLowerModalError(null);
       setLowerModalOpen(true);
       return;
     }
 
-    await persistAndDispatchReading();
+    await persistAndDispatchReading({ keepOpen: true });
+  };
+
+  const handleSaveReceiptAndClose = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSubscriber) return;
+
+    // 1. If reading is already approved OR collector only wants cash receipt
+    if (activeApprovedSession) {
+      if (permissions.canCollectCash && cashPaidYer > 0) {
+        persistCashReceiptOnly({
+          closeImmediately: true,
+          linkedReadingId: activeApprovedSession.readingId,
+        });
+      } else {
+        closeSubscriberWorkspace();
+      }
+      return;
+    }
+
+    if (
+      permissions.canCollectCash &&
+      cashPaidYer > 0 &&
+      (!permissions.canRecordReadings || (!proofPhotoUrl && activeFinalReading === null))
+    ) {
+      persistCashReceiptOnly({ closeImmediately: true });
+      return;
+    }
+
+    // 2. Reading not yet approved: validate reading + save reading & receipt once + close immediately
+    if (!permissions.canRecordReadings) return;
+
+    if (!proofPhotoUrl) {
+      setValidationError('يرجى التقاط صورة العداد أولاً أو إدخال مبلغ سند القبض.');
+      return;
+    }
+    if (extractingReading) {
+      setValidationError('يرجى الانتظار حتى تكتمل قراءة العداد.');
+      return;
+    }
+    if (activeFinalReading === null) {
+      setValidationError('تعذرت القراءة الدقيقة، اكتب القراءة يدوياً');
+      return;
+    }
+    setValidationError(null);
+
+    if (activeFinalReading < prevReading) {
+      setLowerModalSubmitMode('save_and_close');
+      setOpeningReadingInput(String(activeFinalReading));
+      setLowerModalError(null);
+      setLowerModalOpen(true);
+      return;
+    }
+
+    await persistAndDispatchReading({ keepOpen: false });
   };
 
   const handleConfirmLowerReadingModal = async (e: React.FormEvent) => {
     e.preventDefault();
+    const keepOpen = lowerModalSubmitMode === 'approve_only';
     if (lowerReason === 'meter_replaced') {
       if (!newMeterNumberInput.trim()) {
         setLowerModalError('يرجى إدخال رقم العداد الجديد.');
@@ -1585,6 +1552,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         openingReading: openVal,
         overridePhotoUrl: newMeterPhotoUrl,
         overridePhotoKb: newMeterPhotoKb,
+        keepOpen,
       });
       return;
     }
@@ -1593,6 +1561,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setLowerModalOpen(false);
     await persistAndDispatchReading({
       lowerReason,
+      keepOpen,
     });
   };
 
@@ -1605,7 +1574,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Real Connectivity, Collector Identity & One-Tap Sync Bar */}
+      {/* Collector Identity & Silent Status Dot Header */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
@@ -1622,27 +1591,17 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold">
                 المشتركين: {routeSubscribers.length}
               </span>
+              <span
+                className={`w-2.5 h-2.5 rounded-full inline-block shrink-0 ${
+                  isOnline && pendingCount === 0
+                    ? 'bg-emerald-500'
+                    : 'bg-slate-400'
+                }`}
+              />
             </div>
             <h1 className="text-lg sm:text-xl font-bold text-slate-900">
               تطبيق المحصّل الميداني · {state.station.stationName}
             </h1>
-            <p className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
-              {isOnline ? (
-                <span className="inline-flex items-center gap-1 text-teal-700 font-medium">
-                  <Wifi className="w-3.5 h-3.5" /> متصل بالإنترنت
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-amber-800 font-medium">
-                  <WifiOff className="w-3.5 h-3.5" /> وضع أوفلاين (يتم الحفظ محلياً)
-                </span>
-              )}
-              <span>·</span>
-              <span>
-                {pendingCount > 0
-                  ? `${pendingCount} عملية بانتظار المزامنة`
-                  : 'جميع السجلات متزامنة'}
-              </span>
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1673,38 +1632,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               <Download className="w-4 h-4 text-teal-700" />
               حفظ القراءات للكمبيوتر (USB)
             </button>
-
-            <button
-              type="button"
-              disabled={!isOnline || isSyncing || pendingCount === 0}
-              onClick={() => void onSyncNow({ silent: true })}
-              className="min-h-[44px] px-4 py-2 text-xs font-medium rounded-lg bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-500 text-white transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
-            >
-              {pendingCount === 0 ? (
-                <CheckCircle2 className="w-4 h-4" />
-              ) : (
-                <CloudUpload className="w-4 h-4" />
-              )}
-              {isSyncing
-                ? syncProgress
-                  ? `دفعة ${syncProgress.currentBatch} / ${syncProgress.totalBatches} (${syncProgress.completed} / ${syncProgress.total})`
-                  : 'جاري المزامنة...'
-                : !isOnline
-                  ? 'بانتظار توفر الإنترنت'
-                  : pendingCount > 0
-                    ? `مزامنة آمنة على دفعات (${pendingCount} معلق)`
-                    : 'تمت المزامنة السحابية'}
-            </button>
-            {isSyncing && syncProgress && syncProgress.total > 0 && (
-              <div className="w-full min-w-[200px] bg-slate-200 rounded-full h-1.5 overflow-hidden">
-                <div
-                  className="bg-teal-700 h-full transition-all"
-                  style={{
-                    width: `${Math.round((syncProgress.completed / syncProgress.total) * 100)}%`,
-                  }}
-                />
-              </div>
-            )}
           </div>
         </div>
 
@@ -1713,9 +1640,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             <span className="inline-flex items-center gap-1.5">
               <Lock className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
               مطابقة صورة العداد مع رقم القراءة مفعّلة ومشفّرة — أي اختلاف يطلق تنبيهاً أحمر فورياً للمدير.
-            </span>
-            <span className="text-[11px] font-medium text-emerald-800">
-              الصور محفوظة بهاتفك محلياً فقط (النصوص في السحابة)
             </span>
           </div>
         )}
@@ -1833,21 +1757,19 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     </div>
                   </div>
 
-                  <div className="text-left shrink-0">
+                  <div className="text-left shrink-0 flex items-center gap-2">
                     {permissions.canViewDebts && (
                       <div className="text-xs font-bold text-slate-900 font-mono-nums">
                         {formatCompactYer(sub.previousDebtYer)}
                       </div>
                     )}
-                    <div
-                      className={`text-[11px] mt-0.5 ${
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full inline-block shrink-0 ${
                         sub.syncStatus === 'pending'
-                          ? 'text-amber-700 font-medium'
-                          : 'text-teal-700'
+                          ? 'bg-slate-400'
+                          : 'bg-emerald-500'
                       }`}
-                    >
-                      {sub.syncStatus === 'pending' ? 'بانتظار المزامنة' : 'متزامن'}
-                    </div>
+                    />
                   </div>
                 </button>
               );
@@ -1857,21 +1779,21 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                 <p className="text-sm font-bold text-slate-700">
                   لا يوجد مشتركين في نطاق حاراتك المخصصة حالياً.
                 </p>
-                <p className="text-xs text-slate-500">
-                  {assignedZones.length > 0
-                    ? `النطاق المخصص: ${assignedZones.join('، ')}`
-                    : 'يتم جلب وتحديث كشف المشتركين تلقائياً فور توفر الاتصال.'}
-                </p>
+                {assignedZones.length > 0 && (
+                  <p className="text-xs text-slate-500">
+                    النطاق المخصص: {assignedZones.join('، ')}
+                  </p>
+                )}
               </div>
             )}
           </div>
         </section>
 
-        {/* Camera Capture + Ultra-Sensitive OCR Review + Billing */}
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+        {/* Ordered Reading + Instant Cash Receipt Workspace (1..9) */}
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           {selectedSubscriber ? (
             <>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-4">
+              <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-4">
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">
                     {selectedSubscriber.subscriberName}
@@ -1896,22 +1818,56 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     )}
                   </p>
                 </div>
-                {permissions.canViewDebts && (
-                  <div className="text-sm font-bold text-rose-700 font-mono-nums">
-                    المتأخرات: {formatYer(selectedSubscriber.previousDebtYer)}
-                  </div>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {permissions.canViewDebts && (
+                    <div className="text-sm font-bold text-rose-700 font-mono-nums">
+                      المتأخرات: {formatYer(previousDebtYer)}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={closeSubscriberWorkspace}
+                    className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
               {!permissions.canRecordReadings && !permissions.canCollectCash ? (
-                <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                  صلاحيات تسجيل القراءات والتحصيل غير مفعّلة لك حالياً من قِبل مدير المحطة.
+                <div className="space-y-4">
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    صلاحيتك الحالية هي قراءة البيانات فقط من قِبل مدير المحطة.
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">القراءة السابقة</span>
+                      <span className="font-mono-nums font-semibold text-slate-900">
+                        {prevReading}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">التعرفة (قراءة فقط)</span>
+                      <span className="font-mono-nums font-semibold text-slate-900">
+                        {formatCompactYer(effectiveKwhPrice)} / ك.و.س
+                      </span>
+                    </div>
+                    {permissions.canViewDebts && (
+                      <div className="flex justify-between font-bold">
+                        <span className="text-slate-700">المتأخرات</span>
+                        <span className="font-mono-nums text-rose-700">
+                          {formatYer(selectedSubscriber.previousDebtYer)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ) : (
-                <>
+                <form onSubmit={handleSaveReceiptAndClose} className="space-y-4">
+                  {/* 1. التقط صورة العداد */}
                   {permissions.canRecordReadings && (
                     <div className="space-y-3">
-                      <div className="relative h-56 rounded-xl bg-slate-900 overflow-hidden flex items-center justify-center border border-slate-800">
+                      <div className="relative h-52 rounded-xl bg-slate-900 overflow-hidden flex items-center justify-center border border-slate-800">
                         {showEnhancedPreview &&
                         (ocrResult?.enhancedPreviewUrl ||
                           ocrResult?.zoomedBwPreviewUrl) ? (
@@ -2152,225 +2108,192 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     </div>
                   )}
 
-                  {/* Editable Final Reading + Cash Receipt Form */}
-                  <form onSubmit={handleSaveFormSubmit} className="space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      {permissions.canRecordReadings && (
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            القراءة النهائية المعتمدة
-                          </label>
-                          <input
-                            type="number"
-                            inputMode="numeric"
-                            step="any"
-                            min={0}
-                            value={finalReadingInput}
-                            onChange={(e) =>
-                              setFinalReadingInput(e.target.value)
-                            }
-                            disabled={extractingReading}
-                            placeholder={
-                              extractingReading
-                                ? 'جاري قراءة العداد...'
-                                : 'اكتب أو عدّل القراءة يدوياً'
-                            }
-                            className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 disabled:bg-slate-100"
-                          />
-                          {isManuallyEdited && activeFinalReading !== null && (
-                            <p className="text-[11px] text-slate-600 font-medium mt-1">
-                              المقروء آلياً ({ocrOriginalReading}) ← المعتمد حالياً ({activeFinalReading})
-                            </p>
-                          )}
-                        </div>
-                      )}
-
-                      {permissions.canCollectCash && (
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            سند قبض فوري — المدفوع نقداً (ر.ي)
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            value={cashPaidInput}
-                            onChange={(e) => setCashPaidInput(e.target.value)}
-                            placeholder="0 (اختياري)"
-                            className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
-                          />
-                          {cashPaidYer > 0 && !proofPhotoUrl && (
-                            <button
-                              type="button"
-                              onClick={() => void persistCashReceiptOnly()}
-                              className="mt-2 w-full min-h-[38px] px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg transition-colors cursor-pointer"
-                            >
-                              {`حفظ سند القبض الآن وخصمه (${formatCompactYer(cashPaidYer)})`}
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Zero Consumption Closed House Badge */}
-                    {isClosedHouseZero && (
-                      <div className="bg-sky-50 border border-sky-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between text-xs text-sky-900">
-                        <span className="font-bold">
-                          حالة القراءة: استهلاك صفر - بيت مغلق
-                        </span>
-                        <span>القراءة الجديدة تساوي السابقة تماماً ({prevReading})</span>
-                      </div>
-                    )}
-
-                    {/* Lower Reading Info Notice */}
-                    {isLowerThanPrev && (
-                      <div className="bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-                        <span>
-                          القراءة ({activeFinalReading}) أقل من السابقة ({prevReading}) — عند الحفظ سيُطلب تحديد السبب لموافقة المدير.
-                        </span>
-                      </div>
-                    )}
-
-                    {/* High Consumption Yellow Alert Preview */}
-                    {isHighConsumptionWarning && (
-                      <div className="bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                        <span>
-                          تنبيه: الاستهلاك ({consumptionKwh} ك.و.س) أعلى من 3 أضعاف متوسط آخر 3 أشهر ({avg3MonthsKwh} ك.و.س).
-                        </span>
-                      </div>
-                    )}
-
-                    {aiRedAlertNotice && (
-                      <div className="flex items-start gap-2.5 text-xs font-bold text-rose-900 bg-rose-100 border-2 border-rose-500 rounded-lg px-3.5 py-3">
-                        <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
-                        <span>{aiRedAlertNotice}</span>
-                      </div>
-                    )}
-
-                    {validationError && (
-                      <p className="text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-                        {validationError}
-                      </p>
-                    )}
-
-                    {saveSuccessNotice && (
-                      <p className="text-xs font-medium text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2">
-                        {saveSuccessNotice}
-                      </p>
-                    )}
-
-                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">الاستهلاك المحسوب</span>
-                        <span className="font-mono-nums font-semibold text-slate-900">
-                          {isClosedHouseZero
-                            ? '0 ك.و.س (بيت مغلق)'
-                            : formatKwh(consumptionKwh)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">
-                          مبلغ الاستهلاك (
-                          {formatCompactYer(state.station.kwhPriceYer)} / ك.و.س)
-                        </span>
-                        <span className="font-mono-nums font-semibold text-slate-900">
-                          {formatYer(currentBillYer)}
-                        </span>
-                      </div>
-                      {(permissions.canViewDebts || cashPaidYer > 0) && (
-                        <>
-                          <div className="flex justify-between">
-                            <span className="text-slate-600">
-                              المتأخرات السابقة
-                            </span>
-                            <span className="font-mono-nums text-slate-800">
-                              {formatYer(previousDebtYer)}
-                            </span>
-                          </div>
-                          <div className="border-t border-slate-200 pt-2.5 flex justify-between text-base font-bold">
-                            <span className="text-slate-900">
-                              الإجمالي المستحق
-                            </span>
-                            <span className="font-mono-nums text-teal-800">
-                              {formatYer(totalDueYer)}
-                            </span>
-                          </div>
-                          {permissions.canCollectCash && cashPaidYer > 0 && (
-                            <>
-                              <div className="flex justify-between text-sm font-bold text-emerald-700">
-                                <span>سند قبض فوري (المدفوع نقداً)</span>
-                                <span className="font-mono-nums" dir="ltr">
-                                  - {formatYer(cashPaidYer)}
-                                </span>
-                              </div>
-                              <div className="border-t border-slate-200 pt-2.5 flex justify-between text-base font-extrabold">
-                                <span className="text-slate-900">
-                                  المتبقي بعد السداد
-                                </span>
-                                <span className="font-mono-nums text-slate-950">
-                                  {formatYer(remainingBalanceYer)}
-                                </span>
-                              </div>
-                              {cashPaidYer > totalDueYer && (
-                                <p className="text-[11px] font-medium text-amber-800">
-                                  تنبيه: المبلغ المدفوع ({formatYer(cashPaidYer)}) أكبر من الإجمالي المستحق ({formatYer(totalDueYer)}).
-                                </p>
-                              )}
-                            </>
-                          )}
-                        </>
-                      )}
-                    </div>
-
-                    {permissions.canCollectCash &&
-                    cashPaidYer > 0 &&
-                    !proofPhotoUrl &&
-                    activeFinalReading === null ? (
-                      <button
-                        type="submit"
-                        disabled={extractingReading || verifyingWithAi}
-                        className="w-full min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-sm font-bold rounded-lg transition-colors cursor-pointer"
-                      >
-                        {`حفظ سند القبض وخصمه (${formatCompactYer(cashPaidYer)})`}
-                      </button>
-                    ) : (
-                      <div className="grid grid-cols-2 gap-3">
-                        <button
-                          type="button"
-                          onClick={handleRecapture}
-                          disabled={extractingReading || verifyingWithAi}
-                          className="min-h-[48px] py-3 px-4 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-                        >
-                          <RotateCcw className="w-4 h-4" />
-                          إعادة التقاط
-                        </button>
-                        <button
-                          type="submit"
-                          disabled={
-                            extractingReading ||
-                            verifyingWithAi ||
-                            !permissions.canRecordReadings ||
-                            !proofPhotoUrl ||
-                            activeFinalReading === null
+                  {/* 2. القراءة النهائية المعتمدة */}
+                  {permissions.canRecordReadings && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        القراءة النهائية المعتمدة
+                      </label>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        step="any"
+                        min={0}
+                        value={finalReadingInput}
+                        onChange={(e) => {
+                          setFinalReadingInput(e.target.value);
+                          if (activeApprovedSession) {
+                            setApprovedReadingSession(null);
                           }
-                          className="min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-                        >
-                          {extractingReading
-                            ? 'جاري القراءة...'
-                            : verifyingWithAi
-                              ? 'جاري المطابقة...'
-                              : 'اعتماد القراءة'}
-                        </button>
-                      </div>
-                    )}
-                  </form>
+                        }}
+                        disabled={extractingReading}
+                        placeholder={
+                          extractingReading
+                            ? 'جاري قراءة العداد...'
+                            : 'اكتب أو عدّل القراءة يدوياً'
+                        }
+                        className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 disabled:bg-slate-100"
+                      />
+                      {isManuallyEdited && activeFinalReading !== null && (
+                        <p className="text-[11px] text-slate-600 font-medium mt-1">
+                          المقروء آلياً ({ocrOriginalReading}) ← المعتمد حالياً ({activeFinalReading})
+                        </p>
+                      )}
+                    </div>
+                  )}
 
+                  {/* Warnings / Validation */}
+                  {isClosedHouseZero && (
+                    <div className="bg-sky-50 border border-sky-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between text-xs text-sky-900">
+                      <span className="font-bold">
+                        حالة القراءة: استهلاك صفر - بيت مغلق
+                      </span>
+                      <span>القراءة الجديدة تساوي السابقة تماماً ({prevReading})</span>
+                    </div>
+                  )}
+
+                  {isLowerThanPrev && (
+                    <div className="bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        القراءة ({activeFinalReading}) أقل من السابقة ({prevReading}) — عند الاعتماد سيُطلب تحديد السبب لموافقة المدير.
+                      </span>
+                    </div>
+                  )}
+
+                  {isHighConsumptionWarning && (
+                    <div className="bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>
+                        تنبيه: الاستهلاك ({consumptionKwh} ك.و.س) أعلى من 3 أضعاف متوسط آخر 3 أشهر ({avg3MonthsKwh} ك.و.س).
+                      </span>
+                    </div>
+                  )}
+
+                  {aiRedAlertNotice && (
+                    <div className="flex items-start gap-2.5 text-xs font-bold text-rose-900 bg-rose-100 border-2 border-rose-500 rounded-lg px-3.5 py-3">
+                      <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                      <span>{aiRedAlertNotice}</span>
+                    </div>
+                  )}
+
+                  {validationError && (
+                    <p className="text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                      {validationError}
+                    </p>
+                  )}
+
+                  {/* 3. أزرار القراءة في صف واحد فوق سند القبض: [إعادة التقاط] [اعتماد القراءة] */}
+                  {permissions.canRecordReadings && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={handleRecapture}
+                        disabled={extractingReading || verifyingWithAi}
+                        className="min-h-[48px] py-3 px-4 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        إعادة التقاط
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleApproveReadingOnly()}
+                        disabled={
+                          extractingReading ||
+                          verifyingWithAi ||
+                          !proofPhotoUrl ||
+                          activeFinalReading === null ||
+                          Boolean(activeApprovedSession)
+                        }
+                        className="min-h-[48px] py-3 px-4 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        {extractingReading
+                          ? 'جاري القراءة...'
+                          : verifyingWithAi
+                            ? 'جاري المطابقة...'
+                            : 'اعتماد القراءة'}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 4. سند قبض فوري — المدفوع نقداً (ر.ي) — اختياري */}
+                  {permissions.canCollectCash && (
+                    <div className="pt-1 border-t border-slate-100">
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        سند قبض فوري — المدفوع نقداً (ر.ي)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={cashPaidInput}
+                        onChange={(e) => setCashPaidInput(e.target.value)}
+                        placeholder="0 (اختياري)"
+                        className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                      />
+                    </div>
+                  )}
+
+                  {/* 5-8: الاستهلاك المحسوب، مبلغ الاستهلاك، المتأخرات السابقة، الإجمالي المستحق */}
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+                    {/* 5. الاستهلاك المحسوب */}
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">الاستهلاك المحسوب</span>
+                      <span className="font-mono-nums font-semibold text-slate-900">
+                        {isClosedHouseZero
+                          ? '0 ك.و.س (بيت مغلق)'
+                          : formatKwh(consumptionKwh)}
+                      </span>
+                    </div>
+                    {/* 6. مبلغ الاستهلاك */}
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">
+                        مبلغ الاستهلاك (
+                        {formatCompactYer(effectiveKwhPrice)} / ك.و.س)
+                      </span>
+                      <span className="font-mono-nums font-semibold text-slate-900">
+                        {formatYer(currentBillYer)}
+                      </span>
+                    </div>
+                    {(permissions.canViewDebts || cashPaidYer > 0) && (
+                      <>
+                        {/* 7. المتأخرات السابقة */}
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">
+                            المتأخرات السابقة
+                          </span>
+                          <span className="font-mono-nums text-slate-800">
+                            {formatYer(previousDebtYer)}
+                          </span>
+                        </div>
+                        {permissions.canCollectCash && cashPaidYer > 0 && (
+                          <div className="flex justify-between text-sm font-bold text-emerald-700">
+                            <span>المدفوع نقداً</span>
+                            <span className="font-mono-nums" dir="ltr">
+                              - {formatYer(cashPaidYer)}
+                            </span>
+                          </div>
+                        )}
+                        {/* 8. الإجمالي المستحق = المتأخرات + مبلغ الاستهلاك - المدفوع نقداً */}
+                        <div className="border-t border-slate-200 pt-2.5 flex justify-between text-base font-extrabold">
+                          <span className="text-slate-900">
+                            الإجمالي المستحق
+                          </span>
+                          <span className="font-mono-nums text-teal-800">
+                            {formatYer(netTotalDueYer)}
+                          </span>
+                        </div>
+                        {cashPaidYer > totalBeforeCashYer && (
+                          <p className="text-[11px] font-medium text-amber-800">
+                            تنبيه: المبلغ المدفوع ({formatYer(cashPaidYer)}) أكبر من الإجمالي ({formatYer(totalBeforeCashYer)}).
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Invoice sharing (hidden when permission is record_no_send) */}
                   {savedInvoiceText && permissions.canSendInvoices && (
                     <div className="border border-teal-200 bg-teal-50/70 rounded-xl p-4 space-y-3">
-                      <div className="text-xs font-bold text-teal-900">
-                        تم الحفظ — نص الفاتورة الجاهز للإرسال:
-                      </div>
                       <p className="text-xs text-slate-800 leading-relaxed bg-white border border-teal-100 rounded-lg p-3 whitespace-pre-line">
                         {savedInvoiceText}
                       </p>
@@ -2408,12 +2331,23 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                       </div>
                     </div>
                   )}
-                </>
+
+                  {/* 9. الزر السفلي: حفظ السند وإغلاق */}
+                  <button
+                    type="submit"
+                    disabled={extractingReading || verifyingWithAi}
+                    className="w-full min-h-[50px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-sm font-bold rounded-lg transition-colors cursor-pointer"
+                  >
+                    حفظ السند وإغلاق
+                  </button>
+                </form>
               )}
             </>
           ) : (
             <div className="py-12 text-center text-slate-500 text-sm">
-              لا يوجد مشتركين في خط السير حالياً.
+              {routeSubscribers.length > 0
+                ? 'اختر مشتركاً من القائمة لبدء القراءة أو سند القبض.'
+                : 'لا يوجد مشتركين في خط السير حالياً.'}
             </div>
           )}
         </section>

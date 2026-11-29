@@ -26,14 +26,19 @@ import {
   loadAdminStoreFromFirestore,
   mergeCloudActivityIntoAdminBackup,
   saveAdminStoreToFirestore,
+  subscribeRoleRealtimeSync,
 } from './lib/firestoreBackup';
 import {
+  applyTariffSettingsToState,
+  clearSilentSyncRetryTimer,
   fetchCloudAutoBackup,
   loginAdminWithGoogle,
+  mergeRealtimeActivityIntoState,
   refreshStationState,
   restoreCloudAutoBackup,
+  runSilentQueueSync,
   saveStationLocalState,
-  syncStationPendingBatches,
+  syncTariffIfAvailable,
   type StationLocalState,
   type UnifiedLoginResult,
 } from './lib/offlineDb';
@@ -41,7 +46,6 @@ import type {
   AccessCodeRecord,
   AppRoleTab,
   SubscriberLookupResult,
-  SyncProgress,
 } from './types/station';
 
 function StationWorkspace() {
@@ -56,11 +60,31 @@ function StationWorkspace() {
   );
   const [subscriberResult, setSubscriberResult] =
     useState<SubscriberLookupResult | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [authInitialized, setAuthInitialized] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [cloudSyncTick, setCloudSyncTick] = useState(0);
+  const [suspensionNotice, setSuspensionNotice] = useState<string | null>(null);
+
   const autoSyncLockRef = useRef(false);
+  const staffTokenRef = useRef(staffToken);
+  staffTokenRef.current = staffToken;
+  const accessRecordRef = useRef(accessRecord);
+  accessRecordRef.current = accessRecord;
+  const stationStateRef = useRef(stationState);
+  stationStateRef.current = stationState;
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   const runSilentGlobalCloudSync = useCallback(async () => {
     if (autoSyncLockRef.current) return;
@@ -99,8 +123,9 @@ function StationWorkspace() {
         }).catch(() => null);
         await saveAdminStoreToFirestore(enrichedMerged);
       }
+      setCloudSyncTick((t) => t + 1);
     } catch {
-      // Non-blocking automatic sync
+      // Non-blocking silent sync
     } finally {
       autoSyncLockRef.current = false;
     }
@@ -136,67 +161,167 @@ function StationWorkspace() {
     };
   }, []);
 
+  const triggerSilentQueueSync = useCallback(() => {
+    const token = staffTokenRef.current;
+    const access = accessRecordRef.current;
+    const st = stationStateRef.current;
+    if (!token || !access || !st?.station?.stationId) return;
+    void runSilentQueueSync({
+      stationId: st.station.stationId,
+      staffToken: token,
+      role: access.role,
+      updatedBy: access.name || access.code,
+      onStateSynced: (updated) => {
+        stationStateRef.current = updated;
+        setStationState(updated);
+      },
+    });
+  }, []);
+
+  // Re-run silent queue sync automatically when connection returns or app regains focus
   useEffect(() => {
-    if (!adminToken) return;
-    void runSilentGlobalCloudSync();
-    const intervalId = setInterval(() => {
+    if (!isOnline || !staffToken || !accessRecord || !stationState?.station?.stationId) {
+      return;
+    }
+    triggerSilentQueueSync();
+    const onFocus = () => triggerSilentQueueSync();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [isOnline, staffToken, accessRecord?.code, stationState?.station?.stationId, triggerSilentQueueSync]);
+
+  // Single unified onSnapshot listener per active role
+  useEffect(() => {
+    if (adminToken) {
       void runSilentGlobalCloudSync();
-    }, 45000);
-    return () => clearInterval(intervalId);
-  }, [adminToken, runSilentGlobalCloudSync]);
+      const unsubAdmin = subscribeRoleRealtimeSync({
+        role: 'admin',
+        onAdminCloudChanged: () => {
+          void runSilentGlobalCloudSync();
+          setCloudSyncTick((t) => t + 1);
+        },
+      });
+      return () => {
+        unsubAdmin();
+      };
+    }
+
+    const stationId = stationState?.station?.stationId;
+    if (!staffToken || !accessRecord || !stationId) {
+      return;
+    }
+
+    let cancelled = false;
+    void syncTariffIfAvailable(stationId, stationStateRef.current ?? stationState).then(
+      (withTariff) => {
+        if (!cancelled && withTariff !== stationStateRef.current) {
+          stationStateRef.current = withTariff;
+          setStationState(withTariff);
+          void saveStationLocalState(withTariff);
+        }
+      },
+    ).catch(() => {});
+
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      void refreshStationState(stationId, staffToken)
+        .then((latest) => {
+          if (!cancelled) {
+            stationStateRef.current = latest;
+            setStationState(latest);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const unsubStaff = subscribeRoleRealtimeSync({
+      role: accessRecord.role,
+      stationId,
+      collectorCode: accessRecord.code,
+      onTariffUpdate: (tariff) => {
+        setStationState((prev) => {
+          if (!prev) return prev;
+          const next = applyTariffSettingsToState(prev, tariff);
+          if (next !== prev) {
+            void saveStationLocalState(next);
+          }
+          return next;
+        });
+      },
+      onActivityUpdate: (activity) => {
+        setStationState((prev) => {
+          if (!prev) return prev;
+          const next = mergeRealtimeActivityIntoState(prev, activity);
+          void saveStationLocalState(next);
+          return next;
+        });
+      },
+      onCollectorAccessUpdate: (update) => {
+        if (accessRecordRef.current?.role !== 'collector') return;
+        setAccessRecord((prev) =>
+          prev
+            ? {
+                ...prev,
+                active: update.active,
+                permissionMode: update.permissionMode,
+                permissions: update.permissions,
+              }
+            : prev,
+        );
+        setStationState((prev) => {
+          if (!prev) return prev;
+          const codeKey = accessRecordRef.current?.code;
+          const nextCollectors = prev.collectors.map((c) =>
+            c.code === codeKey || c.id === codeKey
+              ? {
+                  ...c,
+                  active: update.active,
+                  permissionMode: update.permissionMode,
+                  permissions: update.permissions,
+                  ...(update.updatedAt ? { updatedAt: update.updatedAt } : {}),
+                }
+              : c,
+          );
+          const next = { ...prev, collectors: nextCollectors };
+          void saveStationLocalState(next);
+          return next;
+        });
+      },
+      onCollectorSuspended: (reason) => {
+        clearSilentSyncRetryTimer();
+        void clearDeviceBinding();
+        setStaffToken(null);
+        setAccessRecord(null);
+        setStationState(null);
+        setSubscriberResult(null);
+        setSuspensionNotice(reason || 'تم إيقافك من مدير المحطة');
+        setActiveTab('activation');
+      },
+    });
+
+    return () => {
+      cancelled = true;
+      unsubStaff();
+    };
+  }, [
+    adminToken,
+    staffToken,
+    accessRecord?.role,
+    accessRecord?.code,
+    stationState?.station?.stationId,
+    runSilentGlobalCloudSync,
+  ]);
 
   const isLoggedIn = Boolean(
     adminToken || (staffToken && accessRecord) || subscriberResult,
   );
 
   const handleUpdateState = (next: StationLocalState) => {
+    stationStateRef.current = next;
     setStationState(next);
     void saveStationLocalState(next);
   };
 
-  const handleSyncNow = useCallback(
-    async (options?: { silent?: boolean }) => {
-      if (!staffToken || !stationState || !accessRecord) return;
-      const silent = options?.silent ?? true;
-      setIsSyncing(true);
-      if (!silent) {
-        setSyncNotice(null);
-      }
-      setSyncProgress(null);
-      try {
-        const { updatedState, syncedCount } = await syncStationPendingBatches({
-          state: stationState,
-          staffToken,
-          role: accessRecord.role,
-          onProgress: (p) => setSyncProgress(p),
-        });
-        const refreshedState = await refreshStationState(
-          updatedState.station.stationId,
-          staffToken,
-        ).catch(() => updatedState);
-        setStationState(refreshedState);
-        if (!silent && syncedCount > 0) {
-          setSyncNotice(
-            `تمت المزامنة الآمنة لنسخة ${refreshedState.station.stationName} (${syncedCount} سجل).`,
-          );
-          setTimeout(() => setSyncNotice(null), 4000);
-        }
-        void runSilentGlobalCloudSync();
-      } catch (err) {
-        if (!silent) {
-          setSyncNotice(
-            err instanceof Error ? err.message : 'تعذر إتمام المزامنة السحابية',
-          );
-        }
-      } finally {
-        setIsSyncing(false);
-        setSyncProgress(null);
-      }
-    },
-    [staffToken, stationState, accessRecord, runSilentGlobalCloudSync],
-  );
-
   const handleUnifiedAuth = (result: UnifiedLoginResult) => {
+    setSuspensionNotice(null);
     if (result.kind === 'admin') {
       setAdminToken(result.token);
       setActiveTab('admin');
@@ -205,6 +330,7 @@ function StationWorkspace() {
     if (result.kind === 'staff') {
       setStaffToken(result.token);
       setAccessRecord(result.access);
+      stationStateRef.current = result.state;
       setStationState(result.state);
       setActiveTab(result.access.role === 'collector' ? 'collector' : 'manager');
       return;
@@ -214,6 +340,7 @@ function StationWorkspace() {
   };
 
   const handleLogout = async () => {
+    clearSilentSyncRetryTimer();
     if (adminToken) {
       await clearDeveloperSession();
       void signOutUser().catch(() => {});
@@ -275,7 +402,10 @@ function StationWorkspace() {
   if (!isLoggedIn) {
     return (
       <>
-        <ActivationGate onAuthenticated={handleUnifiedAuth} />
+        <ActivationGate
+          onAuthenticated={handleUnifiedAuth}
+          forcedNotice={suspensionNotice}
+        />
         <OfflineIndicator />
       </>
     );
@@ -362,11 +492,6 @@ function StationWorkspace() {
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-5">
         <PWAInstallPrompt variant="banner" />
-        {syncNotice && (
-          <div className="px-4 py-3 text-xs font-medium bg-teal-50 border border-teal-200 text-teal-900 rounded-lg">
-            {syncNotice}
-          </div>
-        )}
 
         {activeTab === 'subscriber' && subscriberResult ? (
           <SubscriberPortal
@@ -383,9 +508,8 @@ function StationWorkspace() {
             state={stationState}
             staffToken={staffToken}
             onUpdateState={handleUpdateState}
-            onSyncNow={handleSyncNow}
-            isSyncing={isSyncing}
-            syncProgress={syncProgress}
+            isOnline={isOnline}
+            managerName={accessRecord.name}
           />
         ) : activeTab === 'collector' &&
           accessRecord?.role === 'collector' &&
@@ -395,15 +519,15 @@ function StationWorkspace() {
             state={stationState}
             staffToken={staffToken}
             onUpdateState={handleUpdateState}
-            onSyncNow={handleSyncNow}
-            isSyncing={isSyncing}
-            syncProgress={syncProgress}
+            onTriggerSilentSync={triggerSilentQueueSync}
             activeCollector={activeCollector}
             collectorAccess={accessRecord}
           />
         ) : adminToken ? (
           <AdminLicensingPanel
             adminToken={adminToken}
+            cloudSyncTick={cloudSyncTick}
+            isOnline={isOnline}
             onAdminAuthenticated={(tok) => {
               setAdminToken(tok);
               setActiveTab('admin');
@@ -411,7 +535,10 @@ function StationWorkspace() {
             onLogoutAdmin={() => void handleLogout()}
           />
         ) : (
-          <ActivationGate onAuthenticated={handleUnifiedAuth} />
+          <ActivationGate
+            onAuthenticated={handleUnifiedAuth}
+            forcedNotice={suspensionNotice}
+          />
         )}
       </main>
 

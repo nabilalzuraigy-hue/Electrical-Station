@@ -10,7 +10,7 @@ import {
   useApiLoadingStatus,
   useMap,
 } from '@vis.gl/react-google-maps';
-import { MapPin, Navigation, RefreshCw, Users } from 'lucide-react';
+import { MapPin, Navigation, Users } from 'lucide-react';
 import type {
   CollectorLocationRecord,
   CollectorProfile,
@@ -21,8 +21,6 @@ interface CollectorTrackingMapProps {
   collectors: CollectorProfile[];
   collectorLocations: CollectorLocationRecord[];
   readings: MeterReading[];
-  onRefresh: () => Promise<void>;
-  refreshing: boolean;
 }
 
 interface MapFocusTarget {
@@ -194,8 +192,6 @@ export const CollectorTrackingMap: React.FC<CollectorTrackingMapProps> = ({
   collectors,
   collectorLocations,
   readings,
-  onRefresh,
-  refreshing,
 }) => {
   const envApiKey =
     (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() ||
@@ -306,18 +302,6 @@ export const CollectorTrackingMap: React.FC<CollectorTrackingMapProps> = ({
               );
             })}
           </select>
-
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void onRefresh()}
-            className="min-h-[44px] px-4 py-2 text-xs font-bold rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw
-              className={`w-4 h-4 text-teal-700 ${refreshing ? 'animate-spin' : ''}`}
-            />
-            تحديث المواقع الآن
-          </button>
         </div>
       </div>
 

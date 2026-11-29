@@ -10,11 +10,98 @@ export type SyncStatus = 'synced' | 'pending';
 
 export type LicenseStatus = 'unused' | 'active' | 'suspended' | 'expired';
 
+export type CollectorPermissionMode =
+  | 'full'
+  | 'read_only'
+  | 'record_no_send'
+  | 'suspended';
+
 export interface CollectorPermissions {
   canRecordReadings: boolean;
   canCollectCash: boolean;
   canSendInvoices: boolean;
   canViewDebts: boolean;
+}
+
+export const COLLECTOR_PERMISSION_PRESETS: Record<
+  CollectorPermissionMode,
+  { active: boolean; permissions: CollectorPermissions; label: string }
+> = {
+  full: {
+    active: true,
+    label: 'كامل',
+    permissions: {
+      canRecordReadings: true,
+      canCollectCash: true,
+      canSendInvoices: true,
+      canViewDebts: true,
+    },
+  },
+  read_only: {
+    active: true,
+    label: 'قراءة فقط',
+    permissions: {
+      canRecordReadings: false,
+      canCollectCash: false,
+      canSendInvoices: false,
+      canViewDebts: true,
+    },
+  },
+  record_no_send: {
+    active: true,
+    label: 'تسجيل بدون إرسال',
+    permissions: {
+      canRecordReadings: true,
+      canCollectCash: true,
+      canSendInvoices: false,
+      canViewDebts: true,
+    },
+  },
+  suspended: {
+    active: false,
+    label: 'موقوف',
+    permissions: {
+      canRecordReadings: false,
+      canCollectCash: false,
+      canSendInvoices: false,
+      canViewDebts: false,
+    },
+  },
+};
+
+export function resolveCollectorPermissionMode(
+  active: boolean,
+  permissions?: Partial<CollectorPermissions> | null,
+  explicitMode?: CollectorPermissionMode,
+): CollectorPermissionMode {
+  if (!active || explicitMode === 'suspended') return 'suspended';
+  if (
+    explicitMode &&
+    (explicitMode === 'full' ||
+      explicitMode === 'read_only' ||
+      explicitMode === 'record_no_send')
+  ) {
+    return explicitMode;
+  }
+  const canRecord = Boolean(permissions?.canRecordReadings);
+  const canCollect = Boolean(permissions?.canCollectCash);
+  const canSend = Boolean(permissions?.canSendInvoices);
+  if (!canRecord && !canCollect && !canSend) return 'read_only';
+  if (canRecord && !canSend) return 'record_no_send';
+  return 'full';
+}
+
+export function applyCollectorPermissionMode(mode: CollectorPermissionMode): {
+  active: boolean;
+  permissionMode: CollectorPermissionMode;
+  permissions: CollectorPermissions;
+} {
+  const preset = COLLECTOR_PERMISSION_PRESETS[mode];
+  return {
+    active: preset.active,
+    permissionMode: mode,
+    permissions: { ...preset.permissions },
+  };
 }
 
 export interface AccessCodeRecord {
@@ -26,11 +113,23 @@ export interface AccessCodeRecord {
   stationName: string;
   assignedZones: string[];
   permissions: CollectorPermissions;
+  permissionMode?: CollectorPermissionMode;
   active: boolean;
   createdBy?: string;
   pinResetAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface StationTariffSettings {
+  pricePerKwh: number;
+  minCharge: number;
+  stationName: string;
+  mainGeneratorKwh: number;
+  zoneGeneratorKwh?: Record<string, number>;
+  updatedAt: string;
+  updatedBy: string;
+  version: number;
 }
 
 export interface StationConfig {
@@ -45,6 +144,8 @@ export interface StationConfig {
   maxSubscribers: number;
   ownerUid: string;
   updatedAt: string;
+  tariffVersion?: number;
+  tariffUpdatedBy?: string;
   zoneGeneratorKwh?: Record<string, number>;
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
@@ -89,9 +190,11 @@ export interface CollectorProfile {
   phone: string;
   assignedZones: string[];
   permissions: CollectorPermissions;
+  permissionMode?: CollectorPermissionMode;
   active: boolean;
   inviteCode?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type LowerReadingReason =

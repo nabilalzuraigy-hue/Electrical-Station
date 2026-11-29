@@ -12,6 +12,12 @@ interface CollectorPermissions {
   canViewDebts: boolean;
 }
 
+export type CollectorPermissionMode =
+  | 'full'
+  | 'read_only'
+  | 'record_no_send'
+  | 'suspended';
+
 interface AccessCodeRecord {
   code: string;
   role: 'manager' | 'collector';
@@ -21,6 +27,7 @@ interface AccessCodeRecord {
   stationName: string;
   assignedZones: string[];
   permissions: CollectorPermissions;
+  permissionMode?: CollectorPermissionMode;
   active: boolean;
   createdBy?: string;
   pinResetAt?: string | null;
@@ -38,6 +45,8 @@ interface StationRecord {
   maxCollectors: number;
   maxSubscribers: number;
   zoneGeneratorKwh?: Record<string, number>;
+  tariffVersion?: number;
+  tariffUpdatedBy?: string;
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
   aiPhotoVerificationSealedAt?: string;
@@ -615,7 +624,12 @@ async function requireStaff(
       if (session.code) {
         const codeRec = store.codes[session.code];
         if (!codeRec || !codeRec.active) {
-          res.status(403).json({ error: 'تم إيقاف هذا الكود من قِبل الإدارة.' });
+          res.status(403).json({
+            error:
+              session.role === 'collector'
+                ? 'تم إيقافك من مدير المحطة'
+                : 'تم إيقاف هذا الكود من قِبل الإدارة.',
+          });
           return;
         }
       }
@@ -2472,19 +2486,17 @@ async function startServer() {
 
   app.patch('/api/stations/:stationId/config', requireStaff, (req, res) => {
     const session = (req as Request & { session: SessionPayload }).session;
-    if (session.role === 'collector') {
-      res.status(403).json({ error: 'تعديل التعرفة مخصص لمدير المحطة أو الأدمن.' });
+    if (session.role !== 'manager') {
+      res.status(403).json({ error: 'تعديل التعرفة مخصص لمدير المحطة فقط.' });
       return;
     }
     if (
-      session.role !== 'admin' &&
-      ('aiPhotoVerificationEnabled' in (req.body ?? {}) ||
-        'aiPhotoVerificationSealed' in (req.body ?? {}) ||
-        'aiPhotoVerificationSealedAt' in (req.body ?? {}))
+      'aiPhotoVerificationEnabled' in (req.body ?? {}) ||
+      'aiPhotoVerificationSealed' in (req.body ?? {}) ||
+      'aiPhotoVerificationSealedAt' in (req.body ?? {})
     ) {
       res.status(403).json({
-        error:
-          'حقل مطابقة صورة العداد (Gemini Vision-AI) مشفّر ومقتصر التعديل على الأدمن المطور فقط.',
+        error: 'حقل مطابقة صورة العداد مقتصر التعديل على الأدمن المطور فقط.',
       });
       return;
     }
@@ -2520,6 +2532,11 @@ async function startServer() {
       }
       station.zoneGeneratorKwh = sanitized;
     }
+    station.tariffVersion = Math.max(
+      (station.tariffVersion ?? 0) + 1,
+      Number(req.body?.tariffVersion ?? 0) || 1,
+    );
+    station.tariffUpdatedBy = session.name || session.code || 'manager';
     station.updatedAt = new Date().toISOString();
     saveStore(store);
     res.json({ station });
@@ -2681,16 +2698,59 @@ async function startServer() {
         res.status(404).json({ error: 'المحصّل غير موجود في هذه المحطة.' });
         return;
       }
-      if (typeof req.body?.active === 'boolean') {
-        rec.active = req.body.active;
-      }
-      if (req.body?.permissions && typeof req.body.permissions === 'object') {
-        rec.permissions = {
-          canRecordReadings: Boolean(req.body.permissions.canRecordReadings),
-          canCollectCash: Boolean(req.body.permissions.canCollectCash),
-          canSendInvoices: Boolean(req.body.permissions.canSendInvoices),
-          canViewDebts: Boolean(req.body.permissions.canViewDebts),
-        };
+      const modeRaw = req.body?.permissionMode;
+      if (
+        modeRaw === 'full' ||
+        modeRaw === 'read_only' ||
+        modeRaw === 'record_no_send' ||
+        modeRaw === 'suspended'
+      ) {
+        rec.permissionMode = modeRaw;
+        if (modeRaw === 'full') {
+          rec.active = true;
+          rec.permissions = {
+            canRecordReadings: true,
+            canCollectCash: true,
+            canSendInvoices: true,
+            canViewDebts: true,
+          };
+        } else if (modeRaw === 'read_only') {
+          rec.active = true;
+          rec.permissions = {
+            canRecordReadings: false,
+            canCollectCash: false,
+            canSendInvoices: false,
+            canViewDebts: true,
+          };
+        } else if (modeRaw === 'record_no_send') {
+          rec.active = true;
+          rec.permissions = {
+            canRecordReadings: true,
+            canCollectCash: true,
+            canSendInvoices: false,
+            canViewDebts: true,
+          };
+        } else {
+          rec.active = false;
+          rec.permissions = {
+            canRecordReadings: false,
+            canCollectCash: false,
+            canSendInvoices: false,
+            canViewDebts: false,
+          };
+        }
+      } else {
+        if (typeof req.body?.active === 'boolean') {
+          rec.active = req.body.active;
+        }
+        if (req.body?.permissions && typeof req.body.permissions === 'object') {
+          rec.permissions = {
+            canRecordReadings: Boolean(req.body.permissions.canRecordReadings),
+            canCollectCash: Boolean(req.body.permissions.canCollectCash),
+            canSendInvoices: Boolean(req.body.permissions.canSendInvoices),
+            canViewDebts: Boolean(req.body.permissions.canViewDebts),
+          };
+        }
       }
       rec.updatedAt = new Date().toISOString();
       saveStore(store);
@@ -3582,6 +3642,10 @@ Inspect the attached electric meter photo carefully:
       }
       for (const rc of receipts) {
         const rcId = normalizeId(rc?.id);
+        // Ignore duplicate receipt IDs to prevent double deduction
+        if (bucket.receipts[rcId]) {
+          continue;
+        }
         const subId = normalizeId(rc?.subscriberId);
         const targetSub = findBucketSubscriber(bucket, subId, rc?.meterNumber);
         const amountPaidYer = Math.max(1, Number(rc?.amountPaidYer) || 0);

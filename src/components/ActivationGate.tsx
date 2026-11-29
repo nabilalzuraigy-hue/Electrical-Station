@@ -37,6 +37,7 @@ import type { AccessCodeRecord } from '../types/station';
 
 interface ActivationGateProps {
   onAuthenticated: (result: UnifiedLoginResult) => void;
+  forcedNotice?: string | null;
 }
 
 type GateScreenMode =
@@ -54,6 +55,7 @@ interface PendingActivationPayload {
 
 export const ActivationGate: React.FC<ActivationGateProps> = ({
   onAuthenticated,
+  forcedNotice = null,
 }) => {
   const [mode, setMode] = useState<GateScreenMode>('loading');
   const [binding, setBinding] = useState<DeviceCodeBinding | null>(null);
@@ -103,7 +105,11 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
         if (!active) return;
         if (statusRes.status === 'deactivated') {
           setCodeDeactivated(true);
-          setError('تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.');
+          setError(
+            existingBinding.role === 'collector'
+              ? 'تم إيقافك من مدير المحطة'
+              : 'تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.',
+          );
         } else if (statusRes.status === 'pin_reset') {
           const cleared = await clearDevicePinForReset();
           if (!active) return;
@@ -140,7 +146,11 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
     try {
       const res = await loginWithAccessCode(cleaned);
       if (!res.access.active) {
-        setError('تم إلغاء تفعيل هذا الكود من قِبل المطور.');
+        setError(
+          res.access.role === 'collector'
+            ? 'تم إيقافك من مدير المحطة'
+            : 'تم إلغاء تفعيل هذا الكود من قِبل المطور.',
+        );
         return;
       }
       setPendingActivation({
@@ -273,7 +283,11 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       return;
     }
     if (codeDeactivated) {
-      setError('تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.');
+      setError(
+        binding.role === 'collector'
+          ? 'تم إيقافك من مدير المحطة'
+          : 'تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.',
+      );
       return;
     }
 
@@ -301,7 +315,11 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
       if (statusRes.status === 'deactivated') {
         setCodeDeactivated(true);
-        setError('تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.');
+        setError(
+          binding.role === 'collector'
+            ? 'تم إيقافك من مدير المحطة'
+            : 'تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.',
+        );
         return;
       }
 
@@ -401,6 +419,12 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
       {/* Main Card */}
       <div className="w-full max-w-md bg-white text-slate-900 rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5">
+        {forcedNotice && (
+          <div className="flex items-start gap-2 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+            <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+            <span>{forcedNotice}</span>
+          </div>
+        )}
         {mode === 'code_entry' && (
           <form onSubmit={handleVerifyActivationCode} className="space-y-5">
             <div className="space-y-1">

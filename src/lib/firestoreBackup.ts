@@ -7,8 +7,10 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  onSnapshot,
   serverTimestamp,
   setDoc,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   ADMIN_GOOGLE_EMAIL,
@@ -22,16 +24,22 @@ import {
   OperationType,
 } from './firebase';
 import { reconcileSubscribersWithActivity } from './reconcileStation';
-import type {
-  AccessCodeRecord,
-  CollectorLocationRecord,
-  DieselExpenseEntry,
-  ManagerAlert,
-  MeterReading,
-  PaymentReceipt,
-  StationConfig,
-  Subscriber,
-  SubscriberLookupResult,
+import {
+  applyCollectorPermissionMode,
+  resolveCollectorPermissionMode,
+  type AccessCodeRecord,
+  type CollectorLocationRecord,
+  type CollectorPermissionMode,
+  type CollectorPermissions,
+  type CollectorProfile,
+  type DieselExpenseEntry,
+  type ManagerAlert,
+  type MeterReading,
+  type PaymentReceipt,
+  type StationConfig,
+  type StationTariffSettings,
+  type Subscriber,
+  type SubscriberLookupResult,
 } from '../types/station';
 
 export interface AdminStoreBackupPayload {
@@ -1408,6 +1416,559 @@ export async function mergeCloudActivityIntoAdminBackup(
   return {
     ...backup,
     stationData: nextStationData,
+  };
+}
+
+function mapSnapshotReading(id: string, x: Record<string, unknown>): MeterReading {
+  return {
+    id,
+    subscriberId: String(x.subscriberId ?? ''),
+    meterNumber: String(x.meterNumber ?? ''),
+    subscriberName: String(x.subscriberName ?? ''),
+    previousReading: Number(x.previousReading ?? 0),
+    currentReading: Number(x.currentReading ?? 0),
+    consumptionKwh: Number(x.consumptionKwh ?? 0),
+    kwhPriceYer: Number(x.kwhPriceYer ?? 0),
+    currentBillYer: Number(x.currentBillYer ?? 0),
+    previousDebtYer: Number(x.previousDebtYer ?? 0),
+    totalDueYer: Number(x.totalDueYer ?? 0),
+    photoUrl: '',
+    photoSizeKb: 0,
+    hasLocalPhoto: Boolean(x.hasLocalPhoto),
+    ...(x.aiVerificationStatus === 'matched' ||
+    x.aiVerificationStatus === 'mismatch' ||
+    x.aiVerificationStatus === 'pending_offline'
+      ? { aiVerificationStatus: x.aiVerificationStatus }
+      : {}),
+    ...(typeof x.aiDetectedReading === 'number'
+      ? { aiDetectedReading: x.aiDetectedReading }
+      : {}),
+    ...(typeof x.aiConfidence === 'number'
+      ? { aiConfidence: x.aiConfidence }
+      : {}),
+    ...(typeof x.aiVerificationReason === 'string'
+      ? { aiVerificationReason: x.aiVerificationReason }
+      : {}),
+    collectorUid: String(x.collectorUid ?? ''),
+    collectorName: String(x.collectorName ?? 'المحصّل'),
+    recordedAt: timestampToIso(x.recordedAt ?? x.createdAt),
+    syncStatus: 'synced',
+    firestoreSynced: true,
+  };
+}
+
+function mapSnapshotReceipt(id: string, x: Record<string, unknown>): PaymentReceipt {
+  return {
+    id,
+    subscriberId: String(x.subscriberId ?? ''),
+    meterNumber: String(x.meterNumber ?? ''),
+    subscriberName: String(x.subscriberName ?? ''),
+    readingId: String(x.readingId ?? ''),
+    amountPaidYer: Number(x.amountPaidYer ?? 0),
+    remainingBalanceYer: Number(x.remainingBalanceYer ?? 0),
+    collectorUid: String(x.collectorUid ?? ''),
+    collectorName: String(x.collectorName ?? 'المحصّل'),
+    paidAt: timestampToIso(x.paidAt ?? x.createdAt),
+    syncStatus: 'synced',
+    firestoreSynced: true,
+  };
+}
+
+function mapSnapshotAlert(
+  id: string,
+  safeStationId: string,
+  x: Record<string, unknown>,
+): ManagerAlert {
+  return {
+    id,
+    stationId: String(x.stationId ?? safeStationId),
+    alertType:
+      x.alertType === 'photo_mismatch' ||
+      x.alertType === 'high_consumption' ||
+      x.alertType === 'lower_reading'
+        ? x.alertType
+        : 'lower_reading',
+    severity: x.severity === 'critical' ? 'critical' : 'warning',
+    status: x.resolved === true ? 'approved' : 'pending',
+    readingId: String(x.readingId ?? id),
+    subscriberId: String(x.subscriberId ?? ''),
+    subscriberName: String(x.subscriberName ?? ''),
+    meterNumber: String(x.meterNumber ?? ''),
+    collectorName: String(x.collectorName ?? 'المحصّل'),
+    ...(typeof x.collectorCode === 'string' ? { collectorCode: x.collectorCode } : {}),
+    editedReading: Number(x.editedReading ?? 0),
+    previousReading: Number(x.previousReading ?? 0),
+    ...(typeof x.aiDetectedReading === 'number'
+      ? { aiDetectedReading: x.aiDetectedReading }
+      : {}),
+    ...(typeof x.aiConfidence === 'number'
+      ? { aiConfidence: x.aiConfidence }
+      : {}),
+    ...(typeof x.aiVerificationReason === 'string'
+      ? { aiVerificationReason: x.aiVerificationReason }
+      : {}),
+    photoUrl: '',
+    createdAt: timestampToIso(x.createdAt),
+    syncStatus: 'synced',
+    firestoreSynced: true,
+  };
+}
+
+function mapSnapshotLocation(id: string, x: Record<string, unknown>): CollectorLocationRecord {
+  return {
+    collectorCode: String(x.collectorCode ?? id),
+    collectorName: String(x.collectorName ?? 'المحصّل'),
+    lat: Number(x.lat ?? 0),
+    lng: Number(x.lng ?? 0),
+    ...(typeof x.accuracyMeters === 'number'
+      ? { accuracy: x.accuracyMeters }
+      : {}),
+    updatedAt: timestampToIso(x.updatedAt),
+  };
+}
+
+function mapSnapshotCollectorProfile(
+  id: string,
+  x: Record<string, unknown>,
+): CollectorProfile {
+  const mode = resolveCollectorPermissionMode(
+    x.active !== false,
+    (x.permissions as Partial<CollectorPermissions>) ?? undefined,
+    typeof x.permission === 'string'
+      ? (x.permission as CollectorPermissionMode)
+      : undefined,
+  );
+  const preset = applyCollectorPermissionMode(mode);
+  const code = String(x.code ?? id);
+  return {
+    id: code,
+    code,
+    name: String(x.name ?? 'المحصّل'),
+    email: String(x.email ?? ''),
+    phone: String(x.phone ?? ''),
+    assignedZones: Array.isArray(x.assignedZones)
+      ? x.assignedZones.map((z) => String(z)).slice(0, 50)
+      : [],
+    permissions: preset.permissions,
+    permissionMode: mode,
+    active: preset.active,
+    inviteCode: code,
+    createdAt:
+      typeof x.createdAt === 'string'
+        ? x.createdAt
+        : timestampToIso(x.createdAt),
+    updatedAt: timestampToIso(x.updatedAt ?? x.createdAt),
+  };
+}
+
+function mapSnapshotTariffSettings(x: Record<string, unknown>): StationTariffSettings {
+  const zoneGen: Record<string, number> = {};
+  if (x.zoneGeneratorKwh && typeof x.zoneGeneratorKwh === 'object' && !Array.isArray(x.zoneGeneratorKwh)) {
+    for (const [k, v] of Object.entries(x.zoneGeneratorKwh as Record<string, unknown>)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 0) zoneGen[k] = n;
+    }
+  }
+  return {
+    pricePerKwh: Math.max(0, Number(x.pricePerKwh ?? 0)),
+    minCharge: Math.max(0, Number(x.minCharge ?? 0)),
+    stationName: String(x.stationName ?? ''),
+    mainGeneratorKwh: Math.max(0, Number(x.mainGeneratorKwh ?? 0)),
+    ...(Object.keys(zoneGen).length > 0 ? { zoneGeneratorKwh: zoneGen } : {}),
+    updatedAt: timestampToIso(x.updatedAt),
+    updatedBy: String(x.updatedBy ?? 'manager'),
+    version: Math.max(1, Number(x.version ?? 1)),
+  };
+}
+
+export async function saveStationTariffSettingsToFirestore(params: {
+  station: StationConfig;
+  updatedBy: string;
+  managerCode?: string;
+}): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const safeStationId = sanitizeVaultDocId(params.station.stationId);
+  try {
+    const cleanZoneGen: Record<string, number> = {};
+    if (params.station.zoneGeneratorKwh && typeof params.station.zoneGeneratorKwh === 'object') {
+      for (const [k, v] of Object.entries(params.station.zoneGeneratorKwh)) {
+        const cleanKey = k.trim().slice(0, 60);
+        if (cleanKey && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+          cleanZoneGen[cleanKey] = v;
+        }
+      }
+    }
+    const payload: Record<string, unknown> = {
+      pricePerKwh: Math.max(0, Number(params.station.kwhPriceYer) || 0),
+      minCharge: Math.max(0, Number(params.station.minimumFeeYer) || 0),
+      stationName: (params.station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
+      mainGeneratorKwh: Math.max(0, Number(params.station.mainGeneratorKwh) || 0),
+      updatedAt: serverTimestamp(),
+      updatedBy: (params.updatedBy || 'manager').slice(0, 120),
+      version: Math.max(1, Number(params.station.tariffVersion ?? 1)),
+    };
+    if (Object.keys(cleanZoneGen).length > 0) {
+      payload.zoneGeneratorKwh = cleanZoneGen;
+    }
+    if (params.managerCode) {
+      payload.managerCode = normalizeCodeForHash(params.managerCode);
+    }
+    await setDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff'), payload, {
+      merge: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadStationTariffSettingsFromFirestore(
+  stationId: string,
+): Promise<StationTariffSettings | null> {
+  try {
+    const safeStationId = sanitizeVaultDocId(stationId);
+    const snap = await getDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff'));
+    if (!snap.exists()) return null;
+    return mapSnapshotTariffSettings(snap.data() as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCollectorPermissionDocToFirestore(params: {
+  stationId: string;
+  collector: CollectorProfile;
+  managerCode?: string;
+}): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+  const code = normalizeCodeForHash(params.collector.code || params.collector.id);
+  if (!code) return false;
+  const mode = resolveCollectorPermissionMode(
+    params.collector.active,
+    params.collector.permissions,
+    params.collector.permissionMode,
+  );
+  const preset = applyCollectorPermissionMode(mode);
+  try {
+    const payload: Record<string, unknown> = {
+      code,
+      name: (params.collector.name || 'المحصّل').trim().slice(0, 120) || 'المحصّل',
+      email: (params.collector.email || '').trim().slice(0, 160),
+      phone: (params.collector.phone || '').trim().slice(0, 40),
+      assignedZones: (params.collector.assignedZones ?? []).slice(0, 50),
+      permission: mode,
+      permissions: preset.permissions,
+      active: preset.active,
+      createdAt: params.collector.createdAt || new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.managerCode) {
+      payload.managerCode = normalizeCodeForHash(params.managerCode);
+    }
+    await setDoc(doc(db, 'stations', safeStationId, 'collectors', code), payload, {
+      merge: true,
+    });
+
+    if (isAuthorizedAdminUser(auth.currentUser)) {
+      await setDoc(
+        doc(db, 'codes', code),
+        {
+          active: preset.active,
+          permissionMode: mode,
+          permissions: preset.permissions,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      ).catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Single lock to prevent overlapping realtime sync processing
+let _isSyncing = false;
+
+export function getRealtimeSyncActiveLock(): boolean {
+  return _isSyncing;
+}
+
+export interface RealtimeSyncSubscriptionParams {
+  role: 'admin' | 'manager' | 'collector';
+  stationId?: string;
+  collectorCode?: string;
+  onTariffUpdate?: (tariff: StationTariffSettings) => void;
+  onActivityUpdate?: (activity: {
+    readings?: MeterReading[];
+    receipts?: PaymentReceipt[];
+    alerts?: ManagerAlert[];
+    collectorLocations?: CollectorLocationRecord[];
+    collectors?: CollectorProfile[];
+  }) => void;
+  onCollectorAccessUpdate?: (update: {
+    active: boolean;
+    permissionMode: CollectorPermissionMode;
+    permissions: CollectorPermissions;
+    updatedAt?: string;
+  }) => void;
+  onCollectorSuspended?: (reason: string) => void;
+  onAdminCloudChanged?: () => void;
+}
+
+export function subscribeRoleRealtimeSync(
+  params: RealtimeSyncSubscriptionParams,
+): Unsubscribe {
+  const unsubscribers: Unsubscribe[] = [];
+  let closed = false;
+
+  const runGuarded = (fn: () => void) => {
+    if (closed || _isSyncing) return;
+    _isSyncing = true;
+    try {
+      fn();
+    } finally {
+      _isSyncing = false;
+    }
+  };
+
+  if (params.role === 'admin') {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const triggerAdminChange = () => {
+      if (closed || !isAuthorizedAdminUser(auth.currentUser)) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        runGuarded(() => {
+          params.onAdminCloudChanged?.();
+        });
+      }, 350);
+    };
+
+    if (isAuthorizedAdminUser(auth.currentUser)) {
+      unsubscribers.push(
+        onSnapshot(
+          doc(db, 'adminVault', 'meta'),
+          () => triggerAdminChange(),
+          () => {},
+        ),
+      );
+      unsubscribers.push(
+        onSnapshot(
+          collection(db, 'codes'),
+          () => triggerAdminChange(),
+          () => {},
+        ),
+      );
+    }
+
+    return () => {
+      closed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      unsubscribers.forEach((u) => {
+        try {
+          u();
+        } catch {
+          // ignore
+        }
+      });
+    };
+  }
+
+  if (!params.stationId) {
+    return () => {
+      closed = true;
+    };
+  }
+
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+
+  // 1. Live Tariff settings listener (Manager -> Collector & Manager)
+  unsubscribers.push(
+    onSnapshot(
+      doc(db, 'stations', safeStationId, 'settings', 'tariff'),
+      (snap) => {
+        if (!snap.exists()) return;
+        const tariff = mapSnapshotTariffSettings(snap.data() as Record<string, unknown>);
+        runGuarded(() => {
+          params.onTariffUpdate?.(tariff);
+        });
+      },
+      () => {},
+    ),
+  );
+
+  // 2. Readings live listener
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'readings'),
+      (snap) => {
+        const readings: MeterReading[] = [];
+        snap.forEach((d) =>
+          readings.push(mapSnapshotReading(d.id, d.data() as Record<string, unknown>)),
+        );
+        readings.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+        runGuarded(() => {
+          params.onActivityUpdate?.({ readings });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  // 3. Receipts live listener
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'receipts'),
+      (snap) => {
+        const receipts: PaymentReceipt[] = [];
+        snap.forEach((d) =>
+          receipts.push(mapSnapshotReceipt(d.id, d.data() as Record<string, unknown>)),
+        );
+        receipts.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+        runGuarded(() => {
+          params.onActivityUpdate?.({ receipts });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  // 4. Alerts live listener
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'alerts'),
+      (snap) => {
+        const alerts: ManagerAlert[] = [];
+        snap.forEach((d) =>
+          alerts.push(
+            mapSnapshotAlert(d.id, safeStationId, d.data() as Record<string, unknown>),
+          ),
+        );
+        alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        runGuarded(() => {
+          params.onActivityUpdate?.({ alerts });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  // 5. Collector GPS locations live listener
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'collectorLocations'),
+      (snap) => {
+        const collectorLocations: CollectorLocationRecord[] = [];
+        snap.forEach((d) =>
+          collectorLocations.push(
+            mapSnapshotLocation(d.id, d.data() as Record<string, unknown>),
+          ),
+        );
+        collectorLocations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        runGuarded(() => {
+          params.onActivityUpdate?.({ collectorLocations });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  // 6. Manager collectors permission list listener
+  if (params.role === 'manager') {
+    unsubscribers.push(
+      onSnapshot(
+        collection(db, 'stations', safeStationId, 'collectors'),
+        (snap) => {
+          const collectors: CollectorProfile[] = [];
+          snap.forEach((d) =>
+            collectors.push(
+              mapSnapshotCollectorProfile(d.id, d.data() as Record<string, unknown>),
+            ),
+          );
+          if (collectors.length > 0) {
+            runGuarded(() => {
+              params.onActivityUpdate?.({ collectors });
+            });
+          }
+        },
+        () => {},
+      ),
+    );
+  }
+
+  // 7. Collector live permission + suspension listener
+  if (params.role === 'collector' && params.collectorCode) {
+    const code = normalizeCodeForHash(params.collectorCode);
+    const handleAccessDoc = (x: Record<string, unknown> | undefined) => {
+      if (!x) return;
+      const mode = resolveCollectorPermissionMode(
+        x.active !== false,
+        (x.permissions as Partial<CollectorPermissions>) ?? undefined,
+        typeof x.permission === 'string'
+          ? (x.permission as CollectorPermissionMode)
+          : typeof x.permissionMode === 'string'
+            ? (x.permissionMode as CollectorPermissionMode)
+            : undefined,
+      );
+      const preset = applyCollectorPermissionMode(mode);
+      const updatedAt = timestampToIso(x.updatedAt);
+      runGuarded(() => {
+        params.onCollectorAccessUpdate?.({
+          active: preset.active,
+          permissionMode: mode,
+          permissions: preset.permissions,
+          updatedAt,
+        });
+        if (!preset.active || mode === 'suspended') {
+          params.onCollectorSuspended?.('تم إيقافك من مدير المحطة');
+        }
+      });
+    };
+
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'stations', safeStationId, 'collectors', code),
+        (snap) => {
+          if (snap.exists()) {
+            handleAccessDoc(snap.data() as Record<string, unknown>);
+          }
+        },
+        () => {},
+      ),
+    );
+
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'codes', code),
+        (snap) => {
+          if (snap.exists()) {
+            const x = snap.data() as Record<string, unknown>;
+            if (x.active === false) {
+              runGuarded(() => {
+                params.onCollectorSuspended?.('تم إيقافك من مدير المحطة');
+              });
+            }
+          }
+        },
+        () => {},
+      ),
+    );
+  }
+
+  return () => {
+    closed = true;
+    unsubscribers.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    });
   };
 }
 

@@ -10,18 +10,15 @@ import {
   HardDrive,
   Lock,
   MapPin,
-  RefreshCw,
   Search,
   ShieldAlert,
   Sparkles,
-  Upload,
   Users,
   X,
   Zap,
 } from 'lucide-react';
 import {
   exportStationReportExcel,
-  refreshStationState,
   resolveManagerAlert,
   saveStationLocalState,
   saveStationTariffInCloud,
@@ -37,12 +34,13 @@ import {
 import { CollectorTrackingMap } from './CollectorTrackingMap';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
-import type {
-  CollectorPermissions,
-  CollectorProfile,
-  LowerReadingReason,
-  ManagerAlert,
-  SyncProgress,
+import {
+  applyCollectorPermissionMode,
+  resolveCollectorPermissionMode,
+  type CollectorPermissionMode,
+  type CollectorProfile,
+  type LowerReadingReason,
+  type ManagerAlert,
 } from '../types/station';
 
 const LOWER_REASON_AR: Record<LowerReadingReason, string> = {
@@ -67,18 +65,16 @@ interface ManagerDashboardProps {
   state: StationLocalState;
   staffToken: string;
   onUpdateState: (next: StationLocalState) => void;
-  onSyncNow: (options?: { silent?: boolean }) => Promise<void>;
-  isSyncing: boolean;
-  syncProgress: SyncProgress | null;
+  isOnline?: boolean;
+  managerName?: string;
 }
 
 export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   state,
   staffToken,
   onUpdateState,
-  onSyncNow,
-  isSyncing,
-  syncProgress,
+  isOnline = true,
+  managerName = 'مدير المحطة',
 }) => {
   const [activeTab, setActiveTab] = useState<ManagerTab>('overview_loss');
   const [searchQuery, setSearchQuery] = useState('');
@@ -99,8 +95,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   );
   const [alertFilter, setAlertFilter] = useState<'pending' | 'all'>('pending');
   const [tariffSaved, setTariffSaved] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const [collectorError, setCollectorError] = useState<string | null>(null);
   const [alertError, setAlertError] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
@@ -119,6 +113,19 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [mainGenKwh, setMainGenKwh] = useState(
     String(state.station.mainGeneratorKwh),
   );
+
+  useEffect(() => {
+    setStationName(state.station.stationName);
+    setKwhPrice(String(state.station.kwhPriceYer));
+    setMinFee(String(state.station.minimumFeeYer));
+    setMainGenKwh(String(state.station.mainGeneratorKwh));
+  }, [
+    state.station.stationName,
+    state.station.kwhPriceYer,
+    state.station.minimumFeeYer,
+    state.station.mainGeneratorKwh,
+    state.station.tariffVersion,
+  ]);
 
   const metrics = useMemo(() => {
     const activeSubscribers = state.subscribers.length;
@@ -328,56 +335,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       });
   }, [state.subscribers, searchQuery, zoneFilter]);
 
-  // Auto-poll server & Firestore on mount, visibility focus, reconnect & every 15s
-  useEffect(() => {
-    if (!staffToken) return;
-    let active = true;
-    const syncAndPull = async () => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      try {
-        if (metrics.pendingSyncCount > 0 && !isSyncing) {
-          await onSyncNow({ silent: true });
-        }
-        const updated = await refreshStationState(
-          state.station.stationId,
-          staffToken,
-        );
-        if (active) {
-          onUpdateState(updated);
-        }
-      } catch {
-        // silent background poll
-      }
-    };
-    void syncAndPull();
-    const timer = window.setInterval(() => {
-      void syncAndPull();
-    }, 15000);
-    const onOnline = () => {
-      void syncAndPull();
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void syncAndPull();
-      }
-    };
-    window.addEventListener('online', onOnline);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      window.removeEventListener('online', onOnline);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [
-    state.station.stationId,
-    staffToken,
-    onUpdateState,
-    onSyncNow,
-    metrics.pendingSyncCount,
-    isSyncing,
-  ]);
-
   const sortedAlerts = useMemo(() => {
     const all = [...(state.alerts ?? [])].sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt),
@@ -544,42 +501,31 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
-  const handleRefreshFromServer = async () => {
-    setRefreshing(true);
-    setRecoveryNotice(null);
-    try {
-      const updated = await refreshStationState(
-        state.station.stationId,
-        staffToken,
-      );
-      onUpdateState(updated);
-      setRecoveryNotice(
-        `تمت الاستعادة اللحظية للنصوص والأرقام (${updated.subscribers.length} مشترك، ${updated.readings.length} قراءة، ${updated.receipts.length} سند قبض).`,
-      );
-      setTimeout(() => setRecoveryNotice(null), 4000);
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
   const handleSaveTariff = (e: React.FormEvent) => {
     e.preventDefault();
     const nextPrice = Math.max(0, Number(kwhPrice) || 0);
     const nextMin = Math.max(0, Number(minFee) || 0);
     const nextGen = Math.max(0, Number(mainGenKwh) || 0);
-    onUpdateState({
+    const nextVersion = Math.max(1, (state.station.tariffVersion ?? 0) + 1);
+    const nextStation = {
+      ...state.station,
+      stationName: stationName.trim() || state.station.stationName,
+      kwhPriceYer: nextPrice,
+      minimumFeeYer: nextMin,
+      mainGeneratorKwh: nextGen,
+      tariffVersion: nextVersion,
+      tariffUpdatedBy: managerName,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextState: StationLocalState = {
       ...state,
-      station: {
-        ...state.station,
-        stationName: stationName.trim() || state.station.stationName,
-        kwhPriceYer: nextPrice,
-        minimumFeeYer: nextMin,
-        mainGeneratorKwh: nextGen,
-        updatedAt: new Date().toISOString(),
-      },
-    });
+      station: nextStation,
+    };
+    onUpdateState(nextState);
+    void saveStationLocalState(nextState);
+    void saveStationTariffInCloud(staffToken, nextStation, 'manager', managerName);
     setTariffSaved(true);
-    setTimeout(() => setTariffSaved(false), 2500);
+    setTimeout(() => setTariffSaved(false), 2000);
   };
 
   const handleSaveZoneShares = async () => {
@@ -594,9 +540,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         }
       }
     });
+    const nextVersion = Math.max(1, (state.station.tariffVersion ?? 0) + 1);
     const nextStation = {
       ...state.station,
       zoneGeneratorKwh: nextMap,
+      tariffVersion: nextVersion,
+      tariffUpdatedBy: managerName,
       updatedAt: new Date().toISOString(),
     };
     const nextState: StationLocalState = {
@@ -604,67 +553,44 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       station: nextStation,
     };
     onUpdateState(nextState);
+    await saveStationLocalState(nextState);
     try {
-      await saveStationTariffInCloud(staffToken, nextStation);
-      setZoneShareSavedNotice('تم حفظ حصص المولد لكل حارة ومزامنتها بنجاح.');
+      await saveStationTariffInCloud(staffToken, nextStation, 'manager', managerName);
+      setZoneShareSavedNotice('تم حفظ حصص المولد لكل حارة.');
     } catch {
-      setZoneShareSavedNotice(
-        'تم حفظ حصص المولد محلياً — اضغط مزامنة عند توفر الاتصال.',
-      );
+      setZoneShareSavedNotice('تم حفظ حصص المولد محلياً.');
     } finally {
       setSavingZoneShares(false);
-      setTimeout(() => setZoneShareSavedNotice(null), 3500);
+      setTimeout(() => setZoneShareSavedNotice(null), 2500);
     }
   };
 
-  const handleToggleCollectorActive = async (collector: CollectorProfile) => {
-    setCollectorError(null);
-    const updated: CollectorProfile = {
-      ...collector,
-      active: !collector.active,
-    };
-    try {
-      await updateCollectorInCloud({
-        staffToken,
-        stationId: state.station.stationId,
-        collector: updated,
-      });
-      onUpdateState({
-        ...state,
-        collectors: state.collectors.map((c) =>
-          c.id === collector.id ? updated : c,
-        ),
-      });
-    } catch (err) {
-      setCollectorError(
-        err instanceof Error ? err.message : 'تعذر تحديث حالة المحصّل.',
-      );
-    }
-  };
-
-  const handleToggleCollectorPermission = async (
+  const handleChangeCollectorPermissionMode = async (
     collector: CollectorProfile,
-    permKey: keyof CollectorPermissions,
+    mode: CollectorPermissionMode,
   ) => {
     setCollectorError(null);
+    const preset = applyCollectorPermissionMode(mode);
     const updated: CollectorProfile = {
       ...collector,
-      permissions: {
-        ...collector.permissions,
-        [permKey]: !collector.permissions[permKey],
-      },
+      active: preset.active,
+      permissionMode: preset.permissionMode,
+      permissions: preset.permissions,
+      updatedAt: new Date().toISOString(),
     };
+    const nextState: StationLocalState = {
+      ...state,
+      collectors: state.collectors.map((c) =>
+        c.id === collector.id ? updated : c,
+      ),
+    };
+    onUpdateState(nextState);
+    void saveStationLocalState(nextState);
     try {
       await updateCollectorInCloud({
         staffToken,
         stationId: state.station.stationId,
         collector: updated,
-      });
-      onUpdateState({
-        ...state,
-        collectors: state.collectors.map((c) =>
-          c.id === collector.id ? updated : c,
-        ),
       });
     } catch (err) {
       setCollectorError(
@@ -701,38 +627,19 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             {state.station.licenseStatus === 'active'
               ? 'النسخة نشطة ومستقلة'
               : 'النسخة موقوفة من الأدمن المطور'}{' '}
-            · صور العدادات محفوظة محلياً في هواتف المحصّلين، وبيانات النصوص والأرقام محفوظة للاستعادة اللحظية
+            · صور العدادات محفوظة محلياً في هواتف المحصّلين
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void handleRefreshFromServer()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium bg-white border border-slate-300 text-slate-800 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw
-              className={`w-4 h-4 text-slate-700 ${refreshing ? 'animate-spin' : ''}`}
-            />
-            {refreshing ? 'جاري الاستعادة...' : 'استعادة لحظية / تحديث'}
-          </button>
-
-          <button
-            type="button"
-            disabled={isSyncing}
-            onClick={() => void onSyncNow()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            {isSyncing
-              ? syncProgress
-                ? `دفعة ${syncProgress.currentBatch}/${syncProgress.totalBatches}...`
-                : 'جاري الحفظ...'
-              : metrics.pendingSyncCount > 0
-                ? `حفظ ومزامنة (${metrics.pendingSyncCount})`
-                : 'حفظ التعرفة والمزامنة'}
-          </button>
+          <span
+            aria-label={isOnline && metrics.pendingSyncCount === 0 ? 'synced' : 'offline'}
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+              isOnline && metrics.pendingSyncCount === 0
+                ? 'bg-emerald-500'
+                : 'bg-slate-400'
+            }`}
+          />
 
           <button
             type="button"
@@ -744,12 +651,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           </button>
         </div>
       </div>
-
-      {recoveryNotice && (
-        <div className="text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-4 py-2.5">
-          {recoveryNotice}
-        </div>
-      )}
 
       {/* Instant Critical Red Alert Banner for AI Photo-Reading Mismatch */}
       {pendingPhotoMismatchCount > 0 && activeTab !== 'alerts' && (
@@ -1246,14 +1147,20 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
                   />
                 </div>
-                <button
-                  type="submit"
-                  className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
-                >
-                  {tariffSaved
-                    ? 'تم الحفظ محلياً (اضغط حفظ التعرفة والمزامنة)'
-                    : 'حفظ التعرفة وإعدادات المولد'}
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="submit"
+                    className="flex-1 py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    حفظ التعرفة
+                  </button>
+                  {tariffSaved && (
+                    <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 shrink-0">
+                      <Check className="w-3.5 h-3.5" />
+                      تم الحفظ
+                    </span>
+                  )}
+                </div>
               </form>
             </section>
           </div>
@@ -1645,12 +1552,17 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             )}
 
             <div className="divide-y divide-slate-100 border-t border-slate-100">
-              {state.collectors.map((col) => (
-                <div
-                  key={col.id}
-                  className="py-4 flex flex-col gap-3"
-                >
-                  <div className="flex items-start justify-between gap-3">
+              {state.collectors.map((col) => {
+                const currentMode = resolveCollectorPermissionMode(
+                  col.active,
+                  col.permissions,
+                  col.permissionMode,
+                );
+                return (
+                  <div
+                    key={col.id}
+                    className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
                     <div>
                       <div className="text-sm font-semibold text-slate-900 flex flex-wrap items-center gap-2">
                         <span>{col.name}</span>
@@ -1671,46 +1583,31 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleCollectorActive(col)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        col.active
-                          ? 'border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100'
-                          : 'border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                    <select
+                      aria-label={`صلاحية ${col.name}`}
+                      value={currentMode}
+                      onChange={(e) =>
+                        void handleChangeCollectorPermissionMode(
+                          col,
+                          e.target.value as CollectorPermissionMode,
+                        )
+                      }
+                      className={`min-h-[40px] px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer shrink-0 ${
+                        currentMode === 'suspended'
+                          ? 'border-rose-300 bg-rose-50 text-rose-800'
+                          : currentMode === 'read_only'
+                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                            : 'border-teal-300 bg-teal-50 text-teal-900'
                       }`}
                     >
-                      {col.active ? 'مفعّل (إيقاف)' : 'موقوف (تفعيل)'}
-                    </button>
+                      <option value="full">كامل</option>
+                      <option value="read_only">قراءة فقط</option>
+                      <option value="record_no_send">تسجيل بدون إرسال</option>
+                      <option value="suspended">موقوف</option>
+                    </select>
                   </div>
-
-                  <div className="flex flex-wrap gap-3 text-xs">
-                    {(
-                      [
-                        ['canRecordReadings', 'تسجيل القراءات'],
-                        ['canCollectCash', 'تحصيل نقدي'],
-                        ['canSendInvoices', 'إرسال فواتير'],
-                        ['canViewDebts', 'عرض المتأخرات'],
-                      ] as const
-                    ).map(([permKey, label]) => (
-                      <label
-                        key={permKey}
-                        className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={col.permissions[permKey]}
-                          onChange={() =>
-                            void handleToggleCollectorPermission(col, permKey)
-                          }
-                          className="accent-teal-700"
-                        />
-                        {label}
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
               {state.collectors.length === 0 && (
                 <div className="py-6 text-center text-xs text-slate-500">
                   لا يوجد محصّلون مرتبطون بهذه المحطة بعد. يولّد الأدمن المطور أكواد المحصّلين من لوحة الأدمن.
@@ -1724,8 +1621,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               collectors={state.collectors}
               collectorLocations={state.collectorLocations ?? []}
               readings={state.readings}
-              onRefresh={handleRefreshFromServer}
-              refreshing={refreshing}
             />
           </div>
         </div>
@@ -1794,7 +1689,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   <th className="py-3 px-4 font-medium">القراءة السابقة</th>
                   <th className="py-3 px-4 font-medium">القراءة الحالية</th>
                   <th className="py-3 px-4 font-medium">المتأخرات</th>
-                  <th className="py-3 px-4 font-medium">المزامنة</th>
+                  <th className="py-3 px-4 font-medium">الحالة</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1866,16 +1761,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                           );
                         })()}
                       </td>
-                      <td className="py-3 px-4 text-xs">
+                      <td className="py-3 px-4 text-center">
                         <span
-                          className={
+                          aria-label={sub.syncStatus === 'synced' ? 'synced' : 'pending'}
+                          className={`inline-block w-2.5 h-2.5 rounded-full ${
                             sub.syncStatus === 'synced'
-                              ? 'text-teal-700 font-medium'
-                              : 'text-amber-700 font-medium'
-                          }
-                        >
-                          {sub.syncStatus === 'synced' ? 'متزامن' : 'معلق'}
-                        </span>
+                              ? 'bg-emerald-500'
+                              : 'bg-slate-400'
+                          }`}
+                        />
                       </td>
                     </tr>
                   );
