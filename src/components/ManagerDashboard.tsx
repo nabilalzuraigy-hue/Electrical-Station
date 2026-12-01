@@ -33,6 +33,10 @@ import {
 } from '../lib/alertsHistory';
 import { CollectorTrackingMap } from './CollectorTrackingMap';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
+import {
+  ManagerStaffManagementCard,
+  ManagerTestAndFoundationalCard,
+} from './ManagerSetupExtension';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import {
   applyCollectorPermissionMode,
@@ -1649,10 +1653,17 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               })}
               {state.collectors.length === 0 && (
                 <div className="py-6 text-center text-xs text-slate-500">
-                  لا يوجد محصّلون مرتبطون بهذه المحطة بعد. يولّد الأدمن المطور أكواد المحصّلين من لوحة الأدمن.
+                  لا يوجد محصّلون مرتبطون بهذه المحطة بعد. يمكنك إصدار كود محصّل جديد من النموذج أدناه أو من لوحة الأدمن.
                 </div>
               )}
             </div>
+
+            <ManagerStaffManagementCard
+              state={state}
+              staffToken={staffToken}
+              managerName={managerName}
+              onUpdateState={onUpdateState}
+            />
           </section>
 
           <div className="xl:col-span-7">
@@ -1677,6 +1688,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       {/* TAB 5: Subscribers Ledger Table */}
       {activeTab === 'subscribers' && (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <ManagerTestAndFoundationalCard
+            state={state}
+            staffToken={staffToken}
+            managerName={managerName}
+            onUpdateState={onUpdateState}
+          />
           <div className="p-5 sm:p-6 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
               <h2 className="text-lg font-bold text-slate-900">

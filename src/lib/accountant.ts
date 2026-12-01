@@ -1,0 +1,1417 @@
+import * as XLSX from 'xlsx';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
+  db,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+import { idbGet, idbSet } from './indexedDbCache';
+import {
+  normalizeDigits,
+  normalizeYemeniPhone,
+  isValidYemeni9DigitPhone,
+} from './testMode';
+import {
+  PAYMENT_METHOD_LABELS,
+  type AccountantProfile,
+  type DailyReconciliationSummary,
+  type LedgerEntry,
+  type MeterReading,
+  type PaymentMethod,
+  type PaymentReceipt,
+  type StationPaymentRecord,
+  type Subscriber,
+  type TestSubscriberRecord,
+} from '../types/station';
+
+const IDB_PAYMENTS_PREFIX = 'station_payments_v1_';
+const IDB_LEDGER_PREFIX = 'station_ledger_v1_';
+const IDB_ACCOUNTANTS_PREFIX = 'station_accountants_v1_';
+
+function getSafeId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || `id_${Date.now()}`;
+}
+
+async function sha256Hex(raw: string): Promise<string> {
+  const data = new TextEncoder().encode(raw);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function computeAccountantPhoneHash(phone: string): Promise<string> {
+  return sha256Hex(`acc_phone:${normalizeYemeniPhone(phone)}`);
+}
+
+export async function computeAccountantPasswordVerifier(
+  salt: string,
+  password: string,
+): Promise<string> {
+  return sha256Hex(`acc_pw:${salt}:${password}`);
+}
+
+export function getSubscriberNumber(sub: Pick<Subscriber, 'id' | 'subscriberNumber'>): string {
+  if (sub.subscriberNumber && sub.subscriberNumber.trim()) {
+    return sub.subscriberNumber.trim();
+  }
+  return sub.id.replace(/^sub_/, '').replace(/^test_/, '');
+}
+
+export function sortSubscribersByRule0<
+  T extends { zoneStreet?: string; sequenceOrder?: number; subscriberName?: string },
+>(list: T[]): T[] {
+  return [...list].sort((a, b) => {
+    const zCmp = (a.zoneStreet || '').localeCompare(b.zoneStreet || '', 'ar');
+    if (zCmp !== 0) return zCmp;
+    const sCmp = (a.sequenceOrder || 0) - (b.sequenceOrder || 0);
+    if (sCmp !== 0) return sCmp;
+    return (a.subscriberName || '').localeCompare(b.subscriberName || '', 'ar');
+  });
+}
+
+export function withComputedMeterFlags(subscribers: Subscriber[]): Subscriber[] {
+  const meterCounts = new Map<string, number>();
+  for (const s of subscribers) {
+    const m = (s.meterNumber || '').trim();
+    if (m) meterCounts.set(m, (meterCounts.get(m) ?? 0) + 1);
+  }
+  return subscribers.map((s) => {
+    const m = (s.meterNumber || '').trim();
+    const needsMeterNumberCompletion = !m;
+    const needsMeterReview = Boolean(m && (meterCounts.get(m) ?? 0) > 1);
+    if (
+      s.needsMeterNumberCompletion === needsMeterNumberCompletion &&
+      s.needsMeterReview === needsMeterReview
+    ) {
+      return s;
+    }
+    return {
+      ...s,
+      needsMeterNumberCompletion,
+      needsMeterReview,
+    };
+  });
+}
+
+export function matchesSubscriberSearch(
+  sub: Pick<Subscriber, 'id' | 'subscriberNumber' | 'meterNumber' | 'subscriberName' | 'phone' | 'zoneStreet'>,
+  rawQuery: string,
+): boolean {
+  const q = normalizeDigits(rawQuery).toLowerCase();
+  if (!q) return true;
+  const subNum = getSubscriberNumber(sub).toLowerCase();
+  const meter = (sub.meterNumber || '').toLowerCase();
+  const name = (sub.subscriberName || '').toLowerCase();
+  const phone = normalizeYemeniPhone(sub.phone || '').toLowerCase();
+  const zone = (sub.zoneStreet || '').toLowerCase();
+  return (
+    subNum.includes(q) ||
+    meter.includes(q) ||
+    name.includes(q) ||
+    phone.includes(q) ||
+    zone.includes(q)
+  );
+}
+
+export async function loadStationAccountingLocal(stationId: string): Promise<{
+  payments: StationPaymentRecord[];
+  ledger: LedgerEntry[];
+  accountants: AccountantProfile[];
+}> {
+  const safeId = getSafeId(stationId);
+  const [payments, ledger, accountants] = await Promise.all([
+    idbGet<StationPaymentRecord[]>(`${IDB_PAYMENTS_PREFIX}${safeId}`),
+    idbGet<LedgerEntry[]>(`${IDB_LEDGER_PREFIX}${safeId}`),
+    idbGet<AccountantProfile[]>(`${IDB_ACCOUNTANTS_PREFIX}${safeId}`),
+  ]);
+  return {
+    payments: payments ?? [],
+    ledger: ledger ?? [],
+    accountants: accountants ?? [],
+  };
+}
+
+export async function saveStationAccountingLocal(
+  stationId: string,
+  data: {
+    payments?: StationPaymentRecord[];
+    ledger?: LedgerEntry[];
+    accountants?: AccountantProfile[];
+  },
+): Promise<void> {
+  const safeId = getSafeId(stationId);
+  await Promise.all([
+    data.payments !== undefined
+      ? idbSet(`${IDB_PAYMENTS_PREFIX}${safeId}`, data.payments)
+      : Promise.resolve(),
+    data.ledger !== undefined
+      ? idbSet(`${IDB_LEDGER_PREFIX}${safeId}`, data.ledger)
+      : Promise.resolve(),
+    data.accountants !== undefined
+      ? idbSet(`${IDB_ACCOUNTANTS_PREFIX}${safeId}`, data.accountants)
+      : Promise.resolve(),
+  ]);
+}
+
+export function checkDuplicatePaymentTransaction(params: {
+  existingPayments: StationPaymentRecord[];
+  transactionRef: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  amountPaidYer: number;
+}): boolean {
+  const ref = normalizeDigits(params.transactionRef).toLowerCase();
+  if (!ref) return false;
+  const subNum = normalizeDigits(params.subscriberNumber).toLowerCase();
+  const meter = normalizeDigits(params.meterNumber).toLowerCase();
+  const amt = Math.round(Number(params.amountPaidYer) || 0);
+
+  return params.existingPayments.some((p) => {
+    if (p.isReversal) return false;
+    const pRef = normalizeDigits(p.transactionRef).toLowerCase();
+    const pSub = normalizeDigits(p.subscriberNumber).toLowerCase();
+    const pMeter = normalizeDigits(p.meterNumber).toLowerCase();
+    const pAmt = Math.round(Number(p.amountPaidYer) || 0);
+    return (
+      pRef === ref &&
+      pSub === subNum &&
+      pMeter === meter &&
+      Math.abs(pAmt - amt) < 0.5
+    );
+  });
+}
+
+export async function recordManualPayment(params: {
+  stationId: string;
+  subscriber: Subscriber | TestSubscriberRecord;
+  amountPaidYer: number;
+  method: PaymentMethod;
+  transactionRef?: string;
+  notes?: string;
+  recordedByRole: 'accountant' | 'manager';
+  recordedByName: string;
+  accountantId?: string;
+  managerCode?: string;
+  staffToken?: string;
+  isTest?: boolean;
+  existingPayments: StationPaymentRecord[];
+  existingLedger: LedgerEntry[];
+}): Promise<{
+  payment: StationPaymentRecord;
+  ledgerEntry: LedgerEntry;
+  updatedDebtYer: number;
+  updatedCreditBalanceYer: number;
+}> {
+  const amount = Math.round(Number(params.amountPaidYer) || 0);
+  if (!(amount > 0)) {
+    throw new Error('يرجى إدخال مبلغ سداد صحيح أكبر من الصفر.');
+  }
+
+  const ref = normalizeDigits(params.transactionRef || '');
+  if (params.method !== 'cash' && !ref) {
+    throw new Error('رقم العملية إلزامي لجميع وسائل الدفع غير النقدية.');
+  }
+
+  const subNumber = getSubscriberNumber(params.subscriber);
+  const meter = (params.subscriber.meterNumber || '').trim();
+
+  if (
+    ref &&
+    checkDuplicatePaymentTransaction({
+      existingPayments: params.existingPayments,
+      transactionRef: ref,
+      subscriberNumber: subNumber,
+      meterNumber: meter,
+      amountPaidYer: amount,
+    })
+  ) {
+    throw new Error('هذا السند مستخدم من قبل');
+  }
+
+  const safeStationId = getSafeId(params.stationId);
+  const nowIso = new Date().toISOString();
+  const paymentId = `pay_${subNumber}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const ledgerId = `led_${subNumber}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const debtBefore = Math.max(0, Number(params.subscriber.previousDebtYer) || 0);
+  const creditBefore = Math.max(0, Number(params.subscriber.creditBalanceYer) || 0);
+  const deducted = Math.min(debtBefore, amount);
+  const debtAfter = Math.max(0, Math.round(debtBefore - deducted));
+  const excess = Math.max(0, Math.round(amount - deducted));
+  const creditAfter = Math.round(creditBefore + excess);
+
+  const payment: StationPaymentRecord = {
+    id: paymentId,
+    stationId: safeStationId,
+    subscriberId: params.subscriber.id,
+    subscriberNumber: subNumber,
+    meterNumber: meter,
+    subscriberName: params.subscriber.subscriberName,
+    amountPaidYer: amount,
+    method: params.method,
+    transactionRef: ref,
+    ...(params.notes?.trim() ? { notes: params.notes.trim().slice(0, 300) } : {}),
+    recordedByRole: params.recordedByRole,
+    recordedByName: params.recordedByName,
+    paidAt: nowIso,
+    balanceBeforeYer: debtBefore,
+    balanceAfterYer: debtAfter,
+    ...(excess > 0 ? { creditAddedYer: excess } : {}),
+    ...(params.isTest ? { isTest: true } : {}),
+    syncStatus: 'pending',
+  };
+
+  const methodLabel = PAYMENT_METHOD_LABELS[params.method];
+  const ledgerEntry: LedgerEntry = {
+    id: ledgerId,
+    stationId: safeStationId,
+    subscriberId: params.subscriber.id,
+    subscriberNumber: subNumber,
+    meterNumber: meter,
+    subscriberName: params.subscriber.subscriberName,
+    entryType: 'payment',
+    date: nowIso,
+    description: `سداد ${methodLabel}${ref ? ` (رقم العملية: ${ref})` : ''}${params.notes?.trim() ? ` · ${params.notes.trim()}` : ''}`,
+    debitYer: 0,
+    creditYer: amount,
+    balanceAfterYer: debtAfter,
+    creditBalanceAfterYer: creditAfter,
+    refId: paymentId,
+    method: params.method,
+    ...(ref ? { transactionRef: ref } : {}),
+    createdBy: params.recordedByName,
+    createdAt: nowIso,
+    ...(params.isTest ? { isTest: true } : {}),
+    syncStatus: 'pending',
+  };
+
+  // Persist locally immediately
+  if (!params.isTest) {
+    await saveStationAccountingLocal(safeStationId, {
+      payments: [payment, ...params.existingPayments],
+      ledger: [ledgerEntry, ...params.existingLedger],
+    });
+  }
+
+  // Persist to Firestore + Backend
+  const fsPayment: Record<string, unknown> = {
+    id: payment.id,
+    stationId: safeStationId,
+    subscriberId: payment.subscriberId,
+    subscriberNumber: payment.subscriberNumber,
+    meterNumber: payment.meterNumber,
+    subscriberName: payment.subscriberName,
+    amountPaidYer: payment.amountPaidYer,
+    method: payment.method,
+    transactionRef: payment.transactionRef,
+    ...(payment.notes ? { notes: payment.notes } : {}),
+    recordedByRole: payment.recordedByRole,
+    recordedByName: payment.recordedByName,
+    paidAt: payment.paidAt,
+    balanceBeforeYer: payment.balanceBeforeYer,
+    balanceAfterYer: payment.balanceAfterYer,
+    ...(payment.creditAddedYer ? { creditAddedYer: payment.creditAddedYer } : {}),
+    ...(params.isTest ? { isTest: true } : {}),
+    createdAt: nowIso,
+  };
+  const fsLedger: Record<string, unknown> = {
+    id: ledgerEntry.id,
+    stationId: safeStationId,
+    subscriberId: ledgerEntry.subscriberId,
+    subscriberNumber: ledgerEntry.subscriberNumber,
+    meterNumber: ledgerEntry.meterNumber,
+    subscriberName: ledgerEntry.subscriberName,
+    entryType: ledgerEntry.entryType,
+    date: ledgerEntry.date,
+    description: ledgerEntry.description,
+    debitYer: ledgerEntry.debitYer,
+    creditYer: ledgerEntry.creditYer,
+    balanceAfterYer: ledgerEntry.balanceAfterYer,
+    creditBalanceAfterYer: ledgerEntry.creditBalanceAfterYer ?? 0,
+    refId: ledgerEntry.refId,
+    method: ledgerEntry.method,
+    ...(ledgerEntry.transactionRef ? { transactionRef: ledgerEntry.transactionRef } : {}),
+    createdBy: ledgerEntry.createdBy,
+    createdAt: ledgerEntry.createdAt,
+    ...(params.isTest ? { isTest: true } : {}),
+  };
+
+  if (params.managerCode) {
+    const code = params.managerCode.trim().toUpperCase();
+    fsPayment.managerCode = code;
+    fsLedger.managerCode = code;
+  }
+  if (params.accountantId) {
+    fsPayment.accountantId = params.accountantId;
+    fsLedger.accountantId = params.accountantId;
+  }
+
+  try {
+    const targetSubColl = params.isTest ? 'test_subscribers' : 'subscribers';
+    const subUpdate: Record<string, unknown> = {
+      previousDebtYer: debtAfter,
+      creditBalanceYer: creditAfter,
+      updatedAt: params.isTest ? nowIso : serverTimestamp(),
+    };
+    if (params.managerCode) subUpdate.managerCode = params.managerCode.trim().toUpperCase();
+    if (params.accountantId) subUpdate.accountantId = params.accountantId;
+
+    await Promise.all([
+      setDoc(doc(db, 'stations', safeStationId, 'payments', payment.id), fsPayment),
+      setDoc(doc(db, 'stations', safeStationId, 'ledger', ledgerEntry.id), fsLedger),
+      setDoc(doc(db, 'stations', safeStationId, targetSubColl, params.subscriber.id), subUpdate, {
+        merge: true,
+      }),
+    ]);
+
+    payment.syncStatus = 'synced';
+    ledgerEntry.syncStatus = 'synced';
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}/payments`);
+    }
+  }
+
+  if (params.staffToken) {
+    void fetch(`/api/stations/${encodeURIComponent(safeStationId)}/payments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.staffToken}`,
+      },
+      body: JSON.stringify({
+        payment,
+        ledgerEntry,
+        updatedDebtYer: debtAfter,
+        updatedCreditBalanceYer: creditAfter,
+      }),
+    }).catch(() => {});
+  }
+
+  return {
+    payment,
+    ledgerEntry,
+    updatedDebtYer: debtAfter,
+    updatedCreditBalanceYer: creditAfter,
+  };
+}
+
+export async function createReversingPaymentEntry(params: {
+  stationId: string;
+  originalPayment: StationPaymentRecord;
+  subscriber: Subscriber | TestSubscriberRecord;
+  reason: string;
+  recordedByRole: 'accountant' | 'manager';
+  recordedByName: string;
+  accountantId?: string;
+  managerCode?: string;
+  staffToken?: string;
+  existingPayments: StationPaymentRecord[];
+  existingLedger: LedgerEntry[];
+}): Promise<{
+  reversalPayment: StationPaymentRecord;
+  ledgerEntry: LedgerEntry;
+  updatedDebtYer: number;
+  updatedCreditBalanceYer: number;
+}> {
+  if (params.originalPayment.isReversal) {
+    throw new Error('لا يمكن عكس قيد عكسي.');
+  }
+  const alreadyReversed = params.existingPayments.some(
+    (p) => p.isReversal && p.reversedPaymentId === params.originalPayment.id,
+  );
+  if (alreadyReversed) {
+    throw new Error('تم عمل قيد عكسي لهذا السند مسبقاً.');
+  }
+
+  const safeStationId = getSafeId(params.stationId);
+  const nowIso = new Date().toISOString();
+  const amount = Math.abs(Number(params.originalPayment.amountPaidYer) || 0);
+  const subNumber = getSubscriberNumber(params.subscriber);
+
+  // Reverse effect: deduct from creditBalance first if credit was added, then restore debt
+  let creditBal = Math.max(0, Number(params.subscriber.creditBalanceYer) || 0);
+  const creditReversal = Math.min(creditBal, Number(params.originalPayment.creditAddedYer ?? 0));
+  creditBal -= creditReversal;
+  const debtToAdd = Math.max(0, amount - creditReversal);
+  const debtBefore = Math.max(0, Number(params.subscriber.previousDebtYer) || 0);
+  const debtAfter = Math.round(debtBefore + debtToAdd);
+
+  const reversalId = `rev_${params.originalPayment.id}_${Date.now()}`;
+  const ledgerId = `led_rev_${params.originalPayment.id}_${Date.now()}`;
+
+  const reversalPayment: StationPaymentRecord = {
+    id: reversalId,
+    stationId: safeStationId,
+    subscriberId: params.subscriber.id,
+    subscriberNumber: subNumber,
+    meterNumber: params.subscriber.meterNumber || '',
+    subscriberName: params.subscriber.subscriberName,
+    amountPaidYer: -amount,
+    method: params.originalPayment.method,
+    transactionRef: params.originalPayment.transactionRef || '',
+    notes: params.reason.trim() || 'قيد عكسي لتصحيح سداد',
+    recordedByRole: params.recordedByRole,
+    recordedByName: params.recordedByName,
+    paidAt: nowIso,
+    balanceBeforeYer: debtBefore,
+    balanceAfterYer: debtAfter,
+    isReversal: true,
+    reversedPaymentId: params.originalPayment.id,
+    ...(params.originalPayment.isTest ? { isTest: true } : {}),
+    syncStatus: 'synced',
+  };
+
+  const ledgerEntry: LedgerEntry = {
+    id: ledgerId,
+    stationId: safeStationId,
+    subscriberId: params.subscriber.id,
+    subscriberNumber: subNumber,
+    meterNumber: params.subscriber.meterNumber || '',
+    subscriberName: params.subscriber.subscriberName,
+    entryType: 'reversal',
+    date: nowIso,
+    description: `قيد عكسي للسند ${params.originalPayment.id}: ${params.reason.trim() || 'تصحيح حساب'}`,
+    debitYer: amount,
+    creditYer: 0,
+    balanceAfterYer: debtAfter,
+    creditBalanceAfterYer: Math.round(creditBal),
+    refId: reversalId,
+    method: params.originalPayment.method,
+    ...(params.originalPayment.transactionRef
+      ? { transactionRef: params.originalPayment.transactionRef }
+      : {}),
+    createdBy: params.recordedByName,
+    createdAt: nowIso,
+    ...(params.originalPayment.isTest ? { isTest: true } : {}),
+    syncStatus: 'synced',
+  };
+
+  const fsPayment: Record<string, unknown> = {
+    id: reversalPayment.id,
+    stationId: safeStationId,
+    subscriberId: reversalPayment.subscriberId,
+    subscriberNumber: reversalPayment.subscriberNumber,
+    meterNumber: reversalPayment.meterNumber,
+    subscriberName: reversalPayment.subscriberName,
+    amountPaidYer: reversalPayment.amountPaidYer,
+    method: reversalPayment.method,
+    transactionRef: reversalPayment.transactionRef,
+    notes: reversalPayment.notes,
+    recordedByRole: reversalPayment.recordedByRole,
+    recordedByName: reversalPayment.recordedByName,
+    paidAt: reversalPayment.paidAt,
+    balanceBeforeYer: reversalPayment.balanceBeforeYer,
+    balanceAfterYer: reversalPayment.balanceAfterYer,
+    isReversal: true,
+    reversedPaymentId: reversalPayment.reversedPaymentId,
+    ...(reversalPayment.isTest ? { isTest: true } : {}),
+    createdAt: nowIso,
+  };
+  const fsLedger: Record<string, unknown> = {
+    id: ledgerEntry.id,
+    stationId: safeStationId,
+    subscriberId: ledgerEntry.subscriberId,
+    subscriberNumber: ledgerEntry.subscriberNumber,
+    meterNumber: ledgerEntry.meterNumber,
+    subscriberName: ledgerEntry.subscriberName,
+    entryType: ledgerEntry.entryType,
+    date: ledgerEntry.date,
+    description: ledgerEntry.description,
+    debitYer: ledgerEntry.debitYer,
+    creditYer: ledgerEntry.creditYer,
+    balanceAfterYer: ledgerEntry.balanceAfterYer,
+    creditBalanceAfterYer: ledgerEntry.creditBalanceAfterYer ?? 0,
+    refId: ledgerEntry.refId,
+    method: ledgerEntry.method,
+    createdBy: ledgerEntry.createdBy,
+    createdAt: ledgerEntry.createdAt,
+    ...(ledgerEntry.isTest ? { isTest: true } : {}),
+  };
+
+  if (params.managerCode) {
+    const code = params.managerCode.trim().toUpperCase();
+    fsPayment.managerCode = code;
+    fsLedger.managerCode = code;
+  }
+  if (params.accountantId) {
+    fsPayment.accountantId = params.accountantId;
+    fsLedger.accountantId = params.accountantId;
+  }
+
+  try {
+    const targetColl = params.originalPayment.isTest ? 'test_subscribers' : 'subscribers';
+    const subUpdate: Record<string, unknown> = {
+      previousDebtYer: debtAfter,
+      creditBalanceYer: Math.round(creditBal),
+      updatedAt: params.originalPayment.isTest ? nowIso : serverTimestamp(),
+    };
+    if (params.managerCode) subUpdate.managerCode = params.managerCode.trim().toUpperCase();
+    if (params.accountantId) subUpdate.accountantId = params.accountantId;
+
+    await Promise.all([
+      setDoc(doc(db, 'stations', safeStationId, 'payments', reversalId), fsPayment),
+      setDoc(doc(db, 'stations', safeStationId, 'ledger', ledgerId), fsLedger),
+      setDoc(doc(db, 'stations', safeStationId, targetColl, params.subscriber.id), subUpdate, {
+        merge: true,
+      }),
+    ]);
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}/ledger`);
+    }
+  }
+
+  if (params.staffToken) {
+    void fetch(`/api/stations/${encodeURIComponent(safeStationId)}/ledger/reverse`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.staffToken}`,
+      },
+      body: JSON.stringify({
+        reversalPayment,
+        ledgerEntry,
+        updatedDebtYer: debtAfter,
+        updatedCreditBalanceYer: Math.round(creditBal),
+      }),
+    }).catch(() => {});
+  }
+
+  return {
+    reversalPayment,
+    ledgerEntry,
+    updatedDebtYer: debtAfter,
+    updatedCreditBalanceYer: Math.round(creditBal),
+  };
+}
+
+export async function updateSubscriberMeterOnly(params: {
+  stationId: string;
+  subscriber: Subscriber;
+  newMeterNumber: string;
+  allSubscribers: Subscriber[];
+  accountantId?: string;
+  managerCode?: string;
+  staffToken?: string;
+}): Promise<Subscriber[]> {
+  const safeStationId = getSafeId(params.stationId);
+  const cleanMeter = normalizeDigits(params.newMeterNumber).slice(0, 40);
+  const nowIso = new Date().toISOString();
+
+  const updatedRaw = params.allSubscribers.map((s) =>
+    s.id === params.subscriber.id
+      ? {
+          ...s,
+          meterNumber: cleanMeter,
+          updatedAt: nowIso,
+          syncStatus: 'synced' as const,
+        }
+      : s,
+  );
+  const updatedList = withComputedMeterFlags(updatedRaw);
+  const target = updatedList.find((s) => s.id === params.subscriber.id)!;
+
+  try {
+    const subUpdate: Record<string, unknown> = {
+      meterNumber: target.meterNumber,
+      needsMeterNumberCompletion: Boolean(target.needsMeterNumberCompletion),
+      needsMeterReview: Boolean(target.needsMeterReview),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.managerCode) subUpdate.managerCode = params.managerCode.trim().toUpperCase();
+    if (params.accountantId) subUpdate.accountantId = params.accountantId;
+
+    await setDoc(doc(db, 'stations', safeStationId, 'subscribers', target.id), subUpdate, {
+      merge: true,
+    });
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.UPDATE, `stations/${safeStationId}/subscribers/${target.id}`);
+    }
+  }
+
+  if (params.staffToken) {
+    void fetch(
+      `/api/stations/${encodeURIComponent(safeStationId)}/subscribers/${encodeURIComponent(target.id)}/meter`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({ meterNumber: cleanMeter }),
+      },
+    ).catch(() => {});
+  }
+
+  return updatedList;
+}
+
+export function computeDailyReconciliation(params: {
+  targetDate?: string; // YYYY-MM-DD
+  receipts: PaymentReceipt[];
+  payments: StationPaymentRecord[];
+  isTestMode?: boolean;
+}): DailyReconciliationSummary {
+  const date = params.targetDate || new Date().toISOString().slice(0, 10);
+  const byMethod: Record<PaymentMethod, number> = {
+    cash: 0,
+    jeeb: 0,
+    floosak: 0,
+    jawali: 0,
+    one_cash: 0,
+    hawala: 0,
+  };
+
+  let collectorCashTodayYer = 0;
+  let accountantCashTodayYer = 0;
+  let walletsTodayYer = 0;
+  let entriesCount = 0;
+
+  const seenCollectorIds = new Set<string>();
+
+  if (!params.isTestMode) {
+    for (const rc of params.receipts) {
+      if (!rc?.paidAt?.startsWith(date)) continue;
+      const amt = Math.max(0, Number(rc.amountPaidYer) || 0);
+      if (amt <= 0) continue;
+      seenCollectorIds.add(rc.id);
+      collectorCashTodayYer += amt;
+      byMethod.cash += amt;
+      entriesCount++;
+    }
+  }
+
+  for (const p of params.payments) {
+    if (Boolean(p.isTest) !== Boolean(params.isTestMode)) continue;
+    if (!p?.paidAt?.startsWith(date)) continue;
+    if (p.recordedByRole === 'collector' && seenCollectorIds.has(p.id)) continue;
+
+    const amt = Number(p.amountPaidYer) || 0;
+    if (amt === 0) continue;
+
+    entriesCount++;
+    if (p.recordedByRole === 'collector') {
+      collectorCashTodayYer += amt;
+      byMethod.cash += amt;
+    } else if (p.method === 'cash') {
+      accountantCashTodayYer += amt;
+      byMethod.cash += amt;
+    } else {
+      walletsTodayYer += amt;
+      byMethod[p.method] = (byMethod[p.method] ?? 0) + amt;
+    }
+  }
+
+  return {
+    date,
+    collectorCashTodayYer: Math.round(collectorCashTodayYer),
+    accountantCashTodayYer: Math.round(accountantCashTodayYer),
+    walletsTodayYer: Math.round(walletsTodayYer),
+    totalTodayYer: Math.round(
+      collectorCashTodayYer + accountantCashTodayYer + walletsTodayYer,
+    ),
+    byMethod,
+    entriesCount,
+  };
+}
+
+export function buildUnifiedSubscriberLedger(params: {
+  subscriberNumber: string;
+  subscriberId: string;
+  ledgerEntries: LedgerEntry[];
+  readings: MeterReading[];
+  receipts: PaymentReceipt[];
+  isTest?: boolean;
+}): LedgerEntry[] {
+  const byId = new Map<string, LedgerEntry>();
+  const targetSubNum = params.subscriberNumber;
+  const targetSubId = params.subscriberId;
+
+  for (const entry of params.ledgerEntries) {
+    if (Boolean(entry.isTest) !== Boolean(params.isTest)) continue;
+    if (
+      entry.subscriberNumber === targetSubNum ||
+      entry.subscriberId === targetSubId
+    ) {
+      byId.set(entry.id, entry);
+    }
+  }
+
+  if (!params.isTest) {
+    for (const rd of params.readings) {
+      if (rd.approvalStatus === 'rejected') continue;
+      if (rd.subscriberId !== targetSubId) continue;
+      const syntheticId = `rd_led_${rd.id}`;
+      const alreadyHas = Array.from(byId.values()).some(
+        (e) => e.refId === rd.id && e.entryType === 'invoice',
+      );
+      if (!alreadyHas && !byId.has(syntheticId)) {
+        byId.set(syntheticId, {
+          id: syntheticId,
+          stationId: '',
+          subscriberId: rd.subscriberId,
+          subscriberNumber: targetSubNum,
+          meterNumber: rd.meterNumber,
+          subscriberName: rd.subscriberName,
+          entryType: 'invoice',
+          date: rd.recordedAt,
+          description: `قراءة عداد (${rd.previousReading} ← ${rd.currentReading} | ${rd.consumptionKwh} ك.و)`,
+          debitYer: rd.currentBillYer,
+          creditYer: 0,
+          balanceAfterYer: rd.totalDueYer,
+          refId: rd.id,
+          createdBy: rd.collectorName,
+          createdAt: rd.recordedAt,
+          syncStatus: rd.syncStatus,
+        });
+      }
+    }
+
+    for (const rc of params.receipts) {
+      if (rc.subscriberId !== targetSubId) continue;
+      const syntheticId = `rc_led_${rc.id}`;
+      const alreadyHas = Array.from(byId.values()).some(
+        (e) => e.refId === rc.id && e.entryType === 'payment',
+      );
+      if (!alreadyHas && !byId.has(syntheticId)) {
+        byId.set(syntheticId, {
+          id: syntheticId,
+          stationId: '',
+          subscriberId: rc.subscriberId,
+          subscriberNumber: targetSubNum,
+          meterNumber: rc.meterNumber,
+          subscriberName: rc.subscriberName,
+          entryType: 'payment',
+          date: rc.paidAt,
+          description: `سند قبض نقدي ميداني (المحصّل: ${rc.collectorName})`,
+          debitYer: 0,
+          creditYer: rc.amountPaidYer,
+          balanceAfterYer: rc.remainingBalanceYer,
+          refId: rc.id,
+          method: 'cash',
+          createdBy: rc.collectorName,
+          createdAt: rc.paidAt,
+          syncStatus: rc.syncStatus,
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) =>
+    b.date.localeCompare(a.date),
+  );
+}
+
+export function exportDailyReconciliationExcel(params: {
+  stationName: string;
+  summary: DailyReconciliationSummary;
+  payments: StationPaymentRecord[];
+  receipts: PaymentReceipt[];
+  isTest?: boolean;
+}): void {
+  const rows: Record<string, string | number>[] = [
+    {
+      'البند': 'محصلون اليوم (نقد ميداني)',
+      'المبلغ (ر.ي)': params.summary.collectorCashTodayYer,
+    },
+    {
+      'البند': 'محاسب نقد اليوم',
+      'المبلغ (ر.ي)': params.summary.accountantCashTodayYer,
+    },
+    {
+      'البند': 'محافظ اليوم وحوالات',
+      'المبلغ (ر.ي)': params.summary.walletsTodayYer,
+    },
+    {
+      'البند': 'الإجمالي الكلي لليوم',
+      'المبلغ (ر.ي)': params.summary.totalTodayYer,
+    },
+  ];
+
+  const txRows: Record<string, string | number>[] = [];
+  if (!params.isTest) {
+    for (const rc of params.receipts) {
+      if (!rc.paidAt.startsWith(params.summary.date)) continue;
+      txRows.push({
+        'التاريخ': new Date(rc.paidAt).toLocaleString('ar-YE'),
+        'رقم المشترك': rc.subscriberId.replace(/^sub_/, ''),
+        'رقم العداد': rc.meterNumber || 'بدون عداد',
+        'اسم المشترك': rc.subscriberName,
+        'الوسيلة': 'نقد (محصّل)',
+        'رقم العملية': rc.id,
+        'المبلغ (ر.ي)': rc.amountPaidYer,
+        'الرصيد بعد (ر.ي)': rc.remainingBalanceYer,
+        'المسجل': rc.collectorName,
+      });
+    }
+  }
+
+  for (const p of params.payments) {
+    if (Boolean(p.isTest) !== Boolean(params.isTest)) continue;
+    if (!p.paidAt.startsWith(params.summary.date)) continue;
+    txRows.push({
+      'التاريخ': new Date(p.paidAt).toLocaleString('ar-YE'),
+      'رقم المشترك': p.subscriberNumber,
+      'رقم العداد': p.meterNumber || 'بدون عداد',
+      'اسم المشترك': p.subscriberName,
+      'الوسيلة': PAYMENT_METHOD_LABELS[p.method],
+      'رقم العملية': p.transactionRef || p.id,
+      'المبلغ (ر.ي)': p.amountPaidYer,
+      'الرصيد بعد (ر.ي)': p.balanceAfterYer,
+      'المسجل': p.recordedByName,
+    });
+  }
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'ملخص_مطابقة_اليوم');
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(txRows.length > 0 ? txRows : [{ 'تنبيه': 'لا توجد حركات لهذا اليوم' }]),
+    'تفصيل_المدفوعات',
+  );
+  const tag = params.isTest ? '_تجربة' : '';
+  XLSX.writeFile(wb, `كشف_اليوم_${params.summary.date}${tag}.xlsx`);
+}
+
+export function exportSubscriberLedgerExcel(params: {
+  stationName: string;
+  subscriberNumber: string;
+  subscriberName: string;
+  entries: LedgerEntry[];
+}): void {
+  const rows = params.entries.map((e) => ({
+    'التاريخ': new Date(e.date).toLocaleString('ar-YE'),
+    'رقم المشترك': e.subscriberNumber,
+    'رقم العداد': e.meterNumber || '—',
+    'الوصف': e.description,
+    'مدين (ر.ي)': e.debitYer,
+    'دائن (ر.ي)': e.creditYer,
+    'الرصيد بعد (ر.ي)': e.balanceAfterYer,
+    'الرصيد الدائن (ر.ي)': e.creditBalanceAfterYer ?? 0,
+    'بواسطة': e.createdBy,
+  }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ 'تنبيه': 'لا توجد قيود مسجلة' }]),
+    'كشف_حساب_المشترك',
+  );
+  XLSX.writeFile(wb, `كشف_حساب_${params.subscriberNumber}_${params.subscriberName}.xlsx`);
+}
+
+export async function createOrUpdateAccountantInCloud(params: {
+  stationId: string;
+  stationName: string;
+  name: string;
+  phone: string;
+  password: string;
+  active?: boolean;
+  managerCode?: string;
+  createdBy: string;
+  staffToken?: string;
+}): Promise<AccountantProfile> {
+  const cleanName = params.name.trim();
+  const cleanPhone = normalizeYemeniPhone(params.phone);
+  if (cleanName.length < 2) {
+    throw new Error('يرجى إدخال اسم المحاسب (حرفان على الأقل).');
+  }
+  if (!isValidYemeni9DigitPhone(cleanPhone)) {
+    throw new Error('يرجى إدخال رقم هاتف يمني صحيح من 9 أرقام (بدون +967).');
+  }
+  if (params.password.length < 4) {
+    throw new Error('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.');
+  }
+
+  const safeStationId = getSafeId(params.stationId);
+  const phoneHash = await computeAccountantPhoneHash(cleanPhone);
+  const accountantId = `acc_${cleanPhone}`;
+  const salt = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const verifier = await computeAccountantPasswordVerifier(salt, params.password);
+  const nowIso = new Date().toISOString();
+
+  const profile: AccountantProfile = {
+    id: accountantId,
+    stationId: safeStationId,
+    stationName: params.stationName,
+    name: cleanName.slice(0, 120),
+    phone: cleanPhone,
+    active: params.active ?? true,
+    createdBy: params.createdBy,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  if (params.staffToken) {
+    const resp = await fetch(
+      `/api/stations/${encodeURIComponent(safeStationId)}/accountants`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          name: cleanName,
+          phone: cleanPhone,
+          password: params.password,
+          active: profile.active,
+        }),
+      },
+    ).catch(() => null);
+    if (resp && !resp.ok && resp.headers.get('content-type')?.includes('json')) {
+      const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+      if (errJson.error) throw new Error(errJson.error);
+    }
+  }
+
+  try {
+    const accPayload: Record<string, unknown> = {
+      id: profile.id,
+      stationId: safeStationId,
+      stationName: params.stationName,
+      name: profile.name,
+      phone: profile.phone,
+      active: profile.active,
+      createdBy: profile.createdBy || 'manager',
+      createdAt: profile.createdAt,
+      updatedAt: nowIso,
+    };
+    const indexPayload: Record<string, unknown> = {
+      stationId: safeStationId,
+      stationName: params.stationName,
+      accountantId: profile.id,
+      name: profile.name,
+      phone: profile.phone,
+      salt,
+      passwordVerifier: verifier,
+      active: profile.active,
+      updatedAt: nowIso,
+    };
+    if (params.managerCode) {
+      const code = params.managerCode.trim().toUpperCase();
+      accPayload.managerCode = code;
+      indexPayload.managerCode = code;
+    }
+
+    await Promise.all([
+      setDoc(doc(db, 'stations', safeStationId, 'accountants', profile.id), accPayload, {
+        merge: true,
+      }),
+      setDoc(doc(db, 'accountantLogins', phoneHash), indexPayload, {
+        merge: true,
+      }),
+    ]);
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}/accountants`);
+    }
+  }
+
+  return profile;
+}
+
+export async function toggleAccountantActiveStatus(params: {
+  stationId: string;
+  accountant: AccountantProfile;
+  active: boolean;
+  managerCode?: string;
+  staffToken?: string;
+}): Promise<AccountantProfile> {
+  const safeStationId = getSafeId(params.stationId);
+  const nowIso = new Date().toISOString();
+  const updated: AccountantProfile = {
+    ...params.accountant,
+    active: params.active,
+    updatedAt: nowIso,
+  };
+
+  if (params.staffToken) {
+    await fetch(
+      `/api/stations/${encodeURIComponent(safeStationId)}/accountants/${encodeURIComponent(params.accountant.id)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({ active: params.active }),
+      },
+    ).catch(() => {});
+  }
+
+  try {
+    const phoneHash = await computeAccountantPhoneHash(params.accountant.phone);
+    const accPayload: Record<string, unknown> = {
+      id: updated.id,
+      stationId: safeStationId,
+      stationName: updated.stationName || '',
+      name: updated.name,
+      phone: updated.phone,
+      active: updated.active,
+      createdAt: updated.createdAt,
+      updatedAt: nowIso,
+    };
+    if (params.managerCode) {
+      accPayload.managerCode = params.managerCode.trim().toUpperCase();
+    }
+    await setDoc(doc(db, 'stations', safeStationId, 'accountants', updated.id), accPayload, {
+      merge: true,
+    });
+    const loginSnap = await getDoc(doc(db, 'accountantLogins', phoneHash)).catch(() => null);
+    if (loginSnap?.exists()) {
+      const existingIdx = loginSnap.data() as Record<string, unknown>;
+      await setDoc(
+        doc(db, 'accountantLogins', phoneHash),
+        {
+          ...existingIdx,
+          active: updated.active,
+          updatedAt: nowIso,
+          ...(params.managerCode
+            ? { managerCode: params.managerCode.trim().toUpperCase() }
+            : {}),
+        },
+        { merge: true },
+      );
+    }
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.UPDATE, `stations/${safeStationId}/accountants`);
+    }
+  }
+
+  return updated;
+}
+
+export async function loginAccountantByPhoneAndPassword(params: {
+  phone: string;
+  password: string;
+}): Promise<{
+  token: string;
+  accountant: AccountantProfile;
+}> {
+  const cleanPhone = normalizeYemeniPhone(params.phone);
+  if (!isValidYemeni9DigitPhone(cleanPhone)) {
+    throw new Error('يرجى إدخال رقم هاتف صحيح مكون من 9 أرقام.');
+  }
+  if (!params.password) {
+    throw new Error('يرجى إدخال كلمة المرور.');
+  }
+
+  // Try backend first
+  try {
+    const resp = await fetch('/api/auth/accountant', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: cleanPhone, password: params.password }),
+    });
+    const contentType = resp.headers.get('content-type')?.toLowerCase() ?? '';
+    if (contentType.includes('application/json')) {
+      const data = (await resp.json()) as {
+        token?: string;
+        accountant?: AccountantProfile;
+        error?: string;
+      };
+      if (!resp.ok) {
+        throw new Error(data.error || 'بيانات دخول المحاسب غير صحيحة.');
+      }
+      if (data.token && data.accountant) {
+        return { token: data.token, accountant: data.accountant };
+      }
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      !err.message.includes('Failed to fetch') &&
+      !err.message.includes('NetworkError')
+    ) {
+      throw err;
+    }
+  }
+
+  // Firestore lookup fallback (static hosting)
+  const phoneHash = await computeAccountantPhoneHash(cleanPhone);
+  const idxSnap = await getDoc(doc(db, 'accountantLogins', phoneHash));
+  if (!idxSnap.exists()) {
+    throw new Error('رقم الهاتف غير مسجل كمحاسب لدى أي محطة.');
+  }
+  const idxData = idxSnap.data() as Record<string, unknown>;
+  if (idxData.active === false) {
+    throw new Error('تم إيقاف حساب المحاسب من قِبل مدير المحطة.');
+  }
+  const salt = String(idxData.salt ?? '');
+  const expectedVerifier = String(idxData.passwordVerifier ?? '');
+  const actualVerifier = await computeAccountantPasswordVerifier(salt, params.password);
+  if (!expectedVerifier || actualVerifier !== expectedVerifier) {
+    throw new Error('كلمة المرور غير صحيحة.');
+  }
+
+  const stationId = String(idxData.stationId ?? '');
+  const accountantId = String(idxData.accountantId ?? `acc_${cleanPhone}`);
+  // Check live accountant doc active status
+  const accSnap = await getDoc(doc(db, 'stations', stationId, 'accountants', accountantId)).catch(
+    () => null,
+  );
+  if (accSnap?.exists() && accSnap.data().active === false) {
+    throw new Error('تم إيقاف حساب المحاسب من قِبل مدير المحطة.');
+  }
+
+  return {
+    token: `cloud_acc_${accountantId}`,
+    accountant: {
+      id: accountantId,
+      stationId,
+      stationName: String(idxData.stationName ?? 'المحطة'),
+      name: String(idxData.name ?? 'محاسب المحطة'),
+      phone: cleanPhone,
+      active: true,
+      createdAt: String(idxData.updatedAt ?? new Date().toISOString()),
+    },
+  };
+}
+
+export function subscribeAccountingRealtime(params: {
+  stationId: string;
+  onPayments: (payments: StationPaymentRecord[]) => void;
+  onLedger: (ledger: LedgerEntry[]) => void;
+  onAccountants?: (accountants: AccountantProfile[]) => void;
+}): Unsubscribe {
+  const safeStationId = getSafeId(params.stationId);
+  const unsubs: Unsubscribe[] = [];
+
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'payments'),
+      (snap) => {
+        const list: StationPaymentRecord[] = [];
+        snap.forEach((d) => {
+          const x = d.data() as Record<string, unknown>;
+          list.push({
+            id: d.id,
+            stationId: String(x.stationId ?? safeStationId),
+            subscriberId: String(x.subscriberId ?? ''),
+            subscriberNumber: String(x.subscriberNumber ?? ''),
+            meterNumber: String(x.meterNumber ?? ''),
+            subscriberName: String(x.subscriberName ?? ''),
+            amountPaidYer: Number(x.amountPaidYer ?? 0),
+            method: (x.method as PaymentMethod) || 'cash',
+            transactionRef: String(x.transactionRef ?? ''),
+            ...(typeof x.notes === 'string' && x.notes ? { notes: x.notes } : {}),
+            recordedByRole:
+              (x.recordedByRole as 'accountant' | 'collector' | 'manager') || 'accountant',
+            recordedByName: String(x.recordedByName ?? ''),
+            paidAt: String(x.paidAt ?? new Date().toISOString()),
+            balanceBeforeYer: Number(x.balanceBeforeYer ?? 0),
+            balanceAfterYer: Number(x.balanceAfterYer ?? 0),
+            ...(typeof x.creditAddedYer === 'number' ? { creditAddedYer: x.creditAddedYer } : {}),
+            ...(x.isReversal === true ? { isReversal: true } : {}),
+            ...(typeof x.reversedPaymentId === 'string'
+              ? { reversedPaymentId: x.reversedPaymentId }
+              : {}),
+            ...(x.isTest === true ? { isTest: true } : {}),
+            syncStatus: 'synced',
+          });
+        });
+        list.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+        void saveStationAccountingLocal(safeStationId, { payments: list });
+        params.onPayments(list);
+      },
+      () => {},
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'ledger'),
+      (snap) => {
+        const list: LedgerEntry[] = [];
+        snap.forEach((d) => {
+          const x = d.data() as Record<string, unknown>;
+          list.push({
+            id: d.id,
+            stationId: String(x.stationId ?? safeStationId),
+            subscriberId: String(x.subscriberId ?? ''),
+            subscriberNumber: String(x.subscriberNumber ?? ''),
+            meterNumber: String(x.meterNumber ?? ''),
+            subscriberName: String(x.subscriberName ?? ''),
+            entryType: (x.entryType as LedgerEntry['entryType']) || 'payment',
+            date: String(x.date ?? x.createdAt ?? new Date().toISOString()),
+            description: String(x.description ?? ''),
+            debitYer: Number(x.debitYer ?? 0),
+            creditYer: Number(x.creditYer ?? 0),
+            balanceAfterYer: Number(x.balanceAfterYer ?? 0),
+            ...(typeof x.creditBalanceAfterYer === 'number'
+              ? { creditBalanceAfterYer: x.creditBalanceAfterYer }
+              : {}),
+            ...(typeof x.refId === 'string' ? { refId: x.refId } : {}),
+            ...(typeof x.method === 'string' ? { method: x.method as PaymentMethod } : {}),
+            ...(typeof x.transactionRef === 'string'
+              ? { transactionRef: x.transactionRef }
+              : {}),
+            createdBy: String(x.createdBy ?? ''),
+            createdAt: String(x.createdAt ?? new Date().toISOString()),
+            ...(x.isTest === true ? { isTest: true } : {}),
+            syncStatus: 'synced',
+          });
+        });
+        list.sort((a, b) => b.date.localeCompare(a.date));
+        void saveStationAccountingLocal(safeStationId, { ledger: list });
+        params.onLedger(list);
+      },
+      () => {},
+    ),
+  );
+
+  if (params.onAccountants) {
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'stations', safeStationId, 'accountants'),
+        (snap) => {
+          const list: AccountantProfile[] = [];
+          snap.forEach((d) => {
+            const x = d.data() as Record<string, unknown>;
+            list.push({
+              id: d.id,
+              stationId: String(x.stationId ?? safeStationId),
+              stationName: String(x.stationName ?? ''),
+              name: String(x.name ?? ''),
+              phone: String(x.phone ?? ''),
+              active: x.active !== false,
+              createdBy: String(x.createdBy ?? ''),
+              createdAt: String(x.createdAt ?? new Date().toISOString()),
+              updatedAt: String(x.updatedAt ?? ''),
+            });
+          });
+          list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          void saveStationAccountingLocal(safeStationId, { accountants: list });
+          params.onAccountants?.(list);
+        },
+        () => {},
+      ),
+    );
+  }
+
+  return () => {
+    unsubs.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    });
+  };
+}
+
+export async function fetchStationAccountingInitial(
+  stationId: string,
+): Promise<{
+  payments: StationPaymentRecord[];
+  ledger: LedgerEntry[];
+  accountants: AccountantProfile[];
+}> {
+  const safeId = getSafeId(stationId);
+  const local = await loadStationAccountingLocal(safeId);
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return local;
+  }
+  try {
+    const [pSnap, lSnap, aSnap] = await Promise.all([
+      getDocs(collection(db, 'stations', safeId, 'payments')),
+      getDocs(collection(db, 'stations', safeId, 'ledger')),
+      getDocs(collection(db, 'stations', safeId, 'accountants')),
+    ]);
+    const payments: StationPaymentRecord[] = [];
+    pSnap.forEach((d) => {
+      const x = d.data() as Record<string, unknown>;
+      payments.push({
+        id: d.id,
+        stationId: String(x.stationId ?? safeId),
+        subscriberId: String(x.subscriberId ?? ''),
+        subscriberNumber: String(x.subscriberNumber ?? ''),
+        meterNumber: String(x.meterNumber ?? ''),
+        subscriberName: String(x.subscriberName ?? ''),
+        amountPaidYer: Number(x.amountPaidYer ?? 0),
+        method: (x.method as PaymentMethod) || 'cash',
+        transactionRef: String(x.transactionRef ?? ''),
+        ...(typeof x.notes === 'string' && x.notes ? { notes: x.notes } : {}),
+        recordedByRole:
+          (x.recordedByRole as 'accountant' | 'collector' | 'manager') || 'accountant',
+        recordedByName: String(x.recordedByName ?? ''),
+        paidAt: String(x.paidAt ?? new Date().toISOString()),
+        balanceBeforeYer: Number(x.balanceBeforeYer ?? 0),
+        balanceAfterYer: Number(x.balanceAfterYer ?? 0),
+        ...(typeof x.creditAddedYer === 'number' ? { creditAddedYer: x.creditAddedYer } : {}),
+        ...(x.isReversal === true ? { isReversal: true } : {}),
+        ...(typeof x.reversedPaymentId === 'string'
+          ? { reversedPaymentId: x.reversedPaymentId }
+          : {}),
+        ...(x.isTest === true ? { isTest: true } : {}),
+        syncStatus: 'synced',
+      });
+    });
+    const ledger: LedgerEntry[] = [];
+    lSnap.forEach((d) => {
+      const x = d.data() as Record<string, unknown>;
+      ledger.push({
+        id: d.id,
+        stationId: String(x.stationId ?? safeId),
+        subscriberId: String(x.subscriberId ?? ''),
+        subscriberNumber: String(x.subscriberNumber ?? ''),
+        meterNumber: String(x.meterNumber ?? ''),
+        subscriberName: String(x.subscriberName ?? ''),
+        entryType: (x.entryType as LedgerEntry['entryType']) || 'payment',
+        date: String(x.date ?? x.createdAt ?? new Date().toISOString()),
+        description: String(x.description ?? ''),
+        debitYer: Number(x.debitYer ?? 0),
+        creditYer: Number(x.creditYer ?? 0),
+        balanceAfterYer: Number(x.balanceAfterYer ?? 0),
+        ...(typeof x.creditBalanceAfterYer === 'number'
+          ? { creditBalanceAfterYer: x.creditBalanceAfterYer }
+          : {}),
+        ...(typeof x.refId === 'string' ? { refId: x.refId } : {}),
+        ...(typeof x.method === 'string' ? { method: x.method as PaymentMethod } : {}),
+        ...(typeof x.transactionRef === 'string'
+          ? { transactionRef: x.transactionRef }
+          : {}),
+        createdBy: String(x.createdBy ?? ''),
+        createdAt: String(x.createdAt ?? new Date().toISOString()),
+        ...(x.isTest === true ? { isTest: true } : {}),
+        syncStatus: 'synced',
+      });
+    });
+    const accountants: AccountantProfile[] = [];
+    aSnap.forEach((d) => {
+      const x = d.data() as Record<string, unknown>;
+      accountants.push({
+        id: d.id,
+        stationId: String(x.stationId ?? safeId),
+        stationName: String(x.stationName ?? ''),
+        name: String(x.name ?? ''),
+        phone: String(x.phone ?? ''),
+        active: x.active !== false,
+        createdBy: String(x.createdBy ?? ''),
+        createdAt: String(x.createdAt ?? new Date().toISOString()),
+        updatedAt: String(x.updatedAt ?? ''),
+      });
+    });
+
+    payments.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+    ledger.sort((a, b) => b.date.localeCompare(a.date));
+    accountants.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    await saveStationAccountingLocal(safeId, { payments, ledger, accountants });
+    return { payments, ledger, accountants };
+  } catch {
+    return local;
+  }
+}

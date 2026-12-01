@@ -1,16 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
+  Phone,
   ShieldCheck,
   Zap,
 } from 'lucide-react';
 import {
   checkBoundCodeStatus,
+  loadAccountantStationState,
   loadStationLocalState,
   loginAdminWithGoogle,
   loginWithAccessCode,
@@ -18,6 +21,7 @@ import {
   type StationLocalState,
   type UnifiedLoginResult,
 } from '../lib/offlineDb';
+import { loginAccountantByPhoneAndPassword } from '../lib/accountant';
 import {
   formatAuthError,
   signInWithGooglePopup,
@@ -45,7 +49,8 @@ type GateScreenMode =
   | 'code_entry'
   | 'pin_setup'
   | 'pin_unlock'
-  | 'developer_login';
+  | 'developer_login'
+  | 'accountant_login';
 
 interface PendingActivationPayload {
   token: string;
@@ -69,6 +74,11 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
   const [pinInput, setPinInput] = useState('');
   const [confirmPinInput, setConfirmPinInput] = useState('');
   const [showPin, setShowPin] = useState(false);
+
+  // 3. Accountant login (9-digit phone + password)
+  const [accPhone, setAccPhone] = useState('');
+  const [accPassword, setAccPassword] = useState('');
+  const [showAccPassword, setShowAccPassword] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -383,6 +393,50 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
     }
   };
 
+  const handleAccountantLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setError(null);
+    setInfoNotice(null);
+    try {
+      const { token, accountant } = await loginAccountantByPhoneAndPassword({
+        phone: accPhone,
+        password: accPassword,
+      });
+      const state = await loadAccountantStationState(accountant, token);
+      onAuthenticated({
+        kind: 'staff',
+        token,
+        access: {
+          code: accountant.id,
+          role: 'accountant',
+          name: accountant.name,
+          phone: accountant.phone,
+          stationId: accountant.stationId,
+          stationName: accountant.stationName || state.station.stationName,
+          assignedZones: [],
+          permissions: {
+            canRecordReadings: false,
+            canCollectCash: false,
+            canSendInvoices: false,
+            canViewDebts: true,
+          },
+          active: accountant.active,
+          createdBy: accountant.createdBy || 'manager',
+          createdAt: accountant.createdAt,
+          updatedAt: accountant.updatedAt || accountant.createdAt,
+        },
+        state,
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'تعذر تسجيل دخول المحاسب.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   if (mode === 'loading') {
     return (
       <div
@@ -468,7 +522,20 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               {submitting ? 'جاري التحقق من الكود...' : 'تفعيل والدخول'}
             </button>
 
-            <div className="pt-2 border-t border-slate-100 text-center">
+            <div className="pt-2 border-t border-slate-100 flex items-center justify-center gap-4 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setInfoNotice(null);
+                  setMode('accountant_login');
+                }}
+                className="text-xs font-bold text-teal-700 hover:text-teal-900 transition-colors cursor-pointer inline-flex items-center gap-1"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                دخول المحاسب (هاتف + كلمة مرور)
+              </button>
+              <span className="text-slate-300">|</span>
               <button
                 type="button"
                 onClick={() => {
@@ -652,6 +719,108 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
             >
               {submitting ? 'جاري الفتح...' : 'دخول'}
             </button>
+          </form>
+        )}
+
+        {mode === 'accountant_login' && (
+          <form onSubmit={handleAccountantLogin} className="space-y-4">
+            <div className="text-center space-y-1">
+              <div className="w-11 h-11 mx-auto rounded-2xl bg-teal-100 text-teal-800 inline-flex items-center justify-center">
+                <BookOpen className="w-6 h-6" />
+              </div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                دخول المحاسب
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                أدخل رقم الهاتف اليمني (9 أرقام بدون +967) وكلمة المرور المخصصة من مدير المحطة.
+              </p>
+            </div>
+
+            <div>
+              <label
+                htmlFor="acc-phone-input"
+                className="block text-xs font-bold text-slate-700 mb-1"
+              >
+                رقم الهاتف (9 أرقام)
+              </label>
+              <div className="relative">
+                <Phone className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="acc-phone-input"
+                  type="tel"
+                  dir="ltr"
+                  maxLength={9}
+                  value={accPhone}
+                  onChange={(e) => {
+                    setAccPhone(e.target.value.replace(/\D/g, '').slice(0, 9));
+                    if (error) setError(null);
+                  }}
+                  placeholder="77xxxxxxx"
+                  className="w-full min-h-[50px] pr-10 pl-4 py-2.5 text-base font-extrabold font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="acc-password-input"
+                className="block text-xs font-bold text-slate-700 mb-1"
+              >
+                كلمة المرور
+              </label>
+              <div className="relative">
+                <input
+                  id="acc-password-input"
+                  type={showAccPassword ? 'text' : 'password'}
+                  value={accPassword}
+                  onChange={(e) => {
+                    setAccPassword(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  placeholder="••••••"
+                  className="w-full min-h-[50px] px-11 py-2.5 text-base font-bold bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAccPassword((v) => !v)}
+                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showAccPassword ? (
+                    <EyeOff className="w-5 h-5" />
+                  ) : (
+                    <Eye className="w-5 h-5" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {error && (
+              <div className="flex items-start gap-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+                <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full min-h-[52px] py-3 px-6 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer"
+            >
+              {submitting ? 'جاري التحقق والدخول...' : 'دخول المحاسب'}
+            </button>
+
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setMode('code_entry');
+                }}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+              >
+                العودة إلى كود التفعيل
+              </button>
+            </div>
           </form>
         )}
 

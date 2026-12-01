@@ -50,13 +50,23 @@ interface StationRecord {
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
   aiPhotoVerificationSealedAt?: string;
+  officialModeStarted?: boolean;
+  officialModeStartedAt?: string;
+  foundationalExcelUploaded?: boolean;
+  foundationalExcelUploadedAt?: string;
+  testModeCleared?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
 interface SubscriberRecord {
   id: string;
+  subscriberNumber?: string;
   meterNumber: string;
+  needsMeterNumberCompletion?: boolean;
+  needsMeterReview?: boolean;
+  previousReadingDate?: string;
+  creditBalanceYer?: number;
   subscriberName: string;
   phone: string;
   previousReading: number;
@@ -187,6 +197,63 @@ interface CollectorLocationRecord {
   updatedAt: string;
 }
 
+interface AccountantServerRecord {
+  id: string;
+  stationId: string;
+  stationName?: string;
+  name: string;
+  phone: string;
+  passwordHash: string;
+  active: boolean;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface StationPaymentServerRecord {
+  id: string;
+  stationId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  amountPaidYer: number;
+  method: 'cash' | 'jeeb' | 'floosak' | 'jawali' | 'one_cash' | 'hawala';
+  transactionRef: string;
+  notes?: string;
+  recordedByRole: 'accountant' | 'collector' | 'manager';
+  recordedByName: string;
+  paidAt: string;
+  balanceBeforeYer: number;
+  balanceAfterYer: number;
+  creditAddedYer?: number;
+  isReversal?: boolean;
+  reversedPaymentId?: string;
+  isTest?: boolean;
+}
+
+interface LedgerEntryServerRecord {
+  id: string;
+  stationId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  entryType: 'invoice' | 'payment' | 'reversal' | 'opening_balance';
+  date: string;
+  description: string;
+  debitYer: number;
+  creditYer: number;
+  balanceAfterYer: number;
+  creditBalanceAfterYer?: number;
+  refId?: string;
+  method?: 'cash' | 'jeeb' | 'floosak' | 'jawali' | 'one_cash' | 'hawala';
+  transactionRef?: string;
+  createdBy: string;
+  createdAt: string;
+  isTest?: boolean;
+}
+
 interface StationDataBucket {
   subscribers: Record<string, SubscriberRecord>;
   readings: Record<string, MeterReadingRecord>;
@@ -194,6 +261,10 @@ interface StationDataBucket {
   alerts: Record<string, ManagerAlertRecord>;
   expenses?: Record<string, DieselExpenseRecord>;
   collectorLocations?: Record<string, CollectorLocationRecord>;
+  accountants?: Record<string, AccountantServerRecord>;
+  payments?: Record<string, StationPaymentServerRecord>;
+  ledger?: Record<string, LedgerEntryServerRecord>;
+  testSubscribers?: Record<string, SubscriberRecord>;
 }
 
 interface PersistentStore {
@@ -205,9 +276,10 @@ interface PersistentStore {
 }
 
 interface SessionPayload {
-  role: 'admin' | 'manager' | 'collector';
+  role: 'admin' | 'manager' | 'collector' | 'accountant';
   name: string;
   code?: string;
+  accountantId?: string;
   stationId?: string;
   exp: number;
 }
@@ -630,7 +702,14 @@ async function requireStaff(
       if ((missingStation || missingCode) && session.code) {
         await tryHydrateStaffCodeFromFirestore(session.code);
       }
-      if (session.code) {
+      if (session.role === 'accountant' && session.accountantId) {
+        const bucket = getBucket(stationId);
+        const accRec = bucket.accountants?.[session.accountantId];
+        if (!accRec || !accRec.active) {
+          res.status(403).json({ error: 'حساب المحاسب موقوف حالياً.' });
+          return;
+        }
+      } else if (session.code) {
         const codeRec = store.codes[session.code];
         if (!codeRec || !codeRec.active) {
           res.status(403).json({
@@ -738,7 +817,7 @@ function filterSubscribersByZones<T extends { zoneStreet: string }>(
 
 function buildStationStatePayload(
   stationId: string,
-  role: 'admin' | 'manager' | 'collector',
+  role: 'admin' | 'manager' | 'collector' | 'accountant',
   collectorCode?: string,
 ) {
   const station = store.stations[stationId];
@@ -3719,6 +3798,426 @@ Inspect the attached electric meter photo carefully:
     reconcileBucketSubscribersServer(bucket);
     saveStore(store);
     res.json({ ok: true, syncedCount });
+  });
+
+  // ============================================================
+  // Add-Only Extension: Accountant Role, Rule 0, Test Mode & Foundational Excel
+  // ============================================================
+
+  app.post('/api/auth/accountant', (req, res) => {
+    const cleanPhone = normalizePhone(String(req.body?.phone ?? ''));
+    const password = String(req.body?.password ?? '');
+    if (cleanPhone.length !== 9 || !password) {
+      res.status(400).json({ error: 'يرجى إدخال رقم هاتف يمني من 9 أرقام وكلمة المرور.' });
+      return;
+    }
+
+    for (const station of Object.values(store.stations)) {
+      const bucket = getBucket(station.stationId);
+      const found = Object.values(bucket.accountants ?? {}).find(
+        (a) => normalizePhone(a.phone) === cleanPhone,
+      );
+      if (found) {
+        if (!verifyScryptHash(password, found.passwordHash)) {
+          res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+          return;
+        }
+        if (!found.active) {
+          res.status(403).json({ error: 'حساب المحاسب موقوف من مدير المحطة.' });
+          return;
+        }
+        if (station.licenseStatus !== 'active') {
+          res.status(403).json({ error: 'تم إيقاف ترخيص هذه المحطة.' });
+          return;
+        }
+        const token = signSessionToken({
+          role: 'accountant',
+          name: found.name,
+          accountantId: found.id,
+          stationId: station.stationId,
+          exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+        });
+        res.json({
+          token,
+          accountant: {
+            id: found.id,
+            stationId: station.stationId,
+            stationName: station.stationName,
+            name: found.name,
+            phone: found.phone,
+            active: found.active,
+            createdBy: found.createdBy,
+            createdAt: found.createdAt,
+            updatedAt: found.updatedAt,
+          },
+        });
+        return;
+      }
+    }
+
+    res.status(404).json({ error: 'رقم الهاتف غير مسجل كمحاسب لدى أي محطة.' });
+  });
+
+  app.get('/api/stations/:stationId/accountants', requireStaff, (req, res) => {
+    const bucket = getBucket(req.params.stationId);
+    const list = Object.values(bucket.accountants ?? {}).map((a) => ({
+      id: a.id,
+      stationId: a.stationId,
+      stationName: a.stationName,
+      name: a.name,
+      phone: a.phone,
+      active: a.active,
+      createdBy: a.createdBy,
+      createdAt: a.createdAt,
+      updatedAt: a.updatedAt,
+    }));
+    res.json({ accountants: list });
+  });
+
+  app.post('/api/stations/:stationId/accountants', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'إنشاء حساب المحاسب متاح لمدير المحطة فقط.' });
+      return;
+    }
+    const station = store.stations[req.params.stationId];
+    if (!station) {
+      res.status(404).json({ error: 'المحطة غير موجودة.' });
+      return;
+    }
+    const cleanPhone = normalizePhone(String(req.body?.phone ?? ''));
+    const cleanName = String(req.body?.name ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    if (cleanName.length < 2 || cleanPhone.length !== 9 || password.length < 4) {
+      res.status(400).json({ error: 'بيانات المحاسب غير مكتملة أو رقم الهاتف ليس 9 أرقام.' });
+      return;
+    }
+
+    // Ensure 1 phone is locked to 1 station only
+    for (const [stId, stBucket] of Object.entries(store.stationData)) {
+      if (stId === station.stationId) continue;
+      const conflict = Object.values(stBucket.accountants ?? {}).find(
+        (a) => normalizePhone(a.phone) === cleanPhone,
+      );
+      if (conflict) {
+        res.status(409).json({ error: 'رقم الهاتف مرتبط بمحطة أخرى بالفعل.' });
+        return;
+      }
+    }
+
+    const bucket = getBucket(station.stationId);
+    if (!bucket.accountants) bucket.accountants = {};
+    const id = `acc_${cleanPhone}`;
+    const nowIso = new Date().toISOString();
+    const record: AccountantServerRecord = {
+      id,
+      stationId: station.stationId,
+      stationName: station.stationName,
+      name: cleanName.slice(0, 120),
+      phone: cleanPhone,
+      passwordHash: hashPasscode(password),
+      active: req.body?.active !== false,
+      createdBy: session.name,
+      createdAt: bucket.accountants[id]?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    bucket.accountants[id] = record;
+    saveStore(store);
+
+    res.json({
+      accountant: {
+        id: record.id,
+        stationId: record.stationId,
+        stationName: record.stationName,
+        name: record.name,
+        phone: record.phone,
+        active: record.active,
+        createdBy: record.createdBy,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      },
+    });
+  });
+
+  app.patch('/api/stations/:stationId/accountants/:accountantId', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'تعديل المحاسب متاح لمدير المحطة فقط.' });
+      return;
+    }
+    const bucket = getBucket(req.params.stationId);
+    const target = bucket.accountants?.[req.params.accountantId];
+    if (!target) {
+      res.status(404).json({ error: 'المحاسب غير موجود.' });
+      return;
+    }
+    target.active = req.body?.active !== false;
+    target.updatedAt = new Date().toISOString();
+    saveStore(store);
+    res.json({ ok: true, active: target.active });
+  });
+
+  app.post('/api/stations/:stationId/collectors/issue', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'إصدار كود المحصّل متاح لمدير المحطة فقط.' });
+      return;
+    }
+    const station = store.stations[req.params.stationId];
+    if (!station) {
+      res.status(404).json({ error: 'المحطة غير موجودة.' });
+      return;
+    }
+    const cleanName = String(req.body?.name ?? '').trim();
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'يرجى إدخال اسم المحصّل.' });
+      return;
+    }
+    const zones = Array.isArray(req.body?.assignedZones)
+      ? req.body.assignedZones.map((z: unknown) => String(z ?? '').trim()).filter(Boolean)
+      : [];
+    const code = generateAccessCode('collector');
+    const nowIso = new Date().toISOString();
+    const codeRecord: AccessCodeRecord = {
+      code,
+      role: 'collector',
+      name: cleanName.slice(0, 120),
+      phone: normalizePhone(String(req.body?.phone ?? '')),
+      stationId: station.stationId,
+      stationName: station.stationName,
+      assignedZones: zones,
+      permissions: {
+        canRecordReadings: true,
+        canCollectCash: true,
+        canSendInvoices: true,
+        canViewDebts: true,
+      },
+      permissionMode: 'full',
+      active: true,
+      createdBy: session.code || session.name,
+      pinResetAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    store.codes[code] = codeRecord;
+    saveStore(store);
+    res.json({ codeRecord });
+  });
+
+  app.get('/api/stations/:stationId/payments', requireStaff, (req, res) => {
+    const bucket = getBucket(req.params.stationId);
+    res.json({
+      payments: Object.values(bucket.payments ?? {}),
+      ledger: Object.values(bucket.ledger ?? {}),
+      testSubscribers: Object.values(bucket.testSubscribers ?? {}),
+    });
+  });
+
+  app.post('/api/stations/:stationId/payments', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'accountant' && session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'تسجيل المدفوعات متاح للمحاسب ومدير المحطة.' });
+      return;
+    }
+    const bucket = getBucket(req.params.stationId);
+    if (!bucket.payments) bucket.payments = {};
+    if (!bucket.ledger) bucket.ledger = {};
+
+    const p = req.body?.payment as StationPaymentServerRecord | undefined;
+    const led = req.body?.ledgerEntry as LedgerEntryServerRecord | undefined;
+    if (!p?.id || !p.subscriberId) {
+      res.status(400).json({ error: 'بيانات الدفع غير صالحة.' });
+      return;
+    }
+
+    const ref = String(p.transactionRef ?? '').trim().toLowerCase();
+    if (ref && !p.isReversal) {
+      const dup = Object.values(bucket.payments).some(
+        (x) =>
+          !x.isReversal &&
+          String(x.transactionRef ?? '').trim().toLowerCase() === ref &&
+          String(x.subscriberNumber ?? '').trim().toLowerCase() === String(p.subscriberNumber ?? '').trim().toLowerCase() &&
+          String(x.meterNumber ?? '').trim().toLowerCase() === String(p.meterNumber ?? '').trim().toLowerCase() &&
+          Math.abs((Number(x.amountPaidYer) || 0) - (Number(p.amountPaidYer) || 0)) < 0.5,
+      );
+      if (dup) {
+        res.status(409).json({ error: 'هذا السند مستخدم من قبل' });
+        return;
+      }
+    }
+
+    bucket.payments[p.id] = p;
+    if (led?.id) {
+      bucket.ledger[led.id] = led;
+    }
+    const targetSub = p.isTest
+      ? bucket.testSubscribers?.[p.subscriberId]
+      : bucket.subscribers[p.subscriberId];
+    if (targetSub) {
+      if (typeof req.body?.updatedDebtYer === 'number') {
+        targetSub.previousDebtYer = Math.max(0, Math.round(req.body.updatedDebtYer));
+      }
+      if (typeof req.body?.updatedCreditBalanceYer === 'number') {
+        targetSub.creditBalanceYer = Math.max(0, Math.round(req.body.updatedCreditBalanceYer));
+      }
+      targetSub.updatedAt = new Date().toISOString();
+    }
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stations/:stationId/ledger/reverse', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'accountant' && session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'القيد العكسي متاح للمحاسب ومدير المحطة فقط.' });
+      return;
+    }
+    const bucket = getBucket(req.params.stationId);
+    if (!bucket.payments) bucket.payments = {};
+    if (!bucket.ledger) bucket.ledger = {};
+
+    const revPay = req.body?.reversalPayment as StationPaymentServerRecord | undefined;
+    const led = req.body?.ledgerEntry as LedgerEntryServerRecord | undefined;
+    if (!revPay?.id || !led?.id) {
+      res.status(400).json({ error: 'بيانات القيد العكسي غير مكتملة.' });
+      return;
+    }
+    bucket.payments[revPay.id] = revPay;
+    bucket.ledger[led.id] = led;
+    const targetSub = revPay.isTest
+      ? bucket.testSubscribers?.[revPay.subscriberId]
+      : bucket.subscribers[revPay.subscriberId];
+    if (targetSub) {
+      if (typeof req.body?.updatedDebtYer === 'number') {
+        targetSub.previousDebtYer = Math.max(0, Math.round(req.body.updatedDebtYer));
+      }
+      if (typeof req.body?.updatedCreditBalanceYer === 'number') {
+        targetSub.creditBalanceYer = Math.max(0, Math.round(req.body.updatedCreditBalanceYer));
+      }
+      targetSub.updatedAt = new Date().toISOString();
+    }
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.patch('/api/stations/:stationId/subscribers/:subscriberId/meter', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'accountant' && session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'تغيير رقم العداد متاح للمحاسب ومدير المحطة فقط.' });
+      return;
+    }
+    const bucket = getBucket(req.params.stationId);
+    const sub = bucket.subscribers[req.params.subscriberId];
+    if (!sub) {
+      res.status(404).json({ error: 'المشترك غير موجود.' });
+      return;
+    }
+    sub.meterNumber = String(req.body?.meterNumber ?? '').trim().slice(0, 40);
+    sub.updatedAt = new Date().toISOString();
+    const counts = new Map<string, number>();
+    Object.values(bucket.subscribers).forEach((s) => {
+      const m = (s.meterNumber || '').trim();
+      if (m) counts.set(m, (counts.get(m) ?? 0) + 1);
+    });
+    Object.values(bucket.subscribers).forEach((s) => {
+      const m = (s.meterNumber || '').trim();
+      s.needsMeterNumberCompletion = !m;
+      s.needsMeterReview = Boolean(m && (counts.get(m) ?? 0) > 1);
+    });
+    saveStore(store);
+    res.json({ ok: true, subscriber: sub });
+  });
+
+  app.post('/api/stations/:stationId/test-subscribers', requireStaff, (req, res) => {
+    const bucket = getBucket(req.params.stationId);
+    if (!bucket.testSubscribers) bucket.testSubscribers = {};
+    const rec = req.body as SubscriberRecord | undefined;
+    if (!rec?.id || !rec.subscriberNumber) {
+      res.status(400).json({ error: 'بيانات مشترك التجربة غير صالحة.' });
+      return;
+    }
+    bucket.testSubscribers[rec.id] = rec;
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stations/:stationId/test-subscribers/reading', requireStaff, (req, res) => {
+    const bucket = getBucket(req.params.stationId);
+    if (!bucket.testSubscribers) bucket.testSubscribers = {};
+    if (!bucket.ledger) bucket.ledger = {};
+    const sub = req.body?.subscriber as SubscriberRecord | undefined;
+    const ledgerEntry = req.body?.ledgerEntry as LedgerEntryServerRecord | undefined;
+    if (sub?.id) bucket.testSubscribers[sub.id] = sub;
+    if (ledgerEntry?.id) bucket.ledger[ledgerEntry.id] = ledgerEntry;
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stations/:stationId/test-mode/clear', requireStaff, (req, res) => {
+    const bucket = getBucket(req.params.stationId);
+    bucket.testSubscribers = {};
+    for (const [id, p] of Object.entries(bucket.payments ?? {})) {
+      if (p.isTest) delete bucket.payments![id];
+    }
+    for (const [id, l] of Object.entries(bucket.ledger ?? {})) {
+      if (l.isTest) delete bucket.ledger![id];
+    }
+    if (store.stations[req.params.stationId]) {
+      store.stations[req.params.stationId].testModeCleared = true;
+      store.stations[req.params.stationId].updatedAt = new Date().toISOString();
+    }
+    saveStore(store);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stations/:stationId/official-mode/start', requireStaff, (req, res) => {
+    const bucket = getBucket(req.params.stationId);
+    if (Object.keys(bucket.testSubscribers ?? {}).length > 0) {
+      res.status(400).json({ error: 'يجب مسح جميع بيانات التجربة أولاً قبل بدء التشغيل الرسمي.' });
+      return;
+    }
+    const station = store.stations[req.params.stationId];
+    if (station) {
+      station.testModeCleared = true;
+      station.officialModeStarted = true;
+      station.officialModeStartedAt =
+        String(req.body?.officialModeStartedAt || '') || new Date().toISOString();
+      station.updatedAt = new Date().toISOString();
+      saveStore(store);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stations/:stationId/foundational-upload', requireStaff, (req, res) => {
+    const station = store.stations[req.params.stationId];
+    if (!station) {
+      res.status(404).json({ error: 'المحطة غير موجودة.' });
+      return;
+    }
+    if (!station.officialModeStarted) {
+      res.status(400).json({ error: 'يجب بدء التشغيل الرسمي أولاً.' });
+      return;
+    }
+    if (station.foundationalExcelUploaded) {
+      res.status(409).json({ error: 'تم رفع الإكسل الأساسي مسبقاً ولا يُسمح بالإعادة.' });
+      return;
+    }
+    const bucket = getBucket(req.params.stationId);
+    const list = Array.isArray(req.body?.subscribers)
+      ? (req.body.subscribers as SubscriberRecord[])
+      : [];
+    for (const sub of list) {
+      if (!sub?.id) continue;
+      bucket.subscribers[sub.id] = sub;
+    }
+    if (req.body?.finalize === true) {
+      station.foundationalExcelUploaded = true;
+      station.foundationalExcelUploadedAt =
+        String(req.body?.foundationalExcelUploadedAt || '') || new Date().toISOString();
+      station.updatedAt = new Date().toISOString();
+    }
+    saveStore(store);
+    res.json({ ok: true, count: list.length });
   });
 
   // ============================================================

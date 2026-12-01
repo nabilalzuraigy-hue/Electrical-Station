@@ -101,17 +101,21 @@ export function reconcileSubscribersWithActivity(
   return subscribers.map((sub) => {
     const subReadingsMap = new Map<string, MeterReading>();
     for (const r of rdBySubId.get(sub.id) ?? []) subReadingsMap.set(r.id, r);
-    for (const r of rdByMeter.get(sub.meterNumber) ?? []) {
-      if (!r.subscriberId || r.subscriberId === sub.id || !subReadingsMap.has(r.id)) {
-        subReadingsMap.set(r.id, r);
+    if (sub.meterNumber && !sub.needsMeterReview) {
+      for (const r of rdByMeter.get(sub.meterNumber) ?? []) {
+        if (!r.subscriberId || r.subscriberId === sub.id) {
+          subReadingsMap.set(r.id, r);
+        }
       }
     }
 
     const subReceiptsMap = new Map<string, PaymentReceipt>();
     for (const rc of rcBySubId.get(sub.id) ?? []) subReceiptsMap.set(rc.id, rc);
-    for (const rc of rcByMeter.get(sub.meterNumber) ?? []) {
-      if (!rc.subscriberId || rc.subscriberId === sub.id || !subReceiptsMap.has(rc.id)) {
-        subReceiptsMap.set(rc.id, rc);
+    if (sub.meterNumber && !sub.needsMeterReview) {
+      for (const rc of rcByMeter.get(sub.meterNumber) ?? []) {
+        if (!rc.subscriberId || rc.subscriberId === sub.id) {
+          subReceiptsMap.set(rc.id, rc);
+        }
       }
     }
 

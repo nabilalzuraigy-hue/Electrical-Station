@@ -90,7 +90,7 @@ service cloud.firestore {
 
     function isValidAccessCodeDoc(data) {
       return data.keys().hasAll(['code', 'role', 'stationId', 'active', 'createdBy'])
-        && data.keys().hasOnly(['code', 'role', 'stationId', 'active', 'createdBy', 'name', 'phone', 'stationName', 'assignedZones', 'permissions', 'pinResetAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'role', 'stationId', 'active', 'createdBy', 'name', 'phone', 'stationName', 'assignedZones', 'permissions', 'permissionMode', 'managerCode', 'pinResetAt', 'createdAt', 'updatedAt'])
         && isValidCode(data.code)
         && data.role in ['manager', 'collector']
         && isValidId(data.stationId)
@@ -101,6 +101,8 @@ service cloud.firestore {
         && (!('stationName' in data) || (data.stationName is string && data.stationName.size() <= 120))
         && (!('assignedZones' in data) || (data.assignedZones is list && data.assignedZones.size() <= 30))
         && (!('permissions' in data) || isValidPermissionsMap(data.permissions))
+        && (!('permissionMode' in data) || data.permissionMode in ['full', 'read_only', 'record_no_send', 'suspended'])
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
         && (!('pinResetAt' in data) || data.pinResetAt == null || (data.pinResetAt is string && data.pinResetAt.size() <= 60))
         && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60))
         && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
@@ -196,7 +198,7 @@ service cloud.firestore {
 
     function isValidStation(data) {
       return data.keys().hasAll(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'licenseCode', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'ownerUid', 'updatedAt'])
-        && data.keys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'licenseCode', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'ownerUid', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'updatedAt'])
+        && data.keys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'licenseCode', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'ownerUid', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt'])
         && data.stationName is string && data.stationName.size() >= 2 && data.stationName.size() <= 120
         && data.kwhPriceYer is number && data.kwhPriceYer >= 0 && data.kwhPriceYer <= 100000
         && data.minimumFeeYer is number && data.minimumFeeYer >= 0 && data.minimumFeeYer <= 500000
@@ -210,6 +212,12 @@ service cloud.firestore {
         && (!('aiPhotoVerificationEnabled' in data) || data.aiPhotoVerificationEnabled is bool)
         && (!('aiPhotoVerificationSealed' in data) || (data.aiPhotoVerificationSealed is string && data.aiPhotoVerificationSealed.size() <= 200))
         && (!('aiPhotoVerificationSealedAt' in data) || data.aiPhotoVerificationSealedAt is timestamp)
+        && (!('officialModeStarted' in data) || data.officialModeStarted is bool)
+        && (!('officialModeStartedAt' in data) || (data.officialModeStartedAt is string && data.officialModeStartedAt.size() <= 60))
+        && (!('foundationalExcelUploaded' in data) || data.foundationalExcelUploaded is bool)
+        && (!('foundationalExcelUploadedAt' in data) || (data.foundationalExcelUploadedAt is string && data.foundationalExcelUploadedAt.size() <= 60))
+        && (!('testModeCleared' in data) || data.testModeCleared is bool)
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
         && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
@@ -247,24 +255,32 @@ service cloud.firestore {
 
     function isValidSubscriber(data) {
       return data.keys().hasAll(['meterNumber', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'updatedAt'])
-        && data.keys().hasOnly(['meterNumber', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'updatedAt'])
-        && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
+        && data.keys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'managerCode', 'accountantId', 'updatedAt'])
+        && (!('subscriberNumber' in data) || (data.subscriberNumber is string && data.subscriberNumber.size() >= 1 && data.subscriberNumber.size() <= 40))
+        && data.meterNumber is string && data.meterNumber.size() <= 40
+        && (!('needsMeterNumberCompletion' in data) || data.needsMeterNumberCompletion is bool)
+        && (!('needsMeterReview' in data) || data.needsMeterReview is bool)
+        && (!('previousReadingDate' in data) || (data.previousReadingDate is string && data.previousReadingDate.size() <= 40))
+        && (!('creditBalanceYer' in data) || (data.creditBalanceYer is number && data.creditBalanceYer >= 0))
         && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
-        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 25
+        && data.phone is string && data.phone.size() <= 25
         && data.previousReading is number && data.previousReading >= 0
         && data.currentReading is number && data.currentReading >= data.previousReading
         && data.previousDebtYer is number && data.previousDebtYer >= 0
         && data.zoneStreet is string && data.zoneStreet.size() >= 1 && data.zoneStreet.size() <= 120
         && data.sequenceOrder is number && data.sequenceOrder >= 0 && data.sequenceOrder <= 100000
         && (!('assignedCollectorId' in data) || (data.assignedCollectorId is string && data.assignedCollectorId.size() <= 128))
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
+        && (!('accountantId' in data) || isValidId(data.accountantId))
         && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
     function isValidReading(data) {
       return data.keys().hasAll(['subscriberId', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'consumptionKwh', 'kwhPriceYer', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'photoUrl', 'photoSizeKb', 'collectorUid', 'collectorName', 'recordedAt', 'createdAt'])
-        && data.keys().hasOnly(['subscriberId', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'consumptionKwh', 'kwhPriceYer', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'photoUrl', 'photoSizeKb', 'hasLocalPhoto', 'manualNoPhoto', 'noPhotoReason', 'readingNote', 'aiVerificationStatus', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'collectorUid', 'collectorName', 'recordedAt', 'createdAt'])
+        && data.keys().hasOnly(['subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'consumptionKwh', 'kwhPriceYer', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'photoUrl', 'photoSizeKb', 'hasLocalPhoto', 'manualNoPhoto', 'noPhotoReason', 'readingNote', 'aiVerificationStatus', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'collectorUid', 'collectorName', 'recordedAt', 'createdAt'])
         && isValidId(data.subscriberId)
-        && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
+        && (!('subscriberNumber' in data) || (data.subscriberNumber is string && data.subscriberNumber.size() <= 40))
+        && data.meterNumber is string && data.meterNumber.size() <= 40
         && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
         && data.previousReading is number && data.previousReading >= 0
         && data.currentReading is number && data.currentReading >= 0
@@ -291,9 +307,10 @@ service cloud.firestore {
 
     function isValidReceipt(data) {
       return data.keys().hasAll(['subscriberId', 'meterNumber', 'subscriberName', 'readingId', 'amountPaidYer', 'remainingBalanceYer', 'collectorUid', 'collectorName', 'paidAt', 'createdAt'])
-        && data.keys().hasOnly(['subscriberId', 'meterNumber', 'subscriberName', 'readingId', 'amountPaidYer', 'remainingBalanceYer', 'collectorUid', 'collectorName', 'paidAt', 'createdAt'])
+        && data.keys().hasOnly(['subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'readingId', 'amountPaidYer', 'remainingBalanceYer', 'collectorUid', 'collectorName', 'paidAt', 'createdAt'])
         && isValidId(data.subscriberId)
-        && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
+        && (!('subscriberNumber' in data) || (data.subscriberNumber is string && data.subscriberNumber.size() <= 40))
+        && data.meterNumber is string && data.meterNumber.size() <= 40
         && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
         && isValidId(data.readingId)
         && data.amountPaidYer is number && data.amountPaidYer > 0
@@ -330,7 +347,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['stationId', 'subscriberId', 'meterNumber', 'subscriberName', 'collectorCode', 'collectorName', 'alertType', 'editedReading', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'noPhotoReason', 'hasLocalPhoto', 'message', 'severity', 'resolved', 'resolvedByCode', 'createdAt'])
         && isValidId(data.stationId)
         && isValidId(data.subscriberId)
-        && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
+        && data.meterNumber is string && data.meterNumber.size() <= 40
         && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
         && (!('collectorCode' in data) || (data.collectorCode is string && data.collectorCode.size() <= 60))
         && data.collectorName is string && data.collectorName.size() >= 1 && data.collectorName.size() <= 120
@@ -372,6 +389,118 @@ service cloud.firestore {
         && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
+    function isActiveAccountantForStation(stationId, accountantId) {
+      return isValidId(accountantId)
+        && exists(/databases/$(database)/documents/stations/$(stationId)/accountants/$(accountantId))
+        && get(/databases/$(database)/documents/stations/$(stationId)/accountants/$(accountantId)).data.active == true
+        && get(/databases/$(database)/documents/stations/$(stationId)/accountants/$(accountantId)).data.stationId == stationId;
+    }
+
+    function isValidAccountantProfile(data) {
+      return data.keys().hasAll(['id', 'stationId', 'name', 'phone', 'active', 'createdAt'])
+        && data.keys().hasOnly(['id', 'stationId', 'stationName', 'name', 'phone', 'active', 'createdBy', 'managerCode', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.stationId)
+        && (!('stationName' in data) || (data.stationName is string && data.stationName.size() <= 120))
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 25
+        && data.active is bool
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 120))
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
+        && data.createdAt is string && data.createdAt.size() <= 60
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
+    }
+
+    function isValidAccountantLoginIndex(data) {
+      return data.keys().hasAll(['stationId', 'accountantId', 'name', 'phone', 'salt', 'passwordVerifier', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['stationId', 'stationName', 'accountantId', 'name', 'phone', 'salt', 'passwordVerifier', 'active', 'managerCode', 'updatedAt'])
+        && isValidId(data.stationId)
+        && (!('stationName' in data) || (data.stationName is string && data.stationName.size() <= 120))
+        && isValidId(data.accountantId)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 25
+        && data.salt is string && data.salt.size() >= 8 && data.salt.size() <= 128
+        && data.passwordVerifier is string && data.passwordVerifier.size() >= 32 && data.passwordVerifier.size() <= 128
+        && data.active is bool
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
+        && data.updatedAt is string && data.updatedAt.size() <= 60;
+    }
+
+    function isValidStationPayment(data) {
+      return data.keys().hasAll(['id', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'amountPaidYer', 'method', 'transactionRef', 'recordedByRole', 'recordedByName', 'paidAt', 'balanceBeforeYer', 'balanceAfterYer'])
+        && data.keys().hasOnly(['id', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'amountPaidYer', 'method', 'transactionRef', 'notes', 'recordedByRole', 'recordedByName', 'paidAt', 'balanceBeforeYer', 'balanceAfterYer', 'creditAddedYer', 'isReversal', 'reversedPaymentId', 'isTest', 'accountantId', 'managerCode', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.stationId)
+        && isValidId(data.subscriberId)
+        && data.subscriberNumber is string && data.subscriberNumber.size() >= 1 && data.subscriberNumber.size() <= 40
+        && data.meterNumber is string && data.meterNumber.size() <= 40
+        && data.subscriberName is string && data.subscriberName.size() >= 1 && data.subscriberName.size() <= 120
+        && data.amountPaidYer is number
+        && data.method in ['cash', 'jeeb', 'floosak', 'jawali', 'one_cash', 'hawala']
+        && data.transactionRef is string && data.transactionRef.size() <= 120
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && data.recordedByRole in ['accountant', 'collector', 'manager']
+        && data.recordedByName is string && data.recordedByName.size() >= 1 && data.recordedByName.size() <= 120
+        && data.paidAt is string && data.paidAt.size() <= 60
+        && data.balanceBeforeYer is number
+        && data.balanceAfterYer is number
+        && (!('creditAddedYer' in data) || data.creditAddedYer is number)
+        && (!('isReversal' in data) || data.isReversal is bool)
+        && (!('reversedPaymentId' in data) || (data.reversedPaymentId is string && data.reversedPaymentId.size() <= 128))
+        && (!('isTest' in data) || data.isTest is bool)
+        && (!('accountantId' in data) || isValidId(data.accountantId))
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60));
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll(['id', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'entryType', 'date', 'description', 'debitYer', 'creditYer', 'balanceAfterYer', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['id', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'entryType', 'date', 'description', 'debitYer', 'creditYer', 'balanceAfterYer', 'creditBalanceAfterYer', 'refId', 'method', 'transactionRef', 'createdBy', 'createdAt', 'isTest', 'accountantId', 'managerCode'])
+        && isValidId(data.id)
+        && isValidId(data.stationId)
+        && isValidId(data.subscriberId)
+        && data.subscriberNumber is string && data.subscriberNumber.size() >= 1 && data.subscriberNumber.size() <= 40
+        && data.meterNumber is string && data.meterNumber.size() <= 40
+        && data.subscriberName is string && data.subscriberName.size() >= 1 && data.subscriberName.size() <= 120
+        && data.entryType in ['invoice', 'payment', 'reversal', 'opening_balance']
+        && data.date is string && data.date.size() <= 60
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.debitYer is number && data.debitYer >= 0
+        && data.creditYer is number && data.creditYer >= 0
+        && data.balanceAfterYer is number
+        && (!('creditBalanceAfterYer' in data) || data.creditBalanceAfterYer is number)
+        && (!('refId' in data) || (data.refId is string && data.refId.size() <= 128))
+        && (!('method' in data) || data.method in ['cash', 'jeeb', 'floosak', 'jawali', 'one_cash', 'hawala'])
+        && (!('transactionRef' in data) || (data.transactionRef is string && data.transactionRef.size() <= 120))
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 120
+        && data.createdAt is string && data.createdAt.size() <= 60
+        && (!('isTest' in data) || data.isTest is bool)
+        && (!('accountantId' in data) || isValidId(data.accountantId))
+        && (!('managerCode' in data) || isValidCode(data.managerCode));
+    }
+
+    function isValidTestSubscriber(data) {
+      return data.keys().hasAll(['id', 'subscriberNumber', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'subscriberNumber', 'meterNumber', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'creditBalanceYer', 'zoneStreet', 'sequenceOrder', 'needsMeterNumberCompletion', 'needsMeterReview', 'lastBillYer', 'managerCode', 'accountantId', 'updatedAt'])
+        && isValidId(data.id)
+        && data.subscriberNumber is string && data.subscriberNumber.matches('^90(0[1-9]|1[0-9]|20)$')
+        && data.meterNumber is string && data.meterNumber.size() <= 40
+        && data.subscriberName is string && data.subscriberName.size() >= 1 && data.subscriberName.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 25))
+        && data.previousReading is number && data.previousReading >= 0
+        && data.currentReading is number && data.currentReading >= 0
+        && data.previousDebtYer is number && data.previousDebtYer >= 0
+        && (!('creditBalanceYer' in data) || (data.creditBalanceYer is number && data.creditBalanceYer >= 0))
+        && data.zoneStreet is string && data.zoneStreet.size() <= 120
+        && data.sequenceOrder is number && data.sequenceOrder >= 0
+        && (!('needsMeterNumberCompletion' in data) || data.needsMeterNumberCompletion is bool)
+        && (!('needsMeterReview' in data) || data.needsMeterReview is bool)
+        && (!('lastBillYer' in data) || data.lastBillYer is number)
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
+        && (!('accountantId' in data) || isValidId(data.accountantId))
+        && data.updatedAt is string && data.updatedAt.size() <= 60;
+    }
+
     match /admins/{uid} {
       allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
       allow list: if false;
@@ -383,9 +512,28 @@ service cloud.firestore {
     match /codes/{code} {
       allow get: if isAdmin() || isValidCode(code);
       allow list: if isAdmin();
-      allow create, update: if isAdmin() && isValidCode(code) && isValidAccessCodeDoc(incoming())
+      allow create: if isValidCode(code) && isValidAccessCodeDoc(incoming())
+        && incoming().code == code
+        && (
+          isAdmin() ||
+          (incoming().role == 'collector' && 'managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId))
+        );
+      allow update: if isAdmin() && isValidCode(code) && isValidAccessCodeDoc(incoming())
         && incoming().code == code;
       allow delete: if isAdmin() && isValidCode(code);
+    }
+
+    // Hashed Accountant phone login lookup (get by SHA-256 phoneHash only; list forbidden)
+    match /accountantLogins/{phoneHash} {
+      allow get: if isValidId(phoneHash);
+      allow list: if false;
+      allow create, update: if isValidId(phoneHash) && isValidAccountantLoginIndex(incoming())
+        && (
+          isAdmin() ||
+          isStationOwner(incoming().stationId) ||
+          ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId))
+        );
+      allow delete: if isAdmin();
     }
 
     // Developer Admin Cloud Vault: ONLY Developer Admin reads and writes
@@ -493,11 +641,13 @@ service cloud.firestore {
         isActiveCodeForStation(existing().licenseCode, stationId)
       );
       allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isValidId(stationId) && isSignedIn() && isValidStation(incoming())
+      allow create: if isValidId(stationId) && isValidStation(incoming())
         && (
           isAdmin() ||
+          ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
           (
-            incoming().ownerUid == request.auth.uid
+            isSignedIn()
+            && incoming().ownerUid == request.auth.uid
             && incoming().licenseStatus == 'active'
             && !('aiPhotoVerificationEnabled' in incoming())
             && !('aiPhotoVerificationSealed' in incoming())
@@ -512,8 +662,8 @@ service cloud.firestore {
         && incoming().licenseCode == existing().licenseCode
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'updatedAt'])) ||
-          ((isSignedIn() && existing().ownerUid == request.auth.uid && existing().licenseStatus == 'active') && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'updatedAt'])) ||
-          (isActiveManagerCodeForStation(existing().licenseCode, stationId) && existing().licenseStatus == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'updatedAt']))
+          ((isSignedIn() && existing().ownerUid == request.auth.uid && existing().licenseStatus == 'active') && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt'])) ||
+          (isActiveManagerCodeForStation(existing().licenseCode, stationId) && existing().licenseStatus == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt']))
         );
       allow delete: if isValidId(stationId) && isAdmin();
 
@@ -566,17 +716,88 @@ service cloud.firestore {
         allow delete: if isValidId(collectorId) && isAdmin();
       }
 
+      match /accountants/{accountantId} {
+        allow get: if isValidId(accountantId) && isValidId(stationId) && isStationActive(stationId);
+        allow list: if isValidId(stationId) && isStationActive(stationId);
+        allow create, update: if isValidId(accountantId) && isValidId(stationId) && isValidAccountantProfile(incoming())
+          && incoming().stationId == stationId
+          && incoming().id == accountantId
+          && (
+            isAdmin() ||
+            (isStationOwner(stationId) && isStationActive(stationId)) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))
+          );
+        allow delete: if isValidId(accountantId) && isAdmin();
+      }
+
       match /subscribers/{subscriberId} {
         allow get: if isValidId(subscriberId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string));
         allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string);
-        allow create: if isValidId(subscriberId) && isStationActive(stationId) && (isAdmin() || isStationOwner(stationId)) && isValidSubscriber(incoming());
-        allow update: if isValidId(subscriberId) && isStationActive(stationId) && isStationStaff(stationId) && isValidSubscriber(incoming())
+        allow create: if isValidId(subscriberId) && isStationActive(stationId) && isValidSubscriber(incoming())
           && (
-            (isAdmin() || isStationOwner(stationId)) && incoming().diff(existing()).affectedKeys().hasOnly(['meterNumber', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'updatedAt']) ||
+            isAdmin() ||
+            isStationOwner(stationId) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))
+          );
+        allow update: if isValidId(subscriberId) && isStationActive(stationId) && isValidSubscriber(incoming())
+          && (
+            ((isAdmin() || isStationOwner(stationId) || ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))) && incoming().diff(existing()).affectedKeys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'managerCode', 'updatedAt'])) ||
+            ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId) && incoming().diff(existing()).affectedKeys().hasOnly(['meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousDebtYer', 'creditBalanceYer', 'accountantId', 'updatedAt'])) ||
             (collectorHasPermission(stationId, 'canRecordReadings') && incoming().diff(existing()).affectedKeys().hasOnly(['previousReading', 'currentReading', 'previousDebtYer', 'updatedAt'])) ||
             (collectorHasPermission(stationId, 'canCollectCash') && incoming().diff(existing()).affectedKeys().hasOnly(['previousDebtYer', 'updatedAt']))
           );
         allow delete: if isValidId(subscriberId) && isAdmin();
+      }
+
+      match /test_subscribers/{testSubId} {
+        allow get, list: if isValidId(stationId) && isStationActive(stationId);
+        allow create, update: if isValidId(testSubId) && isValidId(stationId) && isStationActive(stationId)
+          && isValidTestSubscriber(incoming())
+          && incoming().id == testSubId
+          && (
+            isAdmin() ||
+            isStationOwner(stationId) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId))
+          );
+        allow delete: if isValidId(testSubId) && isValidId(stationId)
+          && (
+            isAdmin() ||
+            isStationOwner(stationId) ||
+            isStationActive(stationId)
+          );
+      }
+
+      match /payments/{paymentId} {
+        allow get, list: if isValidId(stationId) && isStationActive(stationId);
+        allow create: if isValidId(paymentId) && isValidId(stationId) && isStationActive(stationId)
+          && isValidStationPayment(incoming())
+          && incoming().id == paymentId
+          && incoming().stationId == stationId
+          && (
+            isAdmin() ||
+            isStationStaff(stationId) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId))
+          );
+        allow update: if false;
+        allow delete: if isValidId(paymentId) && (isAdmin() || (isStationActive(stationId) && existing().isTest == true));
+      }
+
+      match /ledger/{entryId} {
+        allow get, list: if isValidId(stationId) && isStationActive(stationId);
+        allow create: if isValidId(entryId) && isValidId(stationId) && isStationActive(stationId)
+          && isValidLedgerEntry(incoming())
+          && incoming().id == entryId
+          && incoming().stationId == stationId
+          && (
+            isAdmin() ||
+            isStationStaff(stationId) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId))
+          );
+        allow update: if false;
+        allow delete: if isValidId(entryId) && (isAdmin() || (isStationActive(stationId) && existing().isTest == true));
       }
 
       match /readings/{readingId} {

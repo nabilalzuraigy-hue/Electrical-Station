@@ -91,6 +91,11 @@
         "aiPhotoVerificationEnabled": { "type": "boolean" },
         "aiPhotoVerificationSealed": { "type": "string", "maxLength": 200 },
         "aiPhotoVerificationSealedAt": { "type": "string", "format": "date-time" },
+        "officialModeStarted": { "type": "boolean" },
+        "officialModeStartedAt": { "type": "string", "maxLength": 60 },
+        "foundationalExcelUploaded": { "type": "boolean" },
+        "foundationalExcelUploadedAt": { "type": "string", "maxLength": 60 },
+        "testModeCleared": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["stationName", "kwhPriceYer", "minimumFeeYer", "mainGeneratorKwh", "licenseCode", "licenseStatus", "maxCollectors", "maxSubscribers", "ownerUid", "updatedAt"]
@@ -134,10 +139,15 @@
     },
     "Subscriber": {
       "title": "Subscriber",
-      "description": "Electricity station subscriber meter record.",
+      "description": "Electricity station subscriber meter record keyed by subscriberNumber.",
       "type": "object",
       "properties": {
-        "meterNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "subscriberNumber": { "type": "string", "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
+        "needsMeterNumberCompletion": { "type": "boolean" },
+        "needsMeterReview": { "type": "boolean" },
+        "previousReadingDate": { "type": "string", "maxLength": 40 },
+        "creditBalanceYer": { "type": "number" },
         "subscriberName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "phone": { "type": "string", "minLength": 7, "maxLength": 25 },
         "previousReading": { "type": "number" },
@@ -146,6 +156,8 @@
         "zoneStreet": { "type": "string", "minLength": 1, "maxLength": 120 },
         "sequenceOrder": { "type": "number" },
         "assignedCollectorId": { "type": "string", "maxLength": 128 },
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "accountantId": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["meterNumber", "subscriberName", "phone", "previousReading", "currentReading", "previousDebtYer", "zoneStreet", "sequenceOrder", "updatedAt"]
@@ -156,7 +168,8 @@
       "type": "object",
       "properties": {
         "subscriberId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
-        "meterNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "subscriberNumber": { "type": "string", "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
         "subscriberName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "previousReading": { "type": "number" },
         "currentReading": { "type": "number" },
@@ -188,7 +201,8 @@
       "type": "object",
       "properties": {
         "subscriberId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
-        "meterNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "subscriberNumber": { "type": "string", "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
         "subscriberName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "readingId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "amountPaidYer": { "type": "number" },
@@ -231,7 +245,7 @@
       "properties": {
         "stationId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "subscriberId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
-        "meterNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
         "subscriberName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "collectorCode": { "type": "string", "maxLength": 60 },
         "collectorName": { "type": "string", "minLength": 1, "maxLength": 120 },
@@ -279,6 +293,125 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["collectorCode", "collectorName", "lat", "lng", "updatedAt"]
+    },
+    "AccountantProfile": {
+      "title": "AccountantProfile",
+      "description": "Station accountant account locked strictly to one station.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "stationId": { "type": "string", "maxLength": 128 },
+        "stationName": { "type": "string", "maxLength": 120 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "stationId", "name", "phone", "active", "createdAt"]
+    },
+    "AccountantLoginIndex": {
+      "title": "AccountantLoginIndex",
+      "description": "Hashed phone-to-accountant login verification index (no list permission).",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string", "maxLength": 128 },
+        "stationName": { "type": "string", "maxLength": 120 },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 25 },
+        "salt": { "type": "string", "maxLength": 128 },
+        "passwordVerifier": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["stationId", "accountantId", "name", "phone", "salt", "passwordVerifier", "active", "updatedAt"]
+    },
+    "StationPayment": {
+      "title": "StationPayment",
+      "description": "Manual payment or collector receipt synced across station ledger and accountant.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "stationId": { "type": "string", "maxLength": 128 },
+        "subscriberId": { "type": "string", "maxLength": 128 },
+        "subscriberNumber": { "type": "string", "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
+        "subscriberName": { "type": "string", "maxLength": 120 },
+        "amountPaidYer": { "type": "number" },
+        "method": { "type": "string", "enum": ["cash", "jeeb", "floosak", "jawali", "one_cash", "hawala"] },
+        "transactionRef": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "recordedByRole": { "type": "string", "enum": ["accountant", "collector", "manager"] },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "paidAt": { "type": "string", "maxLength": 60 },
+        "balanceBeforeYer": { "type": "number" },
+        "balanceAfterYer": { "type": "number" },
+        "creditAddedYer": { "type": "number" },
+        "isReversal": { "type": "boolean" },
+        "reversedPaymentId": { "type": "string", "maxLength": 128 },
+        "isTest": { "type": "boolean" },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "stationId", "subscriberId", "subscriberNumber", "meterNumber", "subscriberName", "amountPaidYer", "method", "transactionRef", "recordedByRole", "recordedByName", "paidAt", "balanceBeforeYer", "balanceAfterYer"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Double-entry subscriber debit/credit ledger item keyed by subscriberNumber.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "stationId": { "type": "string", "maxLength": 128 },
+        "subscriberId": { "type": "string", "maxLength": 128 },
+        "subscriberNumber": { "type": "string", "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
+        "subscriberName": { "type": "string", "maxLength": 120 },
+        "entryType": { "type": "string", "enum": ["invoice", "payment", "reversal", "opening_balance"] },
+        "date": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 300 },
+        "debitYer": { "type": "number" },
+        "creditYer": { "type": "number" },
+        "balanceAfterYer": { "type": "number" },
+        "creditBalanceAfterYer": { "type": "number" },
+        "refId": { "type": "string", "maxLength": 128 },
+        "method": { "type": "string", "enum": ["cash", "jeeb", "floosak", "jawali", "one_cash", "hawala"] },
+        "transactionRef": { "type": "string", "maxLength": 120 },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "isTest": { "type": "boolean" },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "managerCode": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "stationId", "subscriberId", "subscriberNumber", "meterNumber", "subscriberName", "entryType", "date", "description", "debitYer", "creditYer", "balanceAfterYer", "createdBy", "createdAt"]
+    },
+    "TestSubscriber": {
+      "title": "TestSubscriber",
+      "description": "Isolated test-mode subscriber record strictly within 9001-9020.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "subscriberNumber": { "type": "string", "maxLength": 10 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
+        "subscriberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 25 },
+        "previousReading": { "type": "number" },
+        "currentReading": { "type": "number" },
+        "previousDebtYer": { "type": "number" },
+        "creditBalanceYer": { "type": "number" },
+        "zoneStreet": { "type": "string", "maxLength": 120 },
+        "sequenceOrder": { "type": "number" },
+        "needsMeterNumberCompletion": { "type": "boolean" },
+        "needsMeterReview": { "type": "boolean" },
+        "lastBillYer": { "type": "number" },
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "subscriberNumber", "meterNumber", "subscriberName", "previousReading", "currentReading", "previousDebtYer", "zoneStreet", "sequenceOrder", "updatedAt"]
     },
     "AdminVaultMeta": {
       "title": "AdminVaultMeta",
@@ -337,6 +470,10 @@
       "schema": { "$ref": "#/entities/AccessCode" },
       "description": "Manager and Collector activation codes created by Developer Admin with active status and pinResetAt tracking."
     },
+    "/accountantLogins/{phoneHash}": {
+      "schema": { "$ref": "#/entities/AccountantLoginIndex" },
+      "description": "Hashed phone lookup for Accountant phone+password login (single-station bound)."
+    },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/StationConfig" },
       "description": "Super Admin role lookup collection."
@@ -369,6 +506,10 @@
       "schema": { "$ref": "#/entities/CollectorProfile" },
       "description": "Collectors and their manager-defined permissions under an isolated station."
     },
+    "/stations/{stationId}/accountants/{accountantId}": {
+      "schema": { "$ref": "#/entities/AccountantProfile" },
+      "description": "Station accountants bound strictly to a single station."
+    },
     "/stations/{stationId}/settings/{settingId}": {
       "schema": { "$ref": "#/entities/StationTariffSettings" },
       "description": "Live station tariff settings edited exclusively by the station manager."
@@ -377,6 +518,10 @@
       "schema": { "$ref": "#/entities/Subscriber" },
       "description": "Subscribers belonging strictly to this station."
     },
+    "/stations/{stationId}/test_subscribers/{testSubId}": {
+      "schema": { "$ref": "#/entities/TestSubscriber" },
+      "description": "Isolated test-mode subscribers strictly within 9001-9020."
+    },
     "/stations/{stationId}/readings/{readingId}": {
       "schema": { "$ref": "#/entities/MeterReading" },
       "description": "Field meter readings belonging strictly to this station."
@@ -384,6 +529,14 @@
     "/stations/{stationId}/receipts/{receiptId}": {
       "schema": { "$ref": "#/entities/PaymentReceipt" },
       "description": "Payment receipts belonging strictly to this station."
+    },
+    "/stations/{stationId}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/StationPayment" },
+      "description": "Manual payments and synced receipts belonging strictly to this station."
+    },
+    "/stations/{stationId}/ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Debit/credit subscriber ledger entries keyed by subscriberNumber."
     },
     "/stations/{stationId}/alerts/{alertId}": {
       "schema": { "$ref": "#/entities/ManagerAlert" },

@@ -1,0 +1,1198 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Banknote,
+  BookOpen,
+  CheckCircle2,
+  Download,
+  Printer,
+  RotateCcw,
+  Search,
+  Users,
+  Wallet,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  buildUnifiedSubscriberLedger,
+  computeDailyReconciliation,
+  createReversingPaymentEntry,
+  exportDailyReconciliationExcel,
+  exportSubscriberLedgerExcel,
+  fetchStationAccountingInitial,
+  getSubscriberNumber,
+  matchesSubscriberSearch,
+  recordManualPayment,
+  sortSubscribersByRule0,
+  subscribeAccountingRealtime,
+  updateSubscriberMeterOnly,
+  withComputedMeterFlags,
+} from '../lib/accountant';
+import {
+  loadLocalTestModeBundle,
+  saveLocalTestModeBundle,
+  subscribeTestSubscribersRealtime,
+} from '../lib/testMode';
+import { formatCompactYer, formatYer } from '../lib/formatters';
+import {
+  PAYMENT_METHOD_LABELS,
+  type AccountantProfile,
+  type LedgerEntry,
+  type PaymentMethod,
+  type StationPaymentRecord,
+  type Subscriber,
+  type TestSubscriberRecord,
+} from '../types/station';
+import type { StationLocalState } from '../lib/offlineDb';
+
+type AccountantTab = 'subscribers_payments' | 'ledger_statements';
+type SubFilterMode =
+  | 'all'
+  | 'has_debt'
+  | 'has_credit'
+  | 'needs_meter'
+  | 'duplicate_meter';
+
+const ALL_PAYMENT_METHODS: PaymentMethod[] = [
+  'cash',
+  'jeeb',
+  'floosak',
+  'jawali',
+  'one_cash',
+  'hawala',
+];
+
+interface AccountantPanelProps {
+  state: StationLocalState;
+  staffToken: string;
+  accountant: AccountantProfile;
+  onUpdateState: (next: StationLocalState) => void;
+  isOnline?: boolean;
+}
+
+export const AccountantPanel: React.FC<AccountantPanelProps> = ({
+  state,
+  staffToken,
+  accountant,
+  onUpdateState,
+  isOnline = true,
+}) => {
+  const [activeTab, setActiveTab] = useState<AccountantTab>('subscribers_payments');
+  const [selectedDate, setSelectedDate] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10),
+  );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [zoneFilter, setZoneFilter] = useState<string>('all');
+  const [subFilter, setSubFilter] = useState<SubFilterMode>('all');
+  const [useTestLedger, setUseTestLedger] = useState<boolean>(false);
+
+  const [payments, setPayments] = useState<StationPaymentRecord[]>([]);
+  const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+  const [testSubscribers, setTestSubscribers] = useState<TestSubscriberRecord[]>([]);
+  const [feedback, setFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  // Payment entry modal state
+  const [payingSubscriber, setPayingSubscriber] = useState<
+    Subscriber | TestSubscriberRecord | null
+  >(null);
+  const [payAmount, setPayAmount] = useState('');
+  const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
+  const [payRef, setPayRef] = useState('');
+  const [payNotes, setPayNotes] = useState('');
+  const [submittingPayment, setSubmittingPayment] = useState(false);
+
+  // Meter replacement modal state (Rule 0: changes meterNumber ONLY)
+  const [editingMeterSub, setEditingMeterSub] = useState<Subscriber | null>(null);
+  const [newMeterDraft, setNewMeterDraft] = useState('');
+  const [savingMeter, setSavingMeter] = useState(false);
+
+  // Ledger Tab state
+  const [selectedLedgerSubId, setSelectedLedgerSubId] = useState<string>('');
+  const [ledgerMethodFilter, setLedgerMethodFilter] = useState<'all' | PaymentMethod>('all');
+  const [reversingPayment, setReversingPayment] =
+    useState<StationPaymentRecord | null>(null);
+  const [reversalReason, setReversalReason] = useState('');
+  const [submittingReversal, setSubmittingReversal] = useState(false);
+
+  const officialStarted = Boolean(state.station.officialModeStarted);
+
+  useEffect(() => {
+    if (officialStarted && useTestLedger) {
+      setUseTestLedger(false);
+    }
+  }, [officialStarted, useTestLedger]);
+
+  // Initial load + realtime listeners
+  useEffect(() => {
+    let active = true;
+    void fetchStationAccountingInitial(state.station.stationId).then((res) => {
+      if (!active) return;
+      setPayments(res.payments);
+      setLedgerEntries(res.ledger);
+    });
+    void loadLocalTestModeBundle(state.station.stationId).then((b) => {
+      if (!active) return;
+      setTestSubscribers(b.subscribers);
+    });
+
+    const unsubAcc = subscribeAccountingRealtime({
+      stationId: state.station.stationId,
+      onPayments: (next) => {
+        if (active) setPayments(next);
+      },
+      onLedger: (next) => {
+        if (active) setLedgerEntries(next);
+      },
+    });
+    const unsubTest = subscribeTestSubscribersRealtime(
+      state.station.stationId,
+      (next) => {
+        if (active) setTestSubscribers(next);
+      },
+    );
+
+    return () => {
+      active = false;
+      unsubAcc();
+      unsubTest();
+    };
+  }, [state.station.stationId]);
+
+  const computedSubscribers = useMemo(
+    () => sortSubscribersByRule0(withComputedMeterFlags(state.subscribers)),
+    [state.subscribers],
+  );
+
+  const activeSubscribersSource = useMemo<(Subscriber | TestSubscriberRecord)[]>(() => {
+    if (useTestLedger && !officialStarted) {
+      return sortSubscribersByRule0(testSubscribers);
+    }
+    return computedSubscribers;
+  }, [useTestLedger, officialStarted, testSubscribers, computedSubscribers]);
+
+  const zones = useMemo(() => {
+    const set = new Set<string>();
+    activeSubscribersSource.forEach((s) => {
+      if (s.zoneStreet) set.add(s.zoneStreet);
+    });
+    return Array.from(set);
+  }, [activeSubscribersSource]);
+
+  const filteredSubscribers = useMemo(() => {
+    return activeSubscribersSource.filter((sub) => {
+      if (zoneFilter !== 'all' && sub.zoneStreet !== zoneFilter) return false;
+      if (subFilter === 'has_debt' && !(sub.previousDebtYer > 0)) return false;
+      if (subFilter === 'has_credit' && !((sub.creditBalanceYer ?? 0) > 0)) return false;
+      if (subFilter === 'needs_meter' && !sub.needsMeterNumberCompletion) return false;
+      if (subFilter === 'duplicate_meter' && !sub.needsMeterReview) return false;
+      return matchesSubscriberSearch(sub, searchQuery);
+    });
+  }, [activeSubscribersSource, zoneFilter, subFilter, searchQuery]);
+
+  const dailySummary = useMemo(
+    () =>
+      computeDailyReconciliation({
+        targetDate: selectedDate,
+        receipts: state.receipts,
+        payments,
+        isTestMode: useTestLedger && !officialStarted,
+      }),
+    [selectedDate, state.receipts, payments, useTestLedger, officialStarted],
+  );
+
+  const selectedLedgerSubscriber = useMemo(() => {
+    if (activeSubscribersSource.length === 0) return null;
+    return (
+      activeSubscribersSource.find((s) => s.id === selectedLedgerSubId) ??
+      activeSubscribersSource[0]
+    );
+  }, [activeSubscribersSource, selectedLedgerSubId]);
+
+  const selectedSubscriberLedger = useMemo(() => {
+    if (!selectedLedgerSubscriber) return [];
+    const subNum = getSubscriberNumber(selectedLedgerSubscriber);
+    const list = buildUnifiedSubscriberLedger({
+      subscriberNumber: subNum,
+      subscriberId: selectedLedgerSubscriber.id,
+      ledgerEntries,
+      readings: state.readings,
+      receipts: state.receipts,
+      isTest: useTestLedger && !officialStarted,
+    });
+    if (ledgerMethodFilter === 'all') return list;
+    return list.filter((e) => e.method === ledgerMethodFilter);
+  }, [
+    selectedLedgerSubscriber,
+    ledgerEntries,
+    state.readings,
+    state.receipts,
+    useTestLedger,
+    officialStarted,
+    ledgerMethodFilter,
+  ]);
+
+  const todayPaymentsList = useMemo(
+    () =>
+      payments.filter(
+        (p) =>
+          Boolean(p.isTest) === Boolean(useTestLedger && !officialStarted) &&
+          p.paidAt.startsWith(selectedDate) &&
+          (ledgerMethodFilter === 'all' || p.method === ledgerMethodFilter),
+      ),
+    [payments, useTestLedger, officialStarted, selectedDate, ledgerMethodFilter],
+  );
+
+  const handleOpenPayModal = (sub: Subscriber | TestSubscriberRecord) => {
+    setPayingSubscriber(sub);
+    setPayAmount(sub.previousDebtYer > 0 ? String(sub.previousDebtYer) : '');
+    setPayMethod('cash');
+    setPayRef('');
+    setPayNotes('');
+    setFeedback(null);
+  };
+
+  const handleSubmitManualPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payingSubscriber) return;
+    setSubmittingPayment(true);
+    setFeedback(null);
+    const isTest = Boolean(useTestLedger && !officialStarted);
+
+    try {
+      const result = await recordManualPayment({
+        stationId: state.station.stationId,
+        subscriber: payingSubscriber,
+        amountPaidYer: Number(payAmount),
+        method: payMethod,
+        transactionRef: payRef,
+        notes: payNotes,
+        recordedByRole: 'accountant',
+        recordedByName: accountant.name,
+        accountantId: accountant.id,
+        staffToken,
+        isTest,
+        existingPayments: payments,
+        existingLedger: ledgerEntries,
+      });
+
+      setPayments((prev) => [result.payment, ...prev]);
+      setLedgerEntries((prev) => [result.ledgerEntry, ...prev]);
+
+      if (isTest) {
+        const nextTest = testSubscribers.map((s) =>
+          s.id === payingSubscriber.id
+            ? {
+                ...s,
+                previousDebtYer: result.updatedDebtYer,
+                creditBalanceYer: result.updatedCreditBalanceYer,
+                updatedAt: result.payment.paidAt,
+              }
+            : s,
+        );
+        setTestSubscribers(nextTest);
+        await saveLocalTestModeBundle(state.station.stationId, {
+          subscribers: nextTest,
+          payments: [result.payment, ...payments],
+          ledger: [result.ledgerEntry, ...ledgerEntries],
+        });
+      } else {
+        const nextSubs = state.subscribers.map((s) =>
+          s.id === payingSubscriber.id
+            ? {
+                ...s,
+                previousDebtYer: result.updatedDebtYer,
+                creditBalanceYer: result.updatedCreditBalanceYer,
+                updatedAt: result.payment.paidAt,
+              }
+            : s,
+        );
+        onUpdateState({ ...state, subscribers: nextSubs });
+      }
+
+      setPayingSubscriber(null);
+      setFeedback({
+        kind: 'ok',
+        text: `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تسجيل السداد.',
+      });
+    } finally {
+      setSubmittingPayment(false);
+    }
+  };
+
+  const handleSaveMeterReplacement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMeterSub) return;
+    setSavingMeter(true);
+    setFeedback(null);
+    try {
+      const nextSubs = await updateSubscriberMeterOnly({
+        stationId: state.station.stationId,
+        subscriber: editingMeterSub,
+        newMeterNumber: newMeterDraft,
+        allSubscribers: state.subscribers,
+        accountantId: accountant.id,
+        staffToken,
+      });
+      onUpdateState({ ...state, subscribers: nextSubs });
+      setEditingMeterSub(null);
+      setFeedback({
+        kind: 'ok',
+        text: `تم تحديث رقم العداد للمشترك رقم ${getSubscriberNumber(editingMeterSub)} مع بقاء المتأخرات كما هي.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تحديث رقم العداد.',
+      });
+    } finally {
+      setSavingMeter(false);
+    }
+  };
+
+  const handleConfirmReversal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reversingPayment) return;
+    const targetSub = activeSubscribersSource.find(
+      (s) =>
+        s.id === reversingPayment.subscriberId ||
+        getSubscriberNumber(s) === reversingPayment.subscriberNumber,
+    );
+    if (!targetSub) {
+      setFeedback({ kind: 'err', text: 'لم يتم العثور على سجل المشترك لعكس القيد.' });
+      return;
+    }
+    setSubmittingReversal(true);
+    setFeedback(null);
+    try {
+      const res = await createReversingPaymentEntry({
+        stationId: state.station.stationId,
+        originalPayment: reversingPayment,
+        subscriber: targetSub,
+        reason: reversalReason || 'قيد عكسي لتصحيح عملية سداد',
+        recordedByRole: 'accountant',
+        recordedByName: accountant.name,
+        accountantId: accountant.id,
+        staffToken,
+        existingPayments: payments,
+        existingLedger: ledgerEntries,
+      });
+      setPayments((prev) => [res.reversalPayment, ...prev]);
+      setLedgerEntries((prev) => [res.ledgerEntry, ...prev]);
+
+      if (reversingPayment.isTest) {
+        const nextTest = testSubscribers.map((s) =>
+          s.id === targetSub.id
+            ? {
+                ...s,
+                previousDebtYer: res.updatedDebtYer,
+                creditBalanceYer: res.updatedCreditBalanceYer,
+              }
+            : s,
+        );
+        setTestSubscribers(nextTest);
+      } else {
+        const nextSubs = state.subscribers.map((s) =>
+          s.id === targetSub.id
+            ? {
+                ...s,
+                previousDebtYer: res.updatedDebtYer,
+                creditBalanceYer: res.updatedCreditBalanceYer,
+              }
+            : s,
+        );
+        onUpdateState({ ...state, subscribers: nextSubs });
+      }
+      setReversingPayment(null);
+      setReversalReason('');
+      setFeedback({
+        kind: 'ok',
+        text: `تم إنشاء قيد عكسي للسند ${reversingPayment.id} دون حذف السجل المحاسبي.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تنفيذ القيد العكسي.',
+      });
+    } finally {
+      setSubmittingReversal(false);
+    }
+  };
+
+  return (
+    <div dir="rtl" className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-4">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 flex items-center gap-2.5">
+            <span>لوحة المحاسب · {state.station.stationName}</span>
+            {useTestLedger && !officialStarted && (
+              <span className="px-2.5 py-0.5 text-xs font-extrabold rounded bg-amber-100 text-amber-900 border border-amber-300">
+                وضع التجربة (9001–9020)
+              </span>
+            )}
+          </h1>
+          <p className="text-xs text-slate-600 mt-1">
+            المحاسب: <strong>{accountant.name}</strong> ({accountant.phone}) · الربط المرجعي: رقم المشترك
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span
+            aria-label={isOnline ? 'synced' : 'offline'}
+            className={`w-2.5 h-2.5 rounded-full ${
+              isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+            }`}
+          />
+          {!officialStarted && (
+            <button
+              type="button"
+              onClick={() => setUseTestLedger((v) => !v)}
+              className={`px-3 py-2 text-xs font-bold rounded-lg border cursor-pointer ${
+                useTestLedger
+                  ? 'bg-amber-600 border-amber-700 text-white'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {useTestLedger ? 'عرض الدفتر الحقيقي' : 'عرض سجل التجربة (9001–9020)'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Daily Reconciliation Summary Bar (Above Tabs) */}
+      <section className="rounded-2xl bg-gradient-to-br from-[#062738] via-[#083545] to-[#0F766E] text-white p-4 sm:p-5 shadow-lg space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm sm:text-base font-extrabold">
+            <Wallet className="w-5 h-5 text-emerald-300 shrink-0" />
+            <span>مطابقة تحصيل اليوم</span>
+            <input
+              type="date"
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="mr-2 px-2.5 py-1 text-xs font-mono-nums font-bold rounded-lg bg-white/15 border border-white/25 text-white focus:outline-none"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2 print:hidden">
+            <button
+              type="button"
+              onClick={() =>
+                exportDailyReconciliationExcel({
+                  stationName: state.station.stationName,
+                  summary: dailySummary,
+                  payments,
+                  receipts: state.receipts,
+                  isTest: useTestLedger && !officialStarted,
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-white text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+            >
+              <Download className="w-4 h-4 text-teal-700" />
+              طباعة كشف اليوم (Excel)
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-emerald-500 hover:bg-emerald-600 text-slate-950 rounded-lg cursor-pointer"
+            >
+              <Printer className="w-4 h-4" />
+              طباعة PDF
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-xl bg-white/10 border border-white/15 p-3">
+            <div className="text-[11px] text-emerald-100/80">محصلون اليوم (نقد ميداني)</div>
+            <div className="text-lg sm:text-xl font-extrabold font-mono-nums mt-1">
+              {formatCompactYer(dailySummary.collectorCashTodayYer)}
+            </div>
+          </div>
+          <div className="rounded-xl bg-white/10 border border-white/15 p-3">
+            <div className="text-[11px] text-emerald-100/80">محاسب نقد اليوم</div>
+            <div className="text-lg sm:text-xl font-extrabold font-mono-nums mt-1">
+              {formatCompactYer(dailySummary.accountantCashTodayYer)}
+            </div>
+          </div>
+          <div className="rounded-xl bg-white/10 border border-white/15 p-3">
+            <div className="text-[11px] text-emerald-100/80">محافظ اليوم وحوالات (5 قنوات)</div>
+            <div className="text-lg sm:text-xl font-extrabold font-mono-nums mt-1">
+              {formatCompactYer(dailySummary.walletsTodayYer)}
+            </div>
+          </div>
+          <div className="rounded-xl bg-emerald-400/20 border border-emerald-300/40 p-3">
+            <div className="text-[11px] text-emerald-100 font-bold">الإجمالي الكلي لليوم</div>
+            <div className="text-lg sm:text-2xl font-extrabold text-emerald-200 font-mono-nums mt-1">
+              {formatCompactYer(dailySummary.totalTodayYer)}
+            </div>
+          </div>
+        </div>
+
+        {/* 6 Payment Methods Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+          {ALL_PAYMENT_METHODS.map((m) => (
+            <div
+              key={m}
+              className="rounded-lg bg-white/10 border border-white/10 px-2.5 py-1.5 flex items-center justify-between gap-2"
+            >
+              <span className="text-emerald-100/85 truncate">{PAYMENT_METHOD_LABELS[m]}</span>
+              <span className="font-mono-nums font-bold text-white shrink-0">
+                {formatCompactYer(dailySummary.byMethod[m] ?? 0)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {feedback && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs sm:text-sm font-bold ${
+            feedback.kind === 'ok'
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+              : 'bg-rose-50 border-rose-300 text-rose-900'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            {feedback.kind === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            {feedback.text}
+          </span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-xs opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Strictly 2 Tabs ONLY */}
+      <nav className="grid grid-cols-2 gap-3 max-w-2xl print:hidden">
+        <button
+          type="button"
+          onClick={() => setActiveTab('subscribers_payments')}
+          className={`min-h-[54px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border text-xs sm:text-sm font-extrabold cursor-pointer transition-colors ${
+            activeTab === 'subscribers_payments'
+              ? 'bg-[#0F766E] border-[#0F766E] text-white shadow-sm'
+              : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+          }`}
+        >
+          <Users className="w-4 h-4 shrink-0" />
+          <span>المشتركون + تسجيل المدفوعات يدوياً</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('ledger_statements')}
+          className={`min-h-[54px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border text-xs sm:text-sm font-extrabold cursor-pointer transition-colors ${
+            activeTab === 'ledger_statements'
+              ? 'bg-[#0F766E] border-[#0F766E] text-white shadow-sm'
+              : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+          }`}
+        >
+          <BookOpen className="w-4 h-4 shrink-0" />
+          <span>الحسابات / كشف حساب</span>
+        </button>
+      </nav>
+
+      {/* TAB 1: Subscribers + Manual Payment Recording */}
+      {activeTab === 'subscribers_payments' && (
+        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                دليل المشتركين وتسجيل السداد اليدوي ({filteredSubscribers.length})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                التسديد اليدوي متاح في أي وقت وبأي مبلغ جزئي أو كلي · الفائض يُرحّل كرصيد دائن تلقائياً
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="بحث برقم المشترك، العداد، الاسم أو الهاتف..."
+                  className="w-64 sm:w-72 min-h-[42px] pr-9 pl-3 py-1.5 text-xs sm:text-sm font-bold border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                />
+              </div>
+
+              <select
+                value={zoneFilter}
+                onChange={(e) => setZoneFilter(e.target.value)}
+                className="min-h-[42px] px-3 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">كل الحارات</option>
+                {zones.map((z) => (
+                  <option key={z} value={z}>
+                    {z}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={subFilter}
+                onChange={(e) => setSubFilter(e.target.value as SubFilterMode)}
+                className="min-h-[42px] px-3 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="all">كل المشتركين</option>
+                <option value="has_debt">عليهم متأخرات</option>
+                <option value="has_credit">لديهم رصيد دائن</option>
+                <option value="needs_meter">يحتاج إكمال رقم العداد</option>
+                <option value="duplicate_meter">عداد مكرر (يحتاج مراجعة)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-right">
+              <thead className="bg-slate-50 text-slate-700 text-xs border-b border-slate-200">
+                <tr>
+                  <th className="py-3 px-3 font-bold">رقم المشترك</th>
+                  <th className="py-3 px-3 font-bold">رقم العداد</th>
+                  <th className="py-3 px-3 font-bold">اسم المشترك والهاتف</th>
+                  <th className="py-3 px-3 font-bold">الحارة / الترتيب</th>
+                  <th className="py-3 px-3 font-bold">القراءة (س/ح)</th>
+                  <th className="py-3 px-3 font-bold">المتأخرات</th>
+                  <th className="py-3 px-3 font-bold">رصيد دائن</th>
+                  <th className="py-3 px-3 font-bold text-center print:hidden">إجراءات</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredSubscribers.slice(0, 300).map((sub) => {
+                  const subNum = getSubscriberNumber(sub);
+                  const meterEmpty = !sub.meterNumber?.trim();
+                  return (
+                    <tr key={sub.id} className="hover:bg-slate-50/80">
+                      <td className="py-3 px-3 font-mono-nums font-extrabold text-teal-800">
+                        #{subNum}
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums">
+                        {meterEmpty ? (
+                          <span className="inline-block px-2 py-0.5 text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 rounded">
+                            يحتاج إكمال رقم العداد
+                          </span>
+                        ) : (
+                          <div className="flex flex-col gap-1">
+                            <span className="font-bold text-slate-900">{sub.meterNumber}</span>
+                            {sub.needsMeterReview && (
+                              <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-300 rounded w-fit">
+                                يحتاج مراجعة (مكرر)
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="font-bold text-slate-900">{sub.subscriberName}</div>
+                        <div className="text-xs text-slate-500 font-mono-nums">
+                          {sub.phone || '—'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-xs text-slate-700">
+                        <div>{sub.zoneStreet}</div>
+                        <div className="text-slate-400 font-mono-nums">ترتيب {sub.sequenceOrder}</div>
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums text-xs">
+                        {sub.previousReading} ← <strong>{sub.currentReading}</strong>
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums font-extrabold text-rose-700">
+                        {formatYer(sub.previousDebtYer)}
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums font-bold text-emerald-700">
+                        {formatYer(sub.creditBalanceYer ?? 0)}
+                      </td>
+                      <td className="py-3 px-3 print:hidden">
+                        <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPayModal(sub)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            <Banknote className="w-3.5 h-3.5" />
+                            تسجيل سداد
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedLedgerSubId(sub.id);
+                              setActiveTab('ledger_statements');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            الدفتر
+                          </button>
+                          {!useTestLedger && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMeterSub(sub as Subscriber);
+                                setNewMeterDraft(sub.meterNumber || '');
+                              }}
+                              title="تغيير / إكمال رقم العداد فقط"
+                              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              <Wrench className="w-3.5 h-3.5" />
+                              العداد
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredSubscribers.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="py-10 text-center text-xs text-slate-500">
+                      لا توجد نتائج مطابقة للبحث.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* TAB 2: Ledger / Account Statements + Reversing Entries */}
+      {activeTab === 'ledger_statements' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Subscriber Account Statement (Keyed by subscriberNumber) */}
+          <section className="xl:col-span-8 bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                  كشف حساب المشترك (الدفتر المحاسبي)
+                </h2>
+                {selectedLedgerSubscriber && (
+                  <p className="text-xs text-slate-600">
+                    مشترك #{getSubscriberNumber(selectedLedgerSubscriber)} ·{' '}
+                    <strong>{selectedLedgerSubscriber.subscriberName}</strong> · عداد:{' '}
+                    <span className="font-mono-nums">
+                      {selectedLedgerSubscriber.meterNumber || 'بدون عداد'}
+                    </span>{' '}
+                    · المتبقي:{' '}
+                    <strong className="text-rose-700 font-mono-nums">
+                      {formatYer(selectedLedgerSubscriber.previousDebtYer)}
+                    </strong>
+                    {(selectedLedgerSubscriber.creditBalanceYer ?? 0) > 0 && (
+                      <span className="mr-2 text-emerald-700 font-bold">
+                        · رصيد دائن:{' '}
+                        {formatYer(selectedLedgerSubscriber.creditBalanceYer ?? 0)}
+                      </span>
+                    )}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 print:hidden">
+                <select
+                  value={selectedLedgerSubscriber?.id ?? ''}
+                  onChange={(e) => setSelectedLedgerSubId(e.target.value)}
+                  className="min-h-[40px] max-w-[230px] px-3 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                >
+                  {activeSubscribersSource.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      #{getSubscriberNumber(s)} — {s.subscriberName}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={ledgerMethodFilter}
+                  onChange={(e) =>
+                    setLedgerMethodFilter(e.target.value as 'all' | PaymentMethod)
+                  }
+                  className="min-h-[40px] px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="all">كل الوسائل</option>
+                  {ALL_PAYMENT_METHODS.map((m) => (
+                    <option key={m} value={m}>
+                      {PAYMENT_METHOD_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+
+                {selectedLedgerSubscriber && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      exportSubscriberLedgerExcel({
+                        stationName: state.station.stationName,
+                        subscriberNumber: getSubscriberNumber(selectedLedgerSubscriber),
+                        subscriberName: selectedLedgerSubscriber.subscriberName,
+                        entries: selectedSubscriberLedger,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-lg cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    تصدير كشف الحساب
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs sm:text-sm text-right">
+                <thead className="bg-slate-50 text-slate-700 text-xs border-b border-slate-200">
+                  <tr>
+                    <th className="py-3 px-3 font-bold">التاريخ</th>
+                    <th className="py-3 px-3 font-bold">الوصف</th>
+                    <th className="py-3 px-3 font-bold">مدين</th>
+                    <th className="py-3 px-3 font-bold">دائن</th>
+                    <th className="py-3 px-3 font-bold">الرصيد بعد</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {selectedSubscriberLedger.map((entry) => (
+                    <tr key={entry.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-3 font-mono-nums text-xs text-slate-600 whitespace-nowrap">
+                        {new Date(entry.date).toLocaleString('ar-YE')}
+                      </td>
+                      <td className="py-3 px-3 text-slate-900 font-medium">
+                        <div>{entry.description}</div>
+                        <div className="text-[11px] text-slate-500">
+                          بواسطة: {entry.createdBy}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums font-bold text-rose-700">
+                        {entry.debitYer > 0 ? formatYer(entry.debitYer) : '—'}
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums font-bold text-emerald-700">
+                        {entry.creditYer > 0 ? formatYer(entry.creditYer) : '—'}
+                      </td>
+                      <td className="py-3 px-3 font-mono-nums font-extrabold text-slate-900">
+                        <div>{formatYer(entry.balanceAfterYer)}</div>
+                        {(entry.creditBalanceAfterYer ?? 0) > 0 && (
+                          <div className="text-[11px] text-emerald-700 font-semibold">
+                            رصيد دائن: {formatYer(entry.creditBalanceAfterYer ?? 0)}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {selectedSubscriberLedger.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="py-10 text-center text-xs text-slate-500">
+                        لا توجد قيود محاسبية مسجلة لهذا المشترك بعد.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Daily Recorded Payments Log + Reversing Entry (No Delete in Production) */}
+          <section className="xl:col-span-4 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div>
+              <h3 className="text-base font-extrabold text-slate-900">
+                سندات المحاسب ليوم {selectedDate} ({todayPaymentsList.length})
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                ممنوع الحذف في الوضع الرسمي — التصحيح يتم عبر القيد العكسي فقط
+              </p>
+            </div>
+
+            <div className="space-y-2.5 max-h-[520px] overflow-y-auto">
+              {todayPaymentsList.map((p) => {
+                const alreadyReversed = payments.some(
+                  (x) => x.isReversal && x.reversedPaymentId === p.id,
+                );
+                return (
+                  <div
+                    key={p.id}
+                    className={`rounded-xl border p-3 text-xs space-y-1.5 ${
+                      p.isReversal
+                        ? 'bg-amber-50/80 border-amber-300'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-slate-900">
+                        #{p.subscriberNumber} · {p.subscriberName}
+                      </span>
+                      <span
+                        className={`font-mono-nums font-extrabold ${
+                          p.isReversal ? 'text-amber-800' : 'text-emerald-700'
+                        }`}
+                      >
+                        {p.amountPaidYer < 0
+                          ? `-${formatYer(Math.abs(p.amountPaidYer))}`
+                          : formatYer(p.amountPaidYer)}
+                      </span>
+                    </div>
+                    <div className="text-slate-600 flex flex-wrap gap-2">
+                      <span>{PAYMENT_METHOD_LABELS[p.method]}</span>
+                      {p.transactionRef && (
+                        <span className="font-mono-nums">· مرجع: {p.transactionRef}</span>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-[11px] text-slate-500 font-mono-nums">
+                        {new Date(p.paidAt).toLocaleTimeString('ar-YE')}
+                      </span>
+                      {!p.isReversal && !alreadyReversed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReversingPayment(p);
+                            setReversalReason('');
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 rounded cursor-pointer print:hidden"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          قيد عكسي
+                        </button>
+                      )}
+                      {alreadyReversed && (
+                        <span className="text-[11px] font-bold text-amber-800">
+                          تم عكس القيد
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {todayPaymentsList.length === 0 && (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  لا توجد مدفوعات يدوية مسجلة في هذا اليوم.
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Manual Payment Entry Modal */}
+      {payingSubscriber && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => setPayingSubscriber(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  تسجيل سداد يدوي
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  مشترك #{getSubscriberNumber(payingSubscriber)} ·{' '}
+                  {payingSubscriber.subscriberName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPayingSubscriber(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitManualPayment} className="space-y-3.5">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs">
+                <span className="text-slate-600 font-bold">المتأخرات الحالية:</span>
+                <span className="font-mono-nums font-extrabold text-rose-700 text-sm">
+                  {formatYer(payingSubscriber.previousDebtYer)}
+                </span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  المبلغ المدفوع (ر.ي) — يقبل السداد الجزئي في أي وقت
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step="any"
+                  required
+                  value={payAmount}
+                  onChange={(e) => setPayAmount(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 text-base font-extrabold font-mono-nums border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  طريقة السداد (6 وسائل معتمدة)
+                </label>
+                <select
+                  value={payMethod}
+                  onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
+                  className="w-full min-h-[44px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl bg-white"
+                >
+                  {ALL_PAYMENT_METHODS.map((m) => (
+                    <option key={m} value={m}>
+                      {PAYMENT_METHOD_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {payMethod !== 'cash' && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    رقم العملية / السند (إلزامي لغير النقد)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    dir="ltr"
+                    value={payRef}
+                    onChange={(e) => setPayRef(e.target.value)}
+                    placeholder="مثال: TXN-984512"
+                    className="w-full min-h-[44px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  ملاحظة اختيارية
+                </label>
+                <input
+                  type="text"
+                  value={payNotes}
+                  onChange={(e) => setPayNotes(e.target.value)}
+                  placeholder="مثال: سداد جزئي / تحصيل مكتب"
+                  className="w-full min-h-[40px] px-3 py-2 text-xs font-medium border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="submit"
+                  disabled={submittingPayment}
+                  className="flex-1 min-h-[44px] py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-extrabold rounded-xl cursor-pointer"
+                >
+                  {submittingPayment ? 'جاري الحفظ...' : 'تأكيد وحفظ السداد'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPayingSubscriber(null)}
+                  className="min-h-[44px] px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-sm font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Meter Replacement Modal (Rule 0: Meter Number Only) */}
+      {editingMeterSub && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => setEditingMeterSub(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-extrabold text-slate-900">
+              تغيير / إكمال رقم العداد للمشترك #{getSubscriberNumber(editingMeterSub)}
+            </h3>
+            <p className="text-xs text-slate-600">
+              المشترك: <strong>{editingMeterSub.subscriberName}</strong> · تبقى المتأخرات (
+              {formatYer(editingMeterSub.previousDebtYer)}) ورقم المشترك كما هما.
+            </p>
+            <form onSubmit={handleSaveMeterReplacement} className="space-y-3">
+              <input
+                type="text"
+                dir="ltr"
+                value={newMeterDraft}
+                onChange={(e) => setNewMeterDraft(e.target.value)}
+                placeholder="أدخل رقم العداد الجديد (أو اتركه فارغاً)"
+                className="w-full min-h-[44px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={savingMeter}
+                  className="flex-1 min-h-[42px] bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+                >
+                  {savingMeter ? 'جاري التحديث...' : 'حفظ رقم العداد'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingMeterSub(null)}
+                  className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reversing Entry Modal */}
+      {reversingPayment && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => setReversingPayment(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-extrabold text-slate-900">
+              إنشاء قيد عكسي للسند ({formatYer(reversingPayment.amountPaidYer)})
+            </h3>
+            <p className="text-xs text-slate-600">
+              للمشترك #{reversingPayment.subscriberNumber} ({reversingPayment.subscriberName}).
+              يتم عكس المبلغ بقيد محاسبي معاكس دون حذف السند الأصلي.
+            </p>
+            <form onSubmit={handleConfirmReversal} className="space-y-3">
+              <input
+                type="text"
+                required
+                value={reversalReason}
+                onChange={(e) => setReversalReason(e.target.value)}
+                placeholder="سبب القيد العكسي (مثال: إدخال مبلغ خاطئ)"
+                className="w-full min-h-[42px] px-3 py-2 text-xs font-bold border border-slate-300 rounded-xl"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={submittingReversal}
+                  className="flex-1 min-h-[42px] bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+                >
+                  {submittingReversal ? 'جاري التنفيذ...' : 'اعتماد القيد العكسي'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReversingPayment(null)}
+                  className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

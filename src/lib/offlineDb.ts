@@ -6,12 +6,15 @@ import {
   loadAdminStoreFromFirestore,
   loadStaffVaultFromFirestore,
   loadStationCloudActivityFromFirestore,
+  loadStationDocFromFirestore,
+  loadStationSubscribersFromFirestore,
   loadStationTariffSettingsFromFirestore,
   loadSubscriberPortalFromFirestore,
   mergeCloudActivityIntoAdminBackup,
   resolveManagerAlertInFirestore,
   saveAccessCodeToFirestore,
   saveCollectorAlertTextToFirestore,
+  saveCollectorCodeByManagerToFirestore,
   saveCollectorLocationToFirestore,
   saveCollectorPermissionDocToFirestore,
   saveCollectorReadingTextToFirestore,
@@ -55,6 +58,7 @@ import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
   type AccessCodeRecord,
+  type AccountantProfile,
   type CollectorLocationRecord,
   type CollectorPermissions,
   type CollectorProfile,
@@ -968,9 +972,66 @@ export function mergeRealtimeActivityIntoState(
     alerts?: ManagerAlert[];
     collectorLocations?: CollectorLocationRecord[];
     collectors?: CollectorProfile[];
+    subscribers?: Subscriber[];
+    station?: StationConfig;
   },
 ): StationLocalState {
-  const mergedPartial = mergeCloudActivityIntoState(local, {
+  let nextStation = local.station;
+  if (activity.station && activity.station.stationId === local.station.stationId) {
+    nextStation = {
+      ...local.station,
+      ...activity.station,
+      officialModeStarted: Boolean(
+        local.station.officialModeStarted || activity.station.officialModeStarted,
+      ),
+      officialModeStartedAt:
+        activity.station.officialModeStartedAt || local.station.officialModeStartedAt,
+      foundationalExcelUploaded: Boolean(
+        local.station.foundationalExcelUploaded ||
+          activity.station.foundationalExcelUploaded,
+      ),
+      foundationalExcelUploadedAt:
+        activity.station.foundationalExcelUploadedAt ||
+        local.station.foundationalExcelUploadedAt,
+      testModeCleared: Boolean(
+        local.station.testModeCleared || activity.station.testModeCleared,
+      ),
+    };
+  }
+
+  let baseSubscribers = local.subscribers;
+  if (activity.subscribers && activity.subscribers.length > 0) {
+    const subMap = new Map<string, Subscriber>();
+    local.subscribers.forEach((s) => subMap.set(s.id, s));
+    activity.subscribers.forEach((inc) => {
+      const existing = subMap.get(inc.id);
+      if (!existing) {
+        subMap.set(inc.id, inc);
+      } else if (existing.syncStatus === 'pending') {
+        subMap.set(inc.id, mergeSubscriberRecords(inc, existing));
+      } else {
+        const incNewer =
+          !existing.updatedAt ||
+          !inc.updatedAt ||
+          String(inc.updatedAt).localeCompare(String(existing.updatedAt)) >= 0;
+        subMap.set(
+          inc.id,
+          incNewer
+            ? { ...mergeSubscriberRecords(existing, inc), meterNumber: inc.meterNumber, needsMeterNumberCompletion: inc.needsMeterNumberCompletion, needsMeterReview: inc.needsMeterReview, previousDebtYer: inc.previousDebtYer, creditBalanceYer: inc.creditBalanceYer }
+            : mergeSubscriberRecords(inc, existing),
+        );
+      }
+    });
+    baseSubscribers = Array.from(subMap.values());
+  }
+
+  const baseState: StationLocalState = {
+    ...local,
+    station: nextStation,
+    subscribers: baseSubscribers,
+  };
+
+  const mergedPartial = mergeCloudActivityIntoState(baseState, {
     readings: activity.readings ?? local.readings,
     receipts: activity.receipts ?? local.receipts,
     alerts: activity.alerts ?? (local.alerts ?? []),
@@ -1413,17 +1474,38 @@ export async function refreshStationState(
   const local = await loadStationLocalState(stationId);
 
   if (staffToken.startsWith('cloud_')) {
+    if (staffToken.startsWith('cloud_acc_')) {
+      const [stationDoc, fsSubs, activity] = await Promise.all([
+        loadStationDocFromFirestore(stationId).catch(() => null),
+        loadStationSubscribersFromFirestore(stationId).catch(() => []),
+        loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+      ]);
+      const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
+      if (freshestLocal) {
+        let next = mergeRealtimeActivityIntoState(freshestLocal, {
+          ...(stationDoc ? { station: stationDoc } : {}),
+          ...(fsSubs.length > 0 ? { subscribers: fsSubs } : {}),
+          ...(activity ?? {}),
+        });
+        await saveStationLocalState(next);
+        return next;
+      }
+      throw new StaticHostingNoBackendError();
+    }
+
     const code = normalizeActivationCode(staffToken.slice('cloud_'.length));
-    const [staffVault, activity] = await Promise.all([
+    const [staffVault, activity, fsSubs, fsStation] = await Promise.all([
       code ? loadStaffVaultFromFirestore(code) : Promise.resolve(null),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+      loadStationSubscribersFromFirestore(stationId).catch(() => []),
+      loadStationDocFromFirestore(stationId).catch(() => null),
     ]);
 
     if (staffVault) {
       let cloudState = mapServerState({
-        station: staffVault.station,
+        station: fsStation ?? staffVault.station,
         collectors: staffVault.collectors,
-        subscribers: staffVault.subscribers,
+        subscribers: fsSubs.length > 0 ? fsSubs : staffVault.subscribers,
         readings: staffVault.readings,
         receipts: staffVault.receipts,
         alerts: staffVault.alerts,
@@ -1441,9 +1523,11 @@ export async function refreshStationState(
 
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     if (freshestLocal) {
-      const mergedLocal = activity
-        ? mergeCloudActivityIntoState(freshestLocal, activity)
-        : freshestLocal;
+      const mergedLocal = mergeRealtimeActivityIntoState(freshestLocal, {
+        ...(fsStation ? { station: fsStation } : {}),
+        ...(fsSubs.length > 0 ? { subscribers: fsSubs } : {}),
+        ...(activity ?? {}),
+      });
       await saveStationLocalState(mergedLocal);
       return mergedLocal;
     }
@@ -1528,7 +1612,7 @@ export async function refreshStationState(
 export async function saveStationTariffInCloud(
   staffToken: string,
   station: StationConfig,
-  role: 'manager' | 'collector' | 'admin' = 'manager',
+  role: 'manager' | 'collector' | 'admin' | 'accountant' = 'manager',
   updatedBy = 'manager',
 ): Promise<{ ok: boolean }> {
   if (role !== 'manager') {
@@ -1752,6 +1836,186 @@ export async function updateCollectorInCloud(params: {
     }
   }
   await fsPromise;
+}
+
+function generateLocalCollectorCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const block = () =>
+    Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+  return `COL-${block()}-${block()}`;
+}
+
+export async function issueCollectorCodeByManager(params: {
+  staffToken: string;
+  station: StationConfig;
+  name: string;
+  phone: string;
+  assignedZones: string[];
+  managerCode?: string;
+}): Promise<CollectorProfile> {
+  const cleanName = params.name.trim();
+  if (cleanName.length < 2) {
+    throw new Error('يرجى إدخال اسم المحصّل.');
+  }
+  const derivedManagerCode = normalizeActivationCode(
+    params.managerCode ||
+      params.station.licenseCode ||
+      (params.staffToken.startsWith('cloud_')
+        ? params.staffToken.slice('cloud_'.length)
+        : ''),
+  );
+  const nowIso = new Date().toISOString();
+  const preset = applyCollectorPermissionMode('full');
+
+  let codeRec: AccessCodeRecord = {
+    code: generateLocalCollectorCode(),
+    role: 'collector',
+    stationId: params.station.stationId,
+    stationName: params.station.stationName,
+    name: cleanName,
+    phone: params.phone.trim(),
+    assignedZones: params.assignedZones,
+    permissions: preset.permissions,
+    permissionMode: 'full',
+    active: true,
+    createdBy: `manager:${derivedManagerCode || 'station'}`,
+    pinResetAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    try {
+      const res = await apiRequest<{ codeRecord: AccessCodeRecord }>(
+        `/api/stations/${encodeURIComponent(params.station.stationId)}/collectors/issue`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: cleanName,
+            phone: params.phone.trim(),
+            assignedZones: params.assignedZones,
+          }),
+        },
+        params.staffToken,
+      );
+      if (res.codeRecord) {
+        codeRec = res.codeRecord;
+      }
+    } catch (err) {
+      if (!(err instanceof StaticHostingNoBackendError)) {
+        throw err;
+      }
+    }
+  }
+
+  if (derivedManagerCode) {
+    await saveCollectorCodeByManagerToFirestore({
+      codeRec,
+      managerCode: derivedManagerCode,
+    });
+  }
+
+  return {
+    id: codeRec.code,
+    code: codeRec.code,
+    name: codeRec.name,
+    email: '',
+    phone: codeRec.phone,
+    assignedZones: codeRec.assignedZones,
+    permissions: codeRec.permissions,
+    permissionMode: 'full',
+    active: true,
+    inviteCode: codeRec.code,
+    createdAt: codeRec.createdAt,
+    updatedAt: codeRec.updatedAt,
+  };
+}
+
+export async function loadAccountantStationState(
+  accountant: AccountantProfile,
+  token: string,
+): Promise<StationLocalState> {
+  const stationId = accountant.stationId;
+  const fallbackStation: StationConfig = {
+    stationId,
+    stationName: accountant.stationName || 'المحطة',
+    kwhPriceYer: 450,
+    minimumFeeYer: 1000,
+    mainGeneratorKwh: 0,
+    licenseCode: '',
+    licenseStatus: 'active',
+    maxCollectors: 25,
+    maxSubscribers: 10000,
+    ownerUid: 'developer_admin',
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (token && !token.startsWith('cloud_acc_')) {
+    try {
+      const [res, activity, fsSubs, fsStation] = await Promise.all([
+        apiRequest<{
+          station: StationConfig;
+          collectors?: AccessCodeRecord[];
+          subscribers?: Subscriber[];
+          readings?: MeterReading[];
+          receipts?: PaymentReceipt[];
+          alerts?: ManagerAlert[];
+          expenses?: DieselExpenseEntry[];
+          collectorLocations?: CollectorLocationRecord[];
+        }>(`/api/stations/${encodeURIComponent(stationId)}/state`, {}, token),
+        loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+        loadStationSubscribersFromFirestore(stationId).catch(() => []),
+        loadStationDocFromFirestore(stationId).catch(() => null),
+      ]);
+      let cloudState = mapServerState({
+        ...res,
+        station: fsStation ?? res.station,
+        subscribers:
+          fsSubs.length > (res.subscribers?.length ?? 0)
+            ? fsSubs
+            : res.subscribers,
+      });
+      if (activity) {
+        cloudState = mergeCloudActivityIntoState(cloudState, activity);
+      }
+      const local = await loadStationLocalState(stationId);
+      const merged = mergeLocalPendingWithCloud(local, cloudState);
+      await saveStationLocalState(merged);
+      return merged;
+    } catch (err) {
+      if (!(err instanceof StaticHostingNoBackendError)) {
+        throw err;
+      }
+    }
+  }
+
+  const [stationDoc, tariffDoc, fsSubs, activity, local] = await Promise.all([
+    loadStationDocFromFirestore(stationId).catch(() => null),
+    loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
+    loadStationSubscribersFromFirestore(stationId).catch(() => []),
+    loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+    loadStationLocalState(stationId).catch(() => null),
+  ]);
+
+  let cloudState = mapServerState({
+    station: stationDoc ?? local?.station ?? fallbackStation,
+    collectors: [],
+    subscribers: fsSubs.length > 0 ? fsSubs : local?.subscribers ?? [],
+    readings: activity?.readings ?? local?.readings ?? [],
+    receipts: activity?.receipts ?? local?.receipts ?? [],
+    alerts: activity?.alerts ?? local?.alerts ?? [],
+    expenses: local?.expenses ?? [],
+    collectorLocations: activity?.collectorLocations ?? local?.collectorLocations ?? [],
+  });
+  if (tariffDoc) {
+    cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
+  }
+  if (activity) {
+    cloudState = mergeCloudActivityIntoState(cloudState, activity);
+  }
+  const merged = mergeLocalPendingWithCloud(local, cloudState);
+  await saveStationLocalState(merged);
+  return merged;
 }
 
 export function computeSubscriber3MonthAvgKwh(
@@ -2030,7 +2294,7 @@ export async function resolveManagerAlert(params: {
 export async function syncStationPendingBatches(params: {
   state: StationLocalState;
   staffToken: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   onProgress?: (progress: SyncProgress) => void;
 }): Promise<{
   updatedState: StationLocalState;
@@ -2665,10 +2929,11 @@ export function clearSilentSyncRetryTimer(): void {
 export async function runSilentQueueSync(params: {
   stationId: string;
   staffToken: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   updatedBy?: string;
   onStateSynced?: (updatedState: StationLocalState) => void;
 }): Promise<void> {
+  if (params.role === 'accountant') return;
   if (_queueSyncing || getRealtimeSyncActiveLock()) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     scheduleSilentQueueRetry(params);
@@ -2717,7 +2982,7 @@ export async function runSilentQueueSync(params: {
 export function scheduleSilentQueueRetry(params: {
   stationId: string;
   staffToken: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   updatedBy?: string;
   onStateSynced?: (updatedState: StationLocalState) => void;
 }): void {

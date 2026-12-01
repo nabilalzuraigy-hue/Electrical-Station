@@ -3,6 +3,7 @@ export type AppRoleTab =
   | 'admin'
   | 'manager'
   | 'collector'
+  | 'accountant'
   | 'subscriber'
   | 'flutter';
 
@@ -106,7 +107,7 @@ export function applyCollectorPermissionMode(mode: CollectorPermissionMode): {
 
 export interface AccessCodeRecord {
   code: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   name: string;
   phone: string;
   stationId: string;
@@ -150,6 +151,11 @@ export interface StationConfig {
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
   aiPhotoVerificationSealedAt?: string;
+  officialModeStarted?: boolean;
+  officialModeStartedAt?: string;
+  foundationalExcelUploaded?: boolean;
+  foundationalExcelUploadedAt?: string;
+  testModeCleared?: boolean;
   subscriberCount?: number;
   readingCount?: number;
   receiptCount?: number;
@@ -255,7 +261,12 @@ export interface ManagerAlert {
 
 export interface Subscriber {
   id: string;
+  subscriberNumber?: string;
   meterNumber: string;
+  needsMeterNumberCompletion?: boolean;
+  needsMeterReview?: boolean;
+  previousReadingDate?: string;
+  creditBalanceYer?: number;
   subscriberName: string;
   phone: string;
   previousReading: number;
@@ -345,4 +356,109 @@ export interface SyncProgress {
   total: number;
   currentBatch: number;
   totalBatches: number;
+}
+
+export type PaymentMethod =
+  | 'cash'
+  | 'jeeb'
+  | 'floosak'
+  | 'jawali'
+  | 'one_cash'
+  | 'hawala';
+
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
+  cash: 'نقد',
+  jeeb: 'محفظة جيب',
+  floosak: 'محفظة فلوسك',
+  jawali: 'محفظة جوالي',
+  one_cash: 'محفظة ون كاش',
+  hawala: 'حوالة مصرفية',
+};
+
+export interface AccountantProfile {
+  id: string;
+  stationId: string;
+  stationName?: string;
+  name: string;
+  phone: string;
+  active: boolean;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface StationPaymentRecord {
+  id: string;
+  stationId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  amountPaidYer: number;
+  method: PaymentMethod;
+  transactionRef: string;
+  notes?: string;
+  collectorCode?: string;
+  recordedByRole: 'accountant' | 'collector' | 'manager';
+  recordedByName: string;
+  paidAt: string;
+  balanceBeforeYer: number;
+  balanceAfterYer: number;
+  creditAddedYer?: number;
+  isReversal?: boolean;
+  reversedPaymentId?: string;
+  isTest?: boolean;
+  syncStatus: SyncStatus;
+}
+
+export interface LedgerEntry {
+  id: string;
+  stationId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  entryType: 'invoice' | 'payment' | 'reversal' | 'opening_balance';
+  date: string;
+  description: string;
+  debitYer: number;
+  creditYer: number;
+  balanceAfterYer: number;
+  creditBalanceAfterYer?: number;
+  refId?: string;
+  method?: PaymentMethod;
+  transactionRef?: string;
+  createdBy: string;
+  createdAt: string;
+  isTest?: boolean;
+  syncStatus: SyncStatus;
+}
+
+export interface TestSubscriberRecord {
+  id: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  phone: string;
+  previousReading: number;
+  currentReading: number;
+  previousDebtYer: number;
+  creditBalanceYer?: number;
+  zoneStreet: string;
+  sequenceOrder: number;
+  needsMeterNumberCompletion?: boolean;
+  needsMeterReview?: boolean;
+  lastBillYer?: number;
+  updatedAt: string;
+  syncStatus: SyncStatus;
+}
+
+export interface DailyReconciliationSummary {
+  date: string;
+  collectorCashTodayYer: number;
+  accountantCashTodayYer: number;
+  walletsTodayYer: number;
+  totalTodayYer: number;
+  byMethod: Record<PaymentMethod, number>;
+  entriesCount: number;
 }

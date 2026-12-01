@@ -5,6 +5,7 @@ import { AdminLicensingPanel } from './components/AdminLicensingPanel';
 import { ActivationGate } from './components/ActivationGate';
 import { ManagerDashboard } from './components/ManagerDashboard';
 import { CollectorApp } from './components/CollectorApp';
+import { AccountantPanel } from './components/AccountantPanel';
 import { SubscriberPortal } from './components/SubscriberPortal';
 import { FlutterCodeExplorer } from './components/FlutterCodeExplorer';
 import { PWAInstallPrompt } from './components/PWAInstallPrompt';
@@ -44,6 +45,7 @@ import {
 } from './lib/offlineDb';
 import type {
   AccessCodeRecord,
+  AccountantProfile,
   AppRoleTab,
   SubscriberLookupResult,
 } from './types/station';
@@ -332,7 +334,13 @@ function StationWorkspace() {
       setAccessRecord(result.access);
       stationStateRef.current = result.state;
       setStationState(result.state);
-      setActiveTab(result.access.role === 'collector' ? 'collector' : 'manager');
+      setActiveTab(
+        result.access.role === 'collector'
+          ? 'collector'
+          : result.access.role === 'accountant'
+            ? 'accountant'
+            : 'manager',
+      );
       return;
     }
     setSubscriberResult(result.result);
@@ -365,6 +373,9 @@ function StationWorkspace() {
         ...(accessRecord?.role === 'collector' && stationState
           ? [{ id: 'collector' as const, label: 'تطبيق المحصّل' }]
           : []),
+        ...(accessRecord?.role === 'accountant' && stationState
+          ? [{ id: 'accountant' as const, label: 'لوحة المحاسب' }]
+          : []),
         ...(subscriberResult
           ? [{ id: 'subscriber' as const, label: 'تفاصيل الفاتورة' }]
           : []),
@@ -379,6 +390,21 @@ function StationWorkspace() {
       ? stationState.collectors.find(
           (c) => c.id === accessRecord.code || c.code === accessRecord.code,
         )
+      : undefined;
+
+  const activeAccountant: AccountantProfile | undefined =
+    accessRecord?.role === 'accountant' && stationState
+      ? {
+          id: accessRecord.code,
+          stationId: accessRecord.stationId,
+          stationName: accessRecord.stationName || stationState.station.stationName,
+          name: accessRecord.name,
+          phone: accessRecord.phone,
+          active: accessRecord.active,
+          createdBy: accessRecord.createdBy,
+          createdAt: accessRecord.createdAt,
+          updatedAt: accessRecord.updatedAt,
+        }
       : undefined;
 
   if (!isLoggedIn && !authInitialized) {
@@ -424,6 +450,8 @@ function StationWorkspace() {
               else if (accessRecord?.role === 'manager') setActiveTab('manager');
               else if (accessRecord?.role === 'collector')
                 setActiveTab('collector');
+              else if (accessRecord?.role === 'accountant')
+                setActiveTab('accountant');
               else if (subscriberResult) setActiveTab('subscriber');
               else setActiveTab('activation');
             }}
@@ -522,6 +550,18 @@ function StationWorkspace() {
             onTriggerSilentSync={triggerSilentQueueSync}
             activeCollector={activeCollector}
             collectorAccess={accessRecord}
+          />
+        ) : activeTab === 'accountant' &&
+          accessRecord?.role === 'accountant' &&
+          activeAccountant &&
+          stationState &&
+          staffToken ? (
+          <AccountantPanel
+            state={stationState}
+            staffToken={staffToken}
+            accountant={activeAccountant}
+            onUpdateState={handleUpdateState}
+            isOnline={isOnline}
           />
         ) : adminToken ? (
           <AdminLicensingPanel

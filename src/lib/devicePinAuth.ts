@@ -12,7 +12,7 @@ const DEV_SESSION_LS_KEY = 'elec_developer_session_v1';
 
 export interface DeviceCodeBinding {
   boundCode: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   stationId: string;
   stationName: string;
   name: string;

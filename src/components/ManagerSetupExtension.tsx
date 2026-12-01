@@ -1,0 +1,879 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileSpreadsheet,
+  FlaskConical,
+  KeyRound,
+  Lock,
+  Plus,
+  Rocket,
+  Trash2,
+  Upload,
+  UserCheck,
+  UserPlus,
+  UserX,
+} from 'lucide-react';
+import {
+  createOrUpdateAccountantInCloud,
+  fetchStationAccountingInitial,
+  toggleAccountantActiveStatus,
+} from '../lib/accountant';
+import {
+  issueCollectorCodeByManager,
+  type StationLocalState,
+} from '../lib/offlineDb';
+import {
+  activateOfficialProductionMode,
+  clearAllTestModeData,
+  downloadFoundationalExcelTemplate,
+  exportStationSubscribersExcelOnly,
+  loadLocalTestModeBundle,
+  parseFoundationalSubscribersExcelFile,
+  recordTestReading,
+  seedSampleTestSubscribers,
+  subscribeTestSubscribersRealtime,
+  TEST_SUBSCRIBER_NUMBERS,
+  uploadFoundationalSubscribersToStation,
+  upsertTestSubscriber,
+} from '../lib/testMode';
+import { formatYer } from '../lib/formatters';
+import type {
+  AccountantProfile,
+  TestSubscriberRecord,
+} from '../types/station';
+
+interface ManagerStaffManagementCardProps {
+  state: StationLocalState;
+  staffToken: string;
+  managerName: string;
+  onUpdateState: (next: StationLocalState) => void;
+}
+
+export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProps> = ({
+  state,
+  staffToken,
+  managerName,
+  onUpdateState,
+}) => {
+  // Add Collector state
+  const [colName, setColName] = useState('');
+  const [colPhone, setColPhone] = useState('');
+  const [colZones, setColZones] = useState('');
+  const [colBusy, setColBusy] = useState(false);
+  const [colError, setColError] = useState<string | null>(null);
+  const [issuedCode, setIssuedCode] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Accountants state
+  const [accountants, setAccountants] = useState<AccountantProfile[]>([]);
+  const [accName, setAccName] = useState('');
+  const [accPhone, setAccPhone] = useState('');
+  const [accPassword, setAccPassword] = useState('');
+  const [accBusy, setAccBusy] = useState(false);
+  const [accError, setAccError] = useState<string | null>(null);
+  const [accSuccess, setAccSuccess] = useState<string | null>(null);
+
+  const managerCode =
+    staffToken.startsWith('cloud_')
+      ? staffToken.slice('cloud_'.length).trim().toUpperCase()
+      : state.station.licenseCode;
+
+  useEffect(() => {
+    let active = true;
+    void fetchStationAccountingInitial(state.station.stationId)
+      .then((res) => {
+        if (active) setAccountants(res.accountants);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [state.station.stationId, staffToken]);
+
+  const handleIssueCollector = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setColError(null);
+    setIssuedCode(null);
+    if (colName.trim().length < 2) {
+      setColError('أدخل اسم المحصّل أولاً.');
+      return;
+    }
+    setColBusy(true);
+    try {
+      const zones = colZones
+        .split(/[،,]/)
+        .map((z) => z.trim())
+        .filter(Boolean);
+      const created = await issueCollectorCodeByManager({
+        staffToken,
+        station: state.station,
+        name: colName.trim(),
+        phone: colPhone.trim(),
+        assignedZones: zones,
+        managerCode,
+      });
+      onUpdateState({
+        ...state,
+        collectors: [
+          ...state.collectors.filter((c) => c.code !== created.code),
+          created,
+        ],
+      });
+      setIssuedCode(created.code ?? created.id);
+      setColName('');
+      setColPhone('');
+      setColZones('');
+    } catch (err) {
+      setColError(err instanceof Error ? err.message : 'تعذر إصدار كود المحصّل.');
+    } finally {
+      setColBusy(false);
+    }
+  };
+
+  const handleCreateAccountant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAccError(null);
+    setAccSuccess(null);
+    setAccBusy(true);
+    try {
+      const created = await createOrUpdateAccountantInCloud({
+        stationId: state.station.stationId,
+        stationName: state.station.stationName,
+        name: accName,
+        phone: accPhone,
+        password: accPassword,
+        createdBy: managerName || 'مدير المحطة',
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setAccountants((prev) => [
+        created,
+        ...prev.filter((a) => a.id !== created.id),
+      ]);
+      setAccSuccess(`تم حفظ حساب المحاسب: ${created.name} (${created.phone})`);
+      setAccName('');
+      setAccPhone('');
+      setAccPassword('');
+    } catch (err) {
+      setAccError(err instanceof Error ? err.message : 'تعذر حفظ حساب المحاسب.');
+    } finally {
+      setAccBusy(false);
+    }
+  };
+
+  const handleToggleAccountant = async (acc: AccountantProfile) => {
+    setAccError(null);
+    setAccBusy(true);
+    try {
+      const updated = await toggleAccountantActiveStatus({
+        stationId: state.station.stationId,
+        accountant: acc,
+        active: !acc.active,
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setAccountants((prev) =>
+        prev.map((a) => (a.id === updated.id ? updated : a)),
+      );
+    } catch (err) {
+      setAccError(err instanceof Error ? err.message : 'تعذر تحديث حالة المحاسب.');
+    } finally {
+      setAccBusy(false);
+    }
+  };
+
+  const handleCopy = async (txt: string) => {
+    try {
+      await navigator.clipboard.writeText(txt);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div className="space-y-4 pt-4 border-t border-slate-200">
+      {/* 1. Manager creates Collectors directly for their station */}
+      <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+          <UserPlus className="w-4 h-4 text-teal-700" />
+          إضافة محصّل وتوليد كود دخول لمحطتك
+        </div>
+        <form onSubmit={handleIssueCollector} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <input
+            type="text"
+            value={colName}
+            onChange={(e) => setColName(e.target.value)}
+            placeholder="اسم المحصّل"
+            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+          />
+          <input
+            type="tel"
+            dir="ltr"
+            value={colPhone}
+            onChange={(e) => setColPhone(e.target.value)}
+            placeholder="77xxxxxxx"
+            className="min-h-[42px] px-3 py-2 text-xs font-bold font-mono-nums bg-white border border-slate-300 rounded-lg"
+          />
+          <input
+            type="text"
+            value={colZones}
+            onChange={(e) => setColZones(e.target.value)}
+            placeholder="الحارات (اتركه فارغاً للكل)"
+            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+          />
+          <div className="sm:col-span-3 flex items-center gap-2">
+            <button
+              type="submit"
+              disabled={colBusy}
+              className="px-4 py-2 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {colBusy ? 'جاري التوليد...' : 'إصدار كود محصّل'}
+            </button>
+          </div>
+        </form>
+        {colError && <p className="text-xs font-bold text-rose-700">{colError}</p>}
+        {issuedCode && (
+          <div className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-xs">
+            <span className="font-bold text-emerald-900">
+              كود المحصّل الجديد:{' '}
+              <span dir="ltr" className="font-mono-nums text-sm mr-1">
+                {issuedCode}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCopy(issuedCode)}
+              className="px-2.5 py-1 bg-white border border-emerald-300 rounded text-emerald-800 font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Copy className="w-3 h-3" />
+              {copiedCode ? 'تم النسخ' : 'نسخ'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 2. Accountant Management (Locked strictly to this 1 station, phone + password) */}
+      <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+        <div>
+          <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-slate-700" />
+            محاسبو المحطة (دخول برقم الهاتف + كلمة المرور)
+          </div>
+          <p className="text-[11px] text-slate-500 mt-0.5">
+            يرتبط المحاسب بهذه المحطة فقط ({state.station.stationName}) ويدخل من صفحة الدخول الرئيسية برقم هاتف يمني (9 أرقام بدون +967) وكلمة مرور.
+          </p>
+        </div>
+
+        <form onSubmit={handleCreateAccountant} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <input
+            type="text"
+            value={accName}
+            onChange={(e) => setAccName(e.target.value)}
+            placeholder="اسم المحاسب"
+            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+          />
+          <input
+            type="tel"
+            dir="ltr"
+            maxLength={9}
+            value={accPhone}
+            onChange={(e) => setAccPhone(e.target.value)}
+            placeholder="77xxxxxxx (9 أرقام)"
+            className="min-h-[42px] px-3 py-2 text-xs font-bold font-mono-nums bg-white border border-slate-300 rounded-lg"
+          />
+          <input
+            type="text"
+            value={accPassword}
+            onChange={(e) => setAccPassword(e.target.value)}
+            placeholder="كلمة مرور (4+ أحرف)"
+            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+          />
+          <div className="sm:col-span-3">
+            <button
+              type="submit"
+              disabled={accBusy}
+              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              {accBusy ? 'جاري الحفظ...' : 'إضافة / تحديث محاسب'}
+            </button>
+          </div>
+        </form>
+
+        {accError && <p className="text-xs font-bold text-rose-700">{accError}</p>}
+        {accSuccess && (
+          <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2">
+            {accSuccess}
+          </p>
+        )}
+
+        {accountants.length > 0 && (
+          <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg">
+            {accountants.map((acc) => (
+              <div
+                key={acc.id}
+                className="px-3 py-2.5 flex items-center justify-between gap-2 text-xs"
+              >
+                <div>
+                  <span className="font-bold text-slate-900">{acc.name}</span>
+                  <span dir="ltr" className="mr-2 font-mono-nums text-slate-500">
+                    {acc.phone}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={accBusy}
+                  onClick={() => void handleToggleAccountant(acc)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                    acc.active
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-rose-50 hover:text-rose-800'
+                      : 'bg-rose-50 text-rose-800 border border-rose-200 hover:bg-emerald-50 hover:text-emerald-800'
+                  }`}
+                >
+                  {acc.active ? (
+                    <>
+                      <UserCheck className="w-3 h-3" />
+                      مفعّل (إيقاف)
+                    </>
+                  ) : (
+                    <>
+                      <UserX className="w-3 h-3" />
+                      موقوف (تفعيل)
+                    </>
+                  )}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface ManagerTestAndFoundationalCardProps {
+  state: StationLocalState;
+  staffToken: string;
+  managerName: string;
+  onUpdateState: (next: StationLocalState) => void;
+}
+
+export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundationalCardProps> = ({
+  state,
+  staffToken,
+  managerName,
+  onUpdateState,
+}) => {
+  const [testSubs, setTestSubs] = useState<TestSubscriberRecord[]>([]);
+  const [selectedTestNum, setSelectedTestNum] = useState<string>('9001');
+  const [testMeter, setTestMeter] = useState('');
+  const [testName, setTestName] = useState('');
+  const [testPhone, setTestPhone] = useState('');
+  const [testZone, setTestZone] = useState('حارة أ (تجربة)');
+  const [testPrevRd, setTestPrevRd] = useState('100');
+  const [testPrevDebt, setTestPrevDebt] = useState('0');
+  const [testNewReadingSub, setTestNewReadingSub] = useState('9001');
+  const [testNewReadingVal, setTestNewReadingVal] = useState('');
+
+  const [busy, setBusy] = useState(false);
+  const [confirmClearTest, setConfirmClearTest] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [excelStats, setExcelStats] = useState<string | null>(null);
+
+  const officialStarted = Boolean(state.station.officialModeStarted);
+  const foundationalUploaded = Boolean(state.station.foundationalExcelUploaded);
+  const managerCode =
+    staffToken.startsWith('cloud_')
+      ? staffToken.slice('cloud_'.length).trim().toUpperCase()
+      : state.station.licenseCode;
+
+  useEffect(() => {
+    if (officialStarted) return;
+    let active = true;
+    void loadLocalTestModeBundle(state.station.stationId).then((b) => {
+      if (active) setTestSubs(b.subscribers);
+    });
+    const unsub = subscribeTestSubscribersRealtime(state.station.stationId, (subs) => {
+      if (active) setTestSubs(subs);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [state.station.stationId, officialStarted]);
+
+  const handleSaveTestSub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusy(true);
+    try {
+      const updated = await upsertTestSubscriber({
+        stationId: state.station.stationId,
+        subscriberNumber: selectedTestNum,
+        meterNumber: testMeter,
+        subscriberName: testName,
+        phone: testPhone,
+        zoneStreet: testZone,
+        previousReading: Number(testPrevRd) || 0,
+        previousDebtYer: Number(testPrevDebt) || 0,
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setTestSubs(updated);
+      setSuccessMsg(`تم حفظ مشترك التجربة رقم ${selectedTestNum}.`);
+      setTestName('');
+      setTestMeter('');
+      setTestPhone('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر حفظ مشترك التجربة.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSeedSamples = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusy(true);
+    try {
+      const updated = await seedSampleTestSubscribers({
+        stationId: state.station.stationId,
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setTestSubs(updated);
+      setSuccessMsg('تم تجهيز 10 مشتركين تجريبيين (9001 إلى 9010) شاملة حالة بدون عداد وحالة عداد مكرر.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر إنشاء بيانات التجربة.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecordTestReading = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusy(true);
+    try {
+      const res = await recordTestReading({
+        station: state.station,
+        subscriberNumber: testNewReadingSub,
+        newReading: Number(testNewReadingVal),
+        recordedByName: managerName || 'مدير المحطة',
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setTestSubs(res.subscribers);
+      setTestNewReadingVal('');
+      setSuccessMsg(
+        `تم إصدار فاتورة التجربة بدون دورة: ${formatYer(res.billYer)} للمشترك ${testNewReadingSub}.`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر تسجيل قراءة التجربة.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearTestData = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusy(true);
+    try {
+      await clearAllTestModeData({
+        stationId: state.station.stationId,
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setTestSubs([]);
+      setConfirmClearTest(false);
+      setSuccessMsg('تم مسح جميع بيانات التجربة (9001–9020) بنجاح. يمكنك الآن بدء التشغيل الرسمي.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر مسح بيانات التجربة.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartOfficialMode = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusy(true);
+    try {
+      const nextStation = await activateOfficialProductionMode({
+        station: state.station,
+        managerCode,
+        staffToken,
+      });
+      onUpdateState({
+        ...state,
+        station: nextStation,
+      });
+      setSuccessMsg('تم بدء التشغيل الرسمي للمحطة. أصبح رفع الإكسل الأساسي (1–8999) متاحاً الآن.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر تفعيل التشغيل الرسمي.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFoundationalExcelChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setExcelStats(null);
+    setBusy(true);
+    try {
+      const parsed = await parseFoundationalSubscribersExcelFile(file);
+      const uploaded = await uploadFoundationalSubscribersToStation({
+        station: state.station,
+        subscribers: parsed.subscribers,
+        managerCode,
+        staffToken,
+      });
+      onUpdateState({
+        ...state,
+        station: uploaded.station,
+        subscribers: uploaded.subscribers,
+      });
+      setExcelStats(
+        `تم رفع ${uploaded.subscribers.length} مشترك بنجاح (${parsed.missingMeterCount} بدون عداد، ${parsed.duplicateMeterCount} عداد مكرر للمراجعة).`,
+      );
+      setSuccessMsg('تم تثبيت الإكسل الأساسي بنجاح وتحول القسم إلى وضع التصدير فقط.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر استيراد ملف الإكسل الأساسي.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="border-b border-slate-200 bg-slate-50/70 p-5 sm:p-6 space-y-5">
+      {errorMsg && (
+        <div className="flex items-start gap-2 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+          <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+      {successMsg && (
+        <div className="flex items-start gap-2 text-xs font-bold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+          <span>{successMsg}</span>
+        </div>
+      )}
+
+      {/* Phase 0.5: Test Mode Setup (Hidden completely once Official Mode starts) */}
+      {!officialStarted && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm sm:text-base font-extrabold text-amber-950 flex items-center gap-2">
+                <FlaskConical className="w-4 h-4 text-amber-700" />
+                وضع التجربة المبدئي (أرقام مقيدة: 9001 – 9020)
+              </h3>
+              <p className="text-xs text-amber-800 mt-0.5">
+                جرّب القراءات والمدفوعات واختبر النظام قبل التشغيل الرسمي. رفع الإكسل الأساسي مقفل حتى تمسح بيانات التجربة وتبدأ التشغيل الرسمي.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSeedSamples()}
+                className="px-3 py-2 bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg cursor-pointer"
+              >
+                إنشاء 10 مشتركين للتجربة (9001–9010)
+              </button>
+              {!confirmClearTest ? (
+                <button
+                  type="button"
+                  disabled={busy || testSubs.length === 0}
+                  onClick={() => setConfirmClearTest(true)}
+                  className="px-3 py-2 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  مسح بيانات التجربة ({testSubs.length})
+                </button>
+              ) : (
+                <div className="inline-flex items-center gap-1.5 bg-white border border-rose-300 rounded-lg px-2 py-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleClearTestData()}
+                    className="px-2.5 py-1 bg-rose-700 text-white text-xs font-bold rounded cursor-pointer"
+                  >
+                    تأكيد المسح
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearTest(false)}
+                    className="px-2 py-1 text-xs font-bold text-slate-600 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={busy || testSubs.length > 0}
+                onClick={() => void handleStartOfficialMode()}
+                className="px-3.5 py-2 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Rocket className="w-3.5 h-3.5" />
+                بدء التشغيل الرسمي
+              </button>
+            </div>
+          </div>
+
+          {/* Add / Edit Single Test Subscriber (Readonly 9001-9020) */}
+          <form onSubmit={handleSaveTestSub} className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+            <div>
+              <label className="block text-[11px] font-bold text-amber-900 mb-1">
+                رقم المشترك (مقيد)
+              </label>
+              <select
+                value={selectedTestNum}
+                onChange={(e) => setSelectedTestNum(e.target.value)}
+                className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-extrabold font-mono-nums bg-white border border-amber-300 rounded-lg"
+              >
+                {TEST_SUBSCRIBER_NUMBERS.map((num) => (
+                  <option key={num} value={num}>
+                    {num}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-amber-900 mb-1">
+                رقم العداد (اختياري)
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                value={testMeter}
+                onChange={(e) => setTestMeter(e.target.value)}
+                placeholder="اختياري"
+                className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-bold bg-white border border-amber-300 rounded-lg"
+              />
+            </div>
+            <div className="col-span-2">
+              <label className="block text-[11px] font-bold text-amber-900 mb-1">
+                اسم مشترك التجربة
+              </label>
+              <input
+                type="text"
+                value={testName}
+                onChange={(e) => setTestName(e.target.value)}
+                placeholder="الاسم"
+                className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-bold bg-white border border-amber-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-amber-900 mb-1">
+                القراءة السابقة
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={testPrevRd}
+                onChange={(e) => setTestPrevRd(e.target.value)}
+                className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-bold font-mono-nums bg-white border border-amber-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-amber-900 mb-1">
+                متأخرات التجربة
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={testPrevDebt}
+                onChange={(e) => setTestPrevDebt(e.target.value)}
+                className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-bold font-mono-nums bg-white border border-amber-300 rounded-lg"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full min-h-[38px] px-3 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg cursor-pointer"
+              >
+                حفظ {selectedTestNum}
+              </button>
+            </div>
+          </form>
+
+          {testSubs.length > 0 && (
+            <div className="bg-white border border-amber-200 rounded-lg p-3 space-y-3">
+              <form onSubmit={handleRecordTestReading} className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold text-slate-800">تسجيل قراءة تجربة (بدون دورة):</span>
+                <select
+                  value={testNewReadingSub}
+                  onChange={(e) => setTestNewReadingSub(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg font-bold"
+                >
+                  {testSubs.map((s) => (
+                    <option key={s.id} value={s.subscriberNumber}>
+                      #{s.subscriberNumber} - {s.subscriberName} (السابقة: {s.previousReading})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  min={0}
+                  value={testNewReadingVal}
+                  onChange={(e) => setTestNewReadingVal(e.target.value)}
+                  placeholder="القراءة الجديدة"
+                  className="w-36 px-2.5 py-1.5 border border-slate-300 rounded-lg font-mono-nums font-bold"
+                />
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="px-3 py-1.5 bg-teal-700 text-white font-bold rounded-lg cursor-pointer"
+                >
+                  اعتماد قراءة التجربة
+                </button>
+              </form>
+
+              <div className="overflow-x-auto max-h-56 overflow-y-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-amber-50 text-amber-900">
+                    <tr>
+                      <th className="py-2 px-3">رقم المشترك</th>
+                      <th className="py-2 px-3">رقم العداد</th>
+                      <th className="py-2 px-3">الاسم</th>
+                      <th className="py-2 px-3">السابقة</th>
+                      <th className="py-2 px-3">المتأخرات</th>
+                      <th className="py-2 px-3">الحالة</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {testSubs.map((ts) => (
+                      <tr key={ts.id}>
+                        <td className="py-1.5 px-3 font-mono-nums font-extrabold text-teal-800">
+                          {ts.subscriberNumber}
+                        </td>
+                        <td className="py-1.5 px-3 font-mono-nums">
+                          {ts.meterNumber || <span className="text-amber-700 font-bold">فارغ</span>}
+                        </td>
+                        <td className="py-1.5 px-3 font-semibold">{ts.subscriberName}</td>
+                        <td className="py-1.5 px-3 font-mono-nums">{ts.previousReading}</td>
+                        <td className="py-1.5 px-3 font-mono-nums font-bold text-rose-700">
+                          {formatYer(ts.previousDebtYer)}
+                        </td>
+                        <td className="py-1.5 px-3">
+                          {ts.needsMeterNumberCompletion && (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
+                              يحتاج إكمال رقم العداد
+                            </span>
+                          )}
+                          {ts.needsMeterReview && (
+                            <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold">
+                              يحتاج مراجعة (عداد مكرر)
+                            </span>
+                          )}
+                          {!ts.needsMeterNumberCompletion && !ts.needsMeterReview && (
+                            <span className="text-emerald-700 font-bold text-[10px]">مكتمل</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Foundational Excel Section (Unlocked after Official Mode starts, Export-only after upload) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h3 className="text-sm sm:text-base font-extrabold text-slate-900 flex items-center gap-2">
+            <FileSpreadsheet className="w-4 h-4 text-teal-700" />
+            كشف التأسيس الأساسي للمشتركين (الأرقام 1 – 8999)
+          </h3>
+          {!officialStarted ? (
+            <p className="text-xs text-slate-500 flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5 text-amber-600" />
+              مقفل حالياً حتى تنتهي من التجربة وتضغط &quot;بدء التشغيل الرسمي&quot;.
+            </p>
+          ) : foundationalUploaded ? (
+            <p className="text-xs text-emerald-700 font-bold">
+              تم تثبيت كشف التأسيس الأساسي بنجاح (الإعادة مقفلة — تصدير فقط).
+            </p>
+          ) : (
+            <p className="text-xs text-slate-600">
+              يرفع لمرة واحدة فقط بعد التشغيل الرسمي. يرفض أرقام التجربة (9001–9020) أو أي تكرار في رقم المشترك، ويقبل أي ترتيب للصفوف.
+            </p>
+          )}
+          {excelStats && (
+            <p className="text-xs font-bold text-teal-800">{excelStats}</p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!foundationalUploaded && (
+            <button
+              type="button"
+              onClick={() => downloadFoundationalExcelTemplate()}
+              className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              تنزيل نموذج التأسيس
+            </button>
+          )}
+
+          {officialStarted && !foundationalUploaded && (
+            <label
+              className={`px-4 py-2 text-xs font-extrabold rounded-lg inline-flex items-center gap-1.5 text-white ${
+                busy
+                  ? 'bg-slate-400 cursor-not-allowed'
+                  : 'bg-teal-700 hover:bg-teal-800 cursor-pointer'
+              }`}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {busy ? 'جاري الرفع والتثبيت...' : 'رفع كشف التأسيس Excel (مرة واحدة)'}
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                disabled={busy}
+                onChange={(e) => void handleFoundationalExcelChange(e)}
+                className="hidden"
+              />
+            </label>
+          )}
+
+          {(foundationalUploaded || state.subscribers.length > 0) && (
+            <button
+              type="button"
+              onClick={() =>
+                exportStationSubscribersExcelOnly(
+                  state.station.stationName,
+                  state.subscribers,
+                )
+              }
+              className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              تصدير كشف المشتركين Excel
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

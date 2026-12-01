@@ -241,6 +241,12 @@ function mapDocToAccessCodeRecord(
             canSendInvoices: rawPerms.canSendInvoices !== false,
             canViewDebts: rawPerms.canViewDebts !== false,
           },
+    ...(raw.permissionMode === 'full' ||
+    raw.permissionMode === 'read_only' ||
+    raw.permissionMode === 'record_no_send' ||
+    raw.permissionMode === 'suspended'
+      ? { permissionMode: raw.permissionMode }
+      : {}),
     pinResetAt:
       typeof raw.pinResetAt === 'string' && raw.pinResetAt
         ? raw.pinResetAt
@@ -280,6 +286,7 @@ export async function saveAccessCodeToFirestore(
             canSendInvoices: codeRec.permissions?.canSendInvoices !== false,
             canViewDebts: codeRec.permissions?.canViewDebts !== false,
           },
+    ...(codeRec.permissionMode ? { permissionMode: codeRec.permissionMode } : {}),
     pinResetAt: codeRec.pinResetAt ?? null,
     createdAt: codeRec.createdAt || new Date().toISOString(),
     updatedAt: codeRec.updatedAt || new Date().toISOString(),
@@ -289,6 +296,72 @@ export async function saveAccessCodeToFirestore(
     await setDoc(doc(db, 'codes', code), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `codes/${code}`);
+  }
+}
+
+export async function saveCollectorCodeByManagerToFirestore(params: {
+  codeRec: AccessCodeRecord;
+  managerCode: string;
+}): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const code = normalizeCodeForHash(params.codeRec.code);
+  const managerCode = normalizeCodeForHash(params.managerCode);
+  const safeStationId = sanitizeVaultDocId(params.codeRec.stationId);
+  if (!code || !managerCode || !safeStationId) return false;
+
+  const mode = resolveCollectorPermissionMode(
+    params.codeRec.active,
+    params.codeRec.permissions,
+    params.codeRec.permissionMode,
+  );
+  const preset = applyCollectorPermissionMode(mode);
+
+  const codePayload: Record<string, unknown> = {
+    code,
+    role: 'collector',
+    stationId: safeStationId,
+    active: preset.active,
+    createdBy: params.codeRec.createdBy || 'manager',
+    name: (params.codeRec.name || 'المحصّل').slice(0, 120),
+    phone: (params.codeRec.phone || '').slice(0, 30),
+    stationName: (params.codeRec.stationName || safeStationId).slice(0, 120),
+    assignedZones: (params.codeRec.assignedZones ?? []).slice(0, 30),
+    permissions: preset.permissions,
+    permissionMode: mode,
+    managerCode,
+    pinResetAt: null,
+    createdAt: params.codeRec.createdAt || new Date().toISOString(),
+    updatedAt: params.codeRec.updatedAt || new Date().toISOString(),
+  };
+
+  const collectorPayload: Record<string, unknown> = {
+    code,
+    name: (params.codeRec.name || 'المحصّل').slice(0, 120),
+    email: '',
+    phone: (params.codeRec.phone || '').slice(0, 25),
+    assignedZones: (params.codeRec.assignedZones ?? []).slice(0, 50),
+    permission: mode,
+    permissions: preset.permissions,
+    active: preset.active,
+    managerCode,
+    createdAt: params.codeRec.createdAt || new Date().toISOString(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await Promise.all([
+      setDoc(doc(db, 'codes', code), codePayload),
+      setDoc(
+        doc(db, 'stations', safeStationId, 'collectors', code),
+        collectorPayload,
+        { merge: true },
+      ),
+    ]);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -722,11 +795,15 @@ export async function loadStaffVaultFromFirestore(
     ]);
 
     if (!vaultSnap.exists()) {
-      // Fallback: if code exists in `codes` collection without staffVault yet
+      // Fallback: if code exists in `codes` collection without staffVault yet (e.g. Manager-issued collector)
       if (!codeDoc) return null;
+      const [stationDoc, fsSubs] = await Promise.all([
+        loadStationDocFromFirestore(codeDoc.stationId).catch(() => null),
+        loadStationSubscribersFromFirestore(codeDoc.stationId).catch(() => []),
+      ]);
       return {
         access: codeDoc,
-        station: {
+        station: stationDoc ?? {
           stationId: codeDoc.stationId,
           stationName: codeDoc.stationName || 'المحطة',
           kwhPriceYer: 450,
@@ -740,7 +817,7 @@ export async function loadStaffVaultFromFirestore(
           updatedAt: codeDoc.updatedAt,
         },
         collectors: codeDoc.role === 'collector' ? [codeDoc] : [],
-        subscribers: [],
+        subscribers: fsSubs,
         readings: [],
         receipts: [],
         alerts: [],
@@ -1721,6 +1798,113 @@ export async function saveCollectorPermissionDocToFirestore(params: {
   }
 }
 
+export function mapSnapshotStationDoc(
+  stationId: string,
+  x: Record<string, unknown>,
+): StationConfig {
+  return {
+    stationId,
+    stationName: String(x.stationName ?? 'المحطة'),
+    kwhPriceYer: Math.max(0, Number(x.kwhPriceYer ?? 450)),
+    minimumFeeYer: Math.max(0, Number(x.minimumFeeYer ?? 1000)),
+    mainGeneratorKwh: Math.max(0, Number(x.mainGeneratorKwh ?? 0)),
+    ...(x.zoneGeneratorKwh && typeof x.zoneGeneratorKwh === 'object'
+      ? { zoneGeneratorKwh: x.zoneGeneratorKwh as Record<string, number> }
+      : {}),
+    licenseCode: String(x.licenseCode ?? ''),
+    licenseStatus: x.licenseStatus === 'suspended' ? 'suspended' : 'active',
+    maxCollectors: Number(x.maxCollectors ?? 25),
+    maxSubscribers: Number(x.maxSubscribers ?? 10000),
+    ownerUid: String(x.ownerUid ?? 'developer_admin'),
+    ...(typeof x.aiPhotoVerificationEnabled === 'boolean'
+      ? { aiPhotoVerificationEnabled: x.aiPhotoVerificationEnabled }
+      : {}),
+    ...(typeof x.officialModeStarted === 'boolean'
+      ? { officialModeStarted: x.officialModeStarted }
+      : {}),
+    ...(typeof x.officialModeStartedAt === 'string'
+      ? { officialModeStartedAt: x.officialModeStartedAt }
+      : {}),
+    ...(typeof x.foundationalExcelUploaded === 'boolean'
+      ? { foundationalExcelUploaded: x.foundationalExcelUploaded }
+      : {}),
+    ...(typeof x.foundationalExcelUploadedAt === 'string'
+      ? { foundationalExcelUploadedAt: x.foundationalExcelUploadedAt }
+      : {}),
+    ...(typeof x.testModeCleared === 'boolean'
+      ? { testModeCleared: x.testModeCleared }
+      : {}),
+    updatedAt: timestampToIso(x.updatedAt),
+  };
+}
+
+export function mapSnapshotSubscriberDoc(
+  docId: string,
+  x: Record<string, unknown>,
+): Subscriber {
+  const subNum =
+    typeof x.subscriberNumber === 'string' && x.subscriberNumber.trim()
+      ? x.subscriberNumber.trim()
+      : docId.replace(/^sub_/, '');
+  return {
+    id: docId,
+    subscriberNumber: subNum,
+    meterNumber: String(x.meterNumber ?? ''),
+    ...(typeof x.needsMeterNumberCompletion === 'boolean'
+      ? { needsMeterNumberCompletion: x.needsMeterNumberCompletion }
+      : {}),
+    ...(typeof x.needsMeterReview === 'boolean'
+      ? { needsMeterReview: x.needsMeterReview }
+      : {}),
+    ...(typeof x.previousReadingDate === 'string'
+      ? { previousReadingDate: x.previousReadingDate }
+      : {}),
+    subscriberName: String(x.subscriberName ?? ''),
+    phone: String(x.phone ?? ''),
+    previousReading: Number(x.previousReading ?? 0),
+    currentReading: Number(x.currentReading ?? x.previousReading ?? 0),
+    previousDebtYer: Number(x.previousDebtYer ?? 0),
+    creditBalanceYer: Number(x.creditBalanceYer ?? 0),
+    zoneStreet: String(x.zoneStreet ?? 'شارع عام'),
+    sequenceOrder: Number(x.sequenceOrder ?? 1),
+    syncStatus: 'synced',
+    updatedAt: timestampToIso(x.updatedAt),
+  };
+}
+
+export async function loadStationDocFromFirestore(
+  stationId: string,
+): Promise<StationConfig | null> {
+  try {
+    const safeStationId = sanitizeVaultDocId(stationId);
+    const snap = await getDoc(doc(db, 'stations', safeStationId));
+    if (!snap.exists()) return null;
+    return mapSnapshotStationDoc(safeStationId, snap.data() as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadStationSubscribersFromFirestore(
+  stationId: string,
+): Promise<Subscriber[]> {
+  try {
+    const safeStationId = sanitizeVaultDocId(stationId);
+    const colRef = collection(db, 'stations', safeStationId, 'subscribers');
+    const snap = await getDocsFromServer(colRef).catch((err) => {
+      if (isOfflineFirestoreError(err)) return getDocs(colRef);
+      throw err;
+    });
+    const list: Subscriber[] = [];
+    snap.forEach((d) =>
+      list.push(mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>)),
+    );
+    return list;
+  } catch {
+    return [];
+  }
+}
+
 // Single lock to prevent overlapping realtime sync processing
 let _isSyncing = false;
 
@@ -1729,7 +1913,7 @@ export function getRealtimeSyncActiveLock(): boolean {
 }
 
 export interface RealtimeSyncSubscriptionParams {
-  role: 'admin' | 'manager' | 'collector';
+  role: 'admin' | 'manager' | 'collector' | 'accountant';
   stationId?: string;
   collectorCode?: string;
   onTariffUpdate?: (tariff: StationTariffSettings) => void;
@@ -1739,6 +1923,8 @@ export interface RealtimeSyncSubscriptionParams {
     alerts?: ManagerAlert[];
     collectorLocations?: CollectorLocationRecord[];
     collectors?: CollectorProfile[];
+    subscribers?: Subscriber[];
+    station?: StationConfig;
   }) => void;
   onCollectorAccessUpdate?: (update: {
     active: boolean;
@@ -1929,6 +2115,44 @@ export function subscribeRoleRealtimeSync(
       ),
     );
   }
+
+  // 6b. Station doc & Subscribers live listeners (syncs official mode flags, manual payments, meter replacements)
+  unsubscribers.push(
+    onSnapshot(
+      doc(db, 'stations', safeStationId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const station = mapSnapshotStationDoc(
+          safeStationId,
+          snap.data() as Record<string, unknown>,
+        );
+        runGuarded(() => {
+          params.onActivityUpdate?.({ station });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'subscribers'),
+      (snap) => {
+        const subscribers: Subscriber[] = [];
+        snap.forEach((d) =>
+          subscribers.push(
+            mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>),
+          ),
+        );
+        if (subscribers.length > 0) {
+          runGuarded(() => {
+            params.onActivityUpdate?.({ subscribers });
+          });
+        }
+      },
+      () => {},
+    ),
+  );
 
   // 7. Collector live permission + suspension listener
   if (params.role === 'collector' && params.collectorCode) {
