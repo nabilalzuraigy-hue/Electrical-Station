@@ -437,6 +437,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
     for (const al of state.alerts ?? []) {
       const zoneName = subZoneMap.get(al.subscriberId) || 'غير محدد';
+      const isNoPhoto = al.alertType === 'manual_no_photo';
       toPersist.push({
         id: `field_${state.station.stationId}_${al.id}`,
         stationId: state.station.stationId,
@@ -447,11 +448,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           al.alertType === 'high_consumption'
             ? `استهلاك ${al.consumptionKwh ?? 0} ك.و.س`
             : `قراءة ${al.editedReading} (السابقة ${al.previousReading})`,
-        message: `${al.subscriberName} · عداد ${al.meterNumber}`,
+        message: isNoPhoto
+          ? `${al.subscriberName} · عداد ${al.meterNumber} · اعتماد يدوي بدون صورة: ${al.noPhotoReason || 'بدون سبب'}`
+          : `${al.subscriberName} · عداد ${al.meterNumber}`,
         createdAt: al.createdAt || nowIso,
         statusLabel:
           al.status === 'pending'
-            ? 'بانتظار الاطلاع'
+            ? isNoPhoto
+              ? 'اعتماد بدون صورة'
+              : 'بانتظار الاطلاع'
             : al.status === 'approved'
               ? 'تم الاطلاع'
               : 'مرفوض',
@@ -1223,9 +1228,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             ) : (
               <div className="space-y-4">
                 {sortedAlerts.map((al) => {
+                  const isHighConsumption = al.alertType === 'high_consumption';
+                  const isManualNoPhoto = al.alertType === 'manual_no_photo';
                   const isYellow =
                     al.severity === 'warning' ||
-                    al.alertType === 'high_consumption';
+                    isHighConsumption ||
+                    isManualNoPhoto;
                   const isAiMismatch = al.alertType === 'photo_mismatch';
                   const isResolved = al.status !== 'pending';
 
@@ -1262,6 +1270,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                               تكبير الصورة
                             </span>
                           </button>
+                        ) : isManualNoPhoto ? (
+                          <div className="w-full sm:w-36 h-24 rounded-lg border border-amber-300 bg-white p-2 flex flex-col items-center justify-center text-center gap-1 text-[11px] font-bold text-amber-900 shrink-0">
+                            <AlertTriangle className="w-4 h-4 text-amber-600" />
+                            <span>اعتماد يدوي بدون صورة</span>
+                          </div>
                         ) : (
                           <div className="w-full sm:w-36 h-24 rounded-lg border border-slate-200 bg-white p-2 flex flex-col items-center justify-center text-center gap-1 text-[11px] text-slate-500 shrink-0">
                             <HardDrive className="w-4 h-4 text-teal-700" />
@@ -1276,7 +1289,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                                 <Sparkles className="w-3.5 h-3.5" />
                                 تنبيه أحمر فوري: عدم مطابقة صورة العداد مع رقم القراءة
                               </span>
-                            ) : isYellow ? (
+                            ) : isManualNoPhoto ? (
+                              <span className="inline-flex items-center gap-1 font-bold text-amber-950">
+                                <AlertTriangle className="w-4 h-4 text-amber-600" />
+                                اعتماد يدوي بدون صورة
+                              </span>
+                            ) : isHighConsumption ? (
                               <span className="inline-flex items-center gap-1 font-bold text-amber-900">
                                 <AlertTriangle className="w-4 h-4 text-amber-600" />
                                 تنبيه أصفر: استهلاك يتجاوز 3 أضعاف المتوسط
@@ -1344,7 +1362,28 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                                 </p>
                               )}
                             </div>
-                          ) : isYellow ? (
+                          ) : isManualNoPhoto ? (
+                            <div className="space-y-1">
+                              <div className="text-xs text-amber-950 font-medium">
+                                السبب: <strong>{al.noPhotoReason || 'غير محدد'}</strong>
+                              </div>
+                              <div className="text-xs text-amber-950 font-mono-nums flex flex-wrap gap-3">
+                                <span>
+                                  القراءة: {al.previousReading} ←{' '}
+                                  <strong>{al.editedReading}</strong>
+                                </span>
+                                {typeof al.consumptionKwh === 'number' && (
+                                  <>
+                                    <span>·</span>
+                                    <span>
+                                      الاستهلاك:{' '}
+                                      <strong>{al.consumptionKwh} ك.و.س</strong>
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          ) : isHighConsumption ? (
                             <div className="text-xs text-amber-950 font-mono-nums flex flex-wrap gap-3">
                               <span>
                                 الاستهلاك الحالي:{' '}
@@ -1739,6 +1778,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                         {latestRd?.isClosedHouseZero && (
                           <div className="text-[11px] font-sans text-sky-800 font-medium">
                             استهلاك صفر - بيت مغلق
+                          </div>
+                        )}
+                        {(latestRd?.manualNoPhoto || latestRd?.readingNote) && (
+                          <div className="text-[11px] font-sans text-amber-800 font-medium">
+                            {latestRd.readingNote ||
+                              `اعتماد يدوي بدون صورة${latestRd.noPhotoReason ? `: ${latestRd.noPhotoReason}` : ''}`}
                           </div>
                         )}
                         {latestRd?.approvalStatus === 'pending_manager' && (

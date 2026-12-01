@@ -1855,7 +1855,10 @@ export async function sendInstantManagerAlert(params: {
     ? {
         ...params.reading,
         photoUrl: '',
-        hasLocalPhoto: Boolean(params.reading.photoUrl || params.reading.hasLocalPhoto),
+        hasLocalPhoto: Boolean(
+          !params.reading.manualNoPhoto &&
+            (params.reading.photoUrl || params.reading.hasLocalPhoto),
+        ),
       }
     : undefined;
 
@@ -2226,7 +2229,7 @@ export async function syncStationPendingBatches(params: {
     const payloadReadings = verifiedBatch.map((r) => ({
       ...r,
       photoUrl: '',
-      hasLocalPhoto: Boolean(r.photoUrl || r.hasLocalPhoto),
+      hasLocalPhoto: Boolean(!r.manualNoPhoto && (r.photoUrl || r.hasLocalPhoto)),
     }));
     const affectedSubs = Array.from(
       new Set(payloadReadings.map((r) => r.subscriberId)),
@@ -2491,7 +2494,10 @@ export async function dispatchReadingToCloudBackground(params: {
   const textOnlyReading: MeterReading = {
     ...params.reading,
     photoUrl: '',
-    hasLocalPhoto: Boolean(params.reading.photoUrl || params.reading.hasLocalPhoto),
+    hasLocalPhoto: Boolean(
+      !params.reading.manualNoPhoto &&
+        (params.reading.photoUrl || params.reading.hasLocalPhoto),
+    ),
   };
 
   let serverSynced = false;

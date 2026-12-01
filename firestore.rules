@@ -262,7 +262,7 @@ service cloud.firestore {
 
     function isValidReading(data) {
       return data.keys().hasAll(['subscriberId', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'consumptionKwh', 'kwhPriceYer', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'photoUrl', 'photoSizeKb', 'collectorUid', 'collectorName', 'recordedAt', 'createdAt'])
-        && data.keys().hasOnly(['subscriberId', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'consumptionKwh', 'kwhPriceYer', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'photoUrl', 'photoSizeKb', 'hasLocalPhoto', 'aiVerificationStatus', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'collectorUid', 'collectorName', 'recordedAt', 'createdAt'])
+        && data.keys().hasOnly(['subscriberId', 'meterNumber', 'subscriberName', 'previousReading', 'currentReading', 'consumptionKwh', 'kwhPriceYer', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'photoUrl', 'photoSizeKb', 'hasLocalPhoto', 'manualNoPhoto', 'noPhotoReason', 'readingNote', 'aiVerificationStatus', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'collectorUid', 'collectorName', 'recordedAt', 'createdAt'])
         && isValidId(data.subscriberId)
         && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
         && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
@@ -276,6 +276,9 @@ service cloud.firestore {
         && data.photoUrl is string && data.photoUrl.size() == 0
         && data.photoSizeKb is number && data.photoSizeKb >= 0 && data.photoSizeKb <= 200
         && (!('hasLocalPhoto' in data) || data.hasLocalPhoto is bool)
+        && (!('manualNoPhoto' in data) || data.manualNoPhoto is bool)
+        && (!('noPhotoReason' in data) || (data.noPhotoReason is string && data.noPhotoReason.size() <= 300))
+        && (!('readingNote' in data) || (data.readingNote is string && data.readingNote.size() <= 400))
         && (!('aiVerificationStatus' in data) || data.aiVerificationStatus in ['not_checked', 'matched', 'mismatch', 'unreadable', 'pending_offline'])
         && (!('aiDetectedReading' in data) || data.aiDetectedReading is number)
         && (!('aiConfidence' in data) || (data.aiConfidence is number && data.aiConfidence >= 0 && data.aiConfidence <= 1))
@@ -324,18 +327,19 @@ service cloud.firestore {
 
     function isValidManagerAlert(data) {
       return data.keys().hasAll(['stationId', 'subscriberId', 'meterNumber', 'subscriberName', 'collectorName', 'message', 'severity', 'resolved', 'createdAt'])
-        && data.keys().hasOnly(['stationId', 'subscriberId', 'meterNumber', 'subscriberName', 'collectorCode', 'collectorName', 'alertType', 'editedReading', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'hasLocalPhoto', 'message', 'severity', 'resolved', 'resolvedByCode', 'createdAt'])
+        && data.keys().hasOnly(['stationId', 'subscriberId', 'meterNumber', 'subscriberName', 'collectorCode', 'collectorName', 'alertType', 'editedReading', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'noPhotoReason', 'hasLocalPhoto', 'message', 'severity', 'resolved', 'resolvedByCode', 'createdAt'])
         && isValidId(data.stationId)
         && isValidId(data.subscriberId)
         && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
         && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
         && (!('collectorCode' in data) || (data.collectorCode is string && data.collectorCode.size() <= 60))
         && data.collectorName is string && data.collectorName.size() >= 1 && data.collectorName.size() <= 120
-        && (!('alertType' in data) || data.alertType in ['photo_mismatch', 'lower_reading', 'high_consumption'])
+        && (!('alertType' in data) || data.alertType in ['photo_mismatch', 'lower_reading', 'high_consumption', 'manual_no_photo'])
         && (!('editedReading' in data) || data.editedReading is number)
         && (!('aiDetectedReading' in data) || data.aiDetectedReading is number)
         && (!('aiConfidence' in data) || (data.aiConfidence is number && data.aiConfidence >= 0 && data.aiConfidence <= 1))
         && (!('aiVerificationReason' in data) || (data.aiVerificationReason is string && data.aiVerificationReason.size() <= 300))
+        && (!('noPhotoReason' in data) || (data.noPhotoReason is string && data.noPhotoReason.size() <= 300))
         && (!('hasLocalPhoto' in data) || data.hasLocalPhoto is bool)
         && data.message is string && data.message.size() >= 2 && data.message.size() <= 500
         && data.severity in ['warning', 'critical']

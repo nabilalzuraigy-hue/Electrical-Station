@@ -989,7 +989,7 @@ export async function saveCollectorReadingTextToFirestore(params: {
       totalDueYer: Math.max(0, Number(reading.totalDueYer) || 0),
       photoUrl: '',
       photoSizeKb: 0,
-      hasLocalPhoto: Boolean(reading.hasLocalPhoto || reading.photoUrl),
+      hasLocalPhoto: Boolean(!reading.manualNoPhoto && (reading.hasLocalPhoto || reading.photoUrl)),
       aiVerificationStatus: aiStatus,
       collectorUid,
       collectorName: (reading.collectorName || 'المحصّل').slice(0, 120),
@@ -997,6 +997,15 @@ export async function saveCollectorReadingTextToFirestore(params: {
       createdAt: serverTimestamp(),
     };
 
+    if (reading.manualNoPhoto) {
+      payload.manualNoPhoto = true;
+    }
+    if (reading.noPhotoReason) {
+      payload.noPhotoReason = reading.noPhotoReason.trim().slice(0, 300);
+    }
+    if (reading.readingNote) {
+      payload.readingNote = reading.readingNote.trim().slice(0, 400);
+    }
     if (typeof reading.aiDetectedReading === 'number' && Number.isFinite(reading.aiDetectedReading)) {
       payload.aiDetectedReading = reading.aiDetectedReading;
     }
@@ -1084,7 +1093,9 @@ export async function saveCollectorAlertTextToFirestore(params: {
         ? `قراءة أقل من السابقة (${alert.editedReading} مقابل ${alert.previousReading})`
         : alert.alertType === 'high_consumption'
           ? `استهلاك مرتفع (${alert.consumptionKwh ?? 0} ك.و.س مقابل متوسط ${alert.avg3MonthsKwh ?? 0})`
-          : alert.aiVerificationReason || 'عدم تطابق قراءة العداد مع الصورة';
+          : alert.alertType === 'manual_no_photo'
+            ? `اعتماد يدوي بدون صورة${alert.noPhotoReason ? `: ${alert.noPhotoReason}` : ''}`
+            : alert.aiVerificationReason || 'عدم تطابق قراءة العداد مع الصورة';
 
     const rawMeter = (alert.meterNumber || '00').trim();
     const safeMeter = rawMeter.length >= 2 ? rawMeter.slice(0, 40) : rawMeter.padStart(2, '0');
@@ -1100,11 +1111,12 @@ export async function saveCollectorAlertTextToFirestore(params: {
       alertType:
         alert.alertType === 'photo_mismatch' ||
         alert.alertType === 'lower_reading' ||
-        alert.alertType === 'high_consumption'
+        alert.alertType === 'high_consumption' ||
+        alert.alertType === 'manual_no_photo'
           ? alert.alertType
           : 'lower_reading',
       editedReading: Number(alert.editedReading) || 0,
-      hasLocalPhoto: true,
+      hasLocalPhoto: alert.alertType !== 'manual_no_photo',
       message: msg.length >= 2 ? msg.slice(0, 500) : 'تنبيه قراءة',
       severity: alert.severity === 'critical' ? 'critical' : 'warning',
       resolved: alert.status !== 'pending',
@@ -1113,6 +1125,9 @@ export async function saveCollectorAlertTextToFirestore(params: {
 
     if (alert.collectorCode) {
       payload.collectorCode = resolveFirestoreCollectorUid(alert.collectorCode).slice(0, 60);
+    }
+    if (alert.noPhotoReason) {
+      payload.noPhotoReason = alert.noPhotoReason.trim().slice(0, 300);
     }
     if (typeof alert.aiDetectedReading === 'number' && Number.isFinite(alert.aiDetectedReading)) {
       payload.aiDetectedReading = alert.aiDetectedReading;
@@ -1236,6 +1251,9 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
       photoUrl: '',
       photoSizeKb: 0,
       hasLocalPhoto: Boolean(x.hasLocalPhoto),
+      ...(x.manualNoPhoto ? { manualNoPhoto: true } : {}),
+      ...(typeof x.noPhotoReason === 'string' ? { noPhotoReason: x.noPhotoReason } : {}),
+      ...(typeof x.readingNote === 'string' ? { readingNote: x.readingNote } : {}),
       ...(x.aiVerificationStatus === 'matched' ||
       x.aiVerificationStatus === 'mismatch' ||
       x.aiVerificationStatus === 'pending_offline'
@@ -1284,7 +1302,8 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
       alertType:
         x.alertType === 'photo_mismatch' ||
         x.alertType === 'high_consumption' ||
-        x.alertType === 'lower_reading'
+        x.alertType === 'lower_reading' ||
+        x.alertType === 'manual_no_photo'
           ? x.alertType
           : 'lower_reading',
       severity: x.severity === 'critical' ? 'critical' : 'warning',
@@ -1307,6 +1326,9 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
         : {}),
       ...(typeof x.aiVerificationReason === 'string'
         ? { aiVerificationReason: x.aiVerificationReason }
+        : {}),
+      ...(typeof x.noPhotoReason === 'string'
+        ? { noPhotoReason: x.noPhotoReason }
         : {}),
       photoUrl: '',
       createdAt: timestampToIso(x.createdAt),
@@ -1435,6 +1457,9 @@ function mapSnapshotReading(id: string, x: Record<string, unknown>): MeterReadin
     photoUrl: '',
     photoSizeKb: 0,
     hasLocalPhoto: Boolean(x.hasLocalPhoto),
+    ...(x.manualNoPhoto ? { manualNoPhoto: true } : {}),
+    ...(typeof x.noPhotoReason === 'string' ? { noPhotoReason: x.noPhotoReason } : {}),
+    ...(typeof x.readingNote === 'string' ? { readingNote: x.readingNote } : {}),
     ...(x.aiVerificationStatus === 'matched' ||
     x.aiVerificationStatus === 'mismatch' ||
     x.aiVerificationStatus === 'pending_offline'
@@ -1485,7 +1510,8 @@ function mapSnapshotAlert(
     alertType:
       x.alertType === 'photo_mismatch' ||
       x.alertType === 'high_consumption' ||
-      x.alertType === 'lower_reading'
+      x.alertType === 'lower_reading' ||
+      x.alertType === 'manual_no_photo'
         ? x.alertType
         : 'lower_reading',
     severity: x.severity === 'critical' ? 'critical' : 'warning',
@@ -1506,6 +1532,9 @@ function mapSnapshotAlert(
       : {}),
     ...(typeof x.aiVerificationReason === 'string'
       ? { aiVerificationReason: x.aiVerificationReason }
+      : {}),
+    ...(typeof x.noPhotoReason === 'string'
+      ? { noPhotoReason: x.noPhotoReason }
       : {}),
     photoUrl: '',
     createdAt: timestampToIso(x.createdAt),

@@ -211,7 +211,8 @@ export type ManagerAlertType =
   | 'photo_mismatch'
   | 'manual_edit'
   | 'high_consumption'
-  | 'lower_reading';
+  | 'lower_reading'
+  | 'manual_no_photo';
 
 export type ManagerAlertSeverity = 'critical' | 'warning';
 
@@ -241,6 +242,7 @@ export interface ManagerAlert {
   aiDetectedReading?: number;
   aiConfidence?: number;
   aiVerificationReason?: string;
+  noPhotoReason?: string;
   photoUrl: string;
   createdAt: string;
   resolvedAt?: string;
@@ -285,6 +287,9 @@ export interface MeterReading {
   photoUrl: string;
   photoSizeKb: number;
   hasLocalPhoto?: boolean;
+  manualNoPhoto?: boolean;
+  noPhotoReason?: string;
+  readingNote?: string;
   readingSource?: 'camera_ocr' | 'manual_override';
   ocrConfidence?: number;
   ocrOriginalReading?: number;

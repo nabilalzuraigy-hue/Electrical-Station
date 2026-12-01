@@ -85,6 +85,9 @@ interface MeterReadingRecord {
   photoUrl: string;
   photoSizeKb: number;
   hasLocalPhoto?: boolean;
+  manualNoPhoto?: boolean;
+  noPhotoReason?: string;
+  readingNote?: string;
   readingSource?: 'camera_ocr' | 'manual_override';
   ocrConfidence?: number;
   ocrOriginalReading?: number;
@@ -112,7 +115,12 @@ interface MeterReadingRecord {
 interface ManagerAlertRecord {
   id: string;
   stationId: string;
-  alertType: 'photo_mismatch' | 'manual_edit' | 'high_consumption' | 'lower_reading';
+  alertType:
+    | 'photo_mismatch'
+    | 'manual_edit'
+    | 'high_consumption'
+    | 'lower_reading'
+    | 'manual_no_photo';
   severity: 'critical' | 'warning';
   status: 'pending' | 'approved' | 'rejected';
   readingId: string;
@@ -133,6 +141,7 @@ interface ManagerAlertRecord {
   aiDetectedReading?: number;
   aiConfidence?: number;
   aiVerificationReason?: string;
+  noPhotoReason?: string;
   photoUrl: string;
   createdAt: string;
   resolvedAt?: string;
@@ -3174,7 +3183,9 @@ Inspect the attached electric meter photo carefully:
         ? 'high_consumption'
         : alertInput?.alertType === 'photo_mismatch'
           ? 'photo_mismatch'
-          : 'lower_reading';
+          : alertInput?.alertType === 'manual_no_photo'
+            ? 'manual_no_photo'
+            : 'lower_reading';
 
     const severity: ManagerAlertRecord['severity'] =
       alertInput?.severity === 'warning' ? 'warning' : 'critical';
@@ -3232,6 +3243,9 @@ Inspect the attached electric meter photo carefully:
       ...(alertInput?.aiVerificationReason
         ? { aiVerificationReason: String(alertInput.aiVerificationReason).slice(0, 300) }
         : {}),
+      ...(alertInput?.noPhotoReason
+        ? { noPhotoReason: String(alertInput.noPhotoReason).trim().slice(0, 300) }
+        : {}),
       // Meter photos stay strictly on the collector's phone local memory, never stored in cloud/Firestore
       photoUrl: '',
       createdAt: String(alertInput?.createdAt ?? new Date().toISOString()),
@@ -3259,7 +3273,17 @@ Inspect the attached electric meter photo carefully:
         totalDueYer: Math.max(0, Number(linkedReading.totalDueYer) || 0),
         photoUrl: '',
         photoSizeKb: Math.min(250, Math.max(0, Number(linkedReading.photoSizeKb) || 0)),
-        hasLocalPhoto: Boolean(linkedReading.hasLocalPhoto || linkedReading.photoUrl),
+        hasLocalPhoto: Boolean(
+          !linkedReading.manualNoPhoto &&
+            (linkedReading.hasLocalPhoto || linkedReading.photoUrl),
+        ),
+        ...(linkedReading.manualNoPhoto ? { manualNoPhoto: true } : {}),
+        ...(linkedReading.noPhotoReason
+          ? { noPhotoReason: String(linkedReading.noPhotoReason).trim().slice(0, 300) }
+          : {}),
+        ...(linkedReading.readingNote
+          ? { readingNote: String(linkedReading.readingNote).trim().slice(0, 400) }
+          : {}),
         readingSource: linkedReading.wasManuallyEdited ? 'manual_override' : 'camera_ocr',
         ocrConfidence: Math.max(0, Math.min(100, Number(linkedReading.ocrConfidence) || 0)),
         ...(typeof linkedReading.ocrOriginalReading === 'number'
@@ -3268,7 +3292,10 @@ Inspect the attached electric meter photo carefully:
         wasManuallyEdited: Boolean(linkedReading.wasManuallyEdited),
         ...(linkedReading.editedAt ? { editedAt: String(linkedReading.editedAt) } : {}),
         approvalStatus:
-          alertType === 'high_consumption' ? 'approved' : 'pending_manager',
+          !lowerReason &&
+          (alertType === 'high_consumption' || alertType === 'manual_no_photo')
+            ? 'approved'
+            : 'pending_manager',
         ...(lowerReason ? { lowerReadingReason: lowerReason } : {}),
         ...(record.newMeterNumber ? { newMeterNumber: record.newMeterNumber } : {}),
         ...(typeof record.openingReading === 'number'
@@ -3345,7 +3372,12 @@ Inspect the attached electric meter photo carefully:
       }
 
       const sub = bucket.subscribers[alert.subscriberId];
-      if (sub && alert.alertType !== 'high_consumption' && decision === 'approved') {
+      if (
+        sub &&
+        alert.alertType !== 'high_consumption' &&
+        alert.alertType !== 'manual_no_photo' &&
+        decision === 'approved'
+      ) {
         if (alert.lowerReadingReason === 'meter_replaced' && alert.newMeterNumber) {
           sub.meterNumber = alert.newMeterNumber;
           const openVal = alert.openingReading ?? alert.editedReading;
@@ -3501,7 +3533,14 @@ Inspect the attached electric meter photo carefully:
           // Never store meter photos on cloud/Firestore — phone-local storage only
           photoUrl: '',
           photoSizeKb: Math.min(200, Math.max(0, Number(rd?.photoSizeKb) || 0)),
-          hasLocalPhoto: Boolean(rd?.hasLocalPhoto || rd?.photoUrl),
+          hasLocalPhoto: Boolean(!rd?.manualNoPhoto && (rd?.hasLocalPhoto || rd?.photoUrl)),
+          ...(rd?.manualNoPhoto ? { manualNoPhoto: true } : {}),
+          ...(rd?.noPhotoReason
+            ? { noPhotoReason: String(rd.noPhotoReason).trim().slice(0, 300) }
+            : {}),
+          ...(rd?.readingNote
+            ? { readingNote: String(rd.readingNote).trim().slice(0, 400) }
+            : {}),
           readingSource: wasManuallyEdited ? 'manual_override' : 'camera_ocr',
           ocrConfidence: Math.max(0, Math.min(100, Number(rd?.ocrConfidence) || 0)),
           ...(typeof rd?.ocrOriginalReading === 'number'
@@ -3591,7 +3630,9 @@ Inspect the attached electric meter photo carefully:
               ? 'high_consumption'
               : al?.alertType === 'photo_mismatch'
                 ? 'photo_mismatch'
-                : 'lower_reading',
+                : al?.alertType === 'manual_no_photo'
+                  ? 'manual_no_photo'
+                  : 'lower_reading',
           severity: al?.severity === 'warning' ? 'warning' : 'critical',
           status: 'pending',
           readingId: normalizeId(al?.readingId),
@@ -3627,6 +3668,9 @@ Inspect the attached electric meter photo carefully:
             : {}),
           ...(al?.aiVerificationReason
             ? { aiVerificationReason: String(al.aiVerificationReason).slice(0, 300) }
+            : {}),
+          ...(al?.noPhotoReason
+            ? { noPhotoReason: String(al.noPhotoReason).trim().slice(0, 300) }
             : {}),
           photoUrl: '',
           createdAt: String(al?.createdAt ?? new Date().toISOString()),
