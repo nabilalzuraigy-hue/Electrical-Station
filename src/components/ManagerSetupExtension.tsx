@@ -262,7 +262,7 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
             value={colName}
             onChange={(e) => setColName(e.target.value)}
             placeholder="اسم المحصّل"
-            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+            className="min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold bg-white border border-slate-300 rounded-lg"
           />
           <input
             type="tel"
@@ -270,14 +270,14 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
             value={colPhone}
             onChange={(e) => setColPhone(e.target.value)}
             placeholder="77xxxxxxx"
-            className="min-h-[42px] px-3 py-2 text-xs font-bold font-mono-nums bg-white border border-slate-300 rounded-lg"
+            className="min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold font-mono-nums bg-white border border-slate-300 rounded-lg"
           />
           <input
             type="text"
             value={colZones}
             onChange={(e) => setColZones(e.target.value)}
             placeholder="الحارات (اتركه فارغاً للكل)"
-            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+            className="min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold bg-white border border-slate-300 rounded-lg"
           />
           <div className="sm:col-span-3 flex items-center gap-2">
             <button
@@ -329,7 +329,7 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
             value={accName}
             onChange={(e) => setAccName(e.target.value)}
             placeholder="اسم المحاسب"
-            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+            className="min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold bg-white border border-slate-300 rounded-lg"
           />
           <input
             type="tel"
@@ -338,14 +338,14 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
             value={accPhone}
             onChange={(e) => setAccPhone(e.target.value)}
             placeholder="77xxxxxxx (9 أرقام)"
-            className="min-h-[42px] px-3 py-2 text-xs font-bold font-mono-nums bg-white border border-slate-300 rounded-lg"
+            className="min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold font-mono-nums bg-white border border-slate-300 rounded-lg"
           />
           <input
             type="text"
             value={accPassword}
             onChange={(e) => setAccPassword(e.target.value)}
             placeholder="كلمة مرور (4+ أحرف)"
-            className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
+            className="min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold bg-white border border-slate-300 rounded-lg"
           />
           <div className="sm:col-span-3 flex flex-wrap items-center gap-2">
             <button

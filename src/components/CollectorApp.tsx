@@ -1843,7 +1843,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         </section>
 
         {/* Ordered Reading + Instant Cash Receipt Workspace (1..9) */}
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
           {selectedSubscriber ? (
             <>
               <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-4">
@@ -2437,7 +2437,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       {/* Lower-Than-Previous Reading Modal */}
       {lowerModalOpen && selectedSubscriber && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 space-y-5 shadow-2xl">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">

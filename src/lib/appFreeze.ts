@@ -114,12 +114,15 @@ export async function setGlobalAppFreezeAdmin(params: {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (params.adminSessionToken) {
-    headers['X-Admin-Session'] = params.adminSessionToken;
+  if (
+    params.adminSessionToken &&
+    params.adminSessionToken !== 'firebase_admin_cloud'
+  ) {
+    headers.Authorization = `Bearer ${params.adminSessionToken}`;
   }
   const fbToken = await getFirebaseAdminIdToken().catch(() => null);
   if (fbToken) {
-    headers.Authorization = `Bearer ${fbToken}`;
+    headers['x-firebase-id-token'] = fbToken;
   }
 
   let backendOk = false;

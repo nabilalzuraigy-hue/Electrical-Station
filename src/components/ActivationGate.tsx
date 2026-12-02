@@ -1,29 +1,29 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
-  BookOpen,
   CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
-  Phone,
   ShieldCheck,
   Zap,
 } from 'lucide-react';
 import {
   checkBoundCodeStatus,
-  loadAccountantStationState,
   loadStationLocalState,
+  loginAdminPasscode,
   loginAdminWithGoogle,
   loginWithAccessCode,
   saveStationLocalState,
   type StationLocalState,
   type UnifiedLoginResult,
 } from '../lib/offlineDb';
-import { loginAccountantByPhoneAndPassword } from '../lib/accountant';
+import { isCloudAdminToken } from '../lib/cloudAdminStore';
 import {
+  auth,
   formatAuthError,
+  isAuthorizedAdminUser,
   signInWithGooglePopup,
 } from '../lib/firebase';
 import {
@@ -58,8 +58,7 @@ type GateScreenMode =
   | 'code_entry'
   | 'pin_setup'
   | 'pin_unlock'
-  | 'developer_login'
-  | 'accountant_login';
+  | 'developer_login';
 
 interface PendingActivationPayload {
   token: string;
@@ -79,7 +78,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
   const [pendingActivation, setPendingActivation] =
     useState<PendingActivationPayload | null>(null);
 
-  // 1. Code activation input
+  // 1. Code activation input (Manager, Collector, Accountant via ACC-...)
   const [codeInput, setCodeInput] = useState('');
 
   // 2. Local 4-digit PIN setup & unlock
@@ -87,10 +86,14 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
   const [confirmPinInput, setConfirmPinInput] = useState('');
   const [showPin, setShowPin] = useState(false);
 
-  // 3. Accountant login (9-digit phone + password)
-  const [accPhone, setAccPhone] = useState('');
-  const [accPassword, setAccPassword] = useState('');
-  const [showAccPassword, setShowAccPassword] = useState(false);
+  // 3. Hidden Developer Admin passcode login (5 taps on app icon)
+  const [devPasscode, setDevPasscode] = useState('');
+  const [showDevPasscode, setShowDevPasscode] = useState(false);
+  const [needsCloudGoogleLink, setNeedsCloudGoogleLink] = useState(false);
+  const brandTapRef = useRef<{ count: number; lastTapAt: number }>({
+    count: 0,
+    lastTapAt: 0,
+  });
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -153,6 +156,25 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       active = false;
     };
   }, []);
+
+  const handleBrandIconTap = () => {
+    const now = Date.now();
+    if (now - brandTapRef.current.lastTapAt > 3000) {
+      brandTapRef.current.count = 1;
+    } else {
+      brandTapRef.current.count += 1;
+    }
+    brandTapRef.current.lastTapAt = now;
+
+    if (brandTapRef.current.count >= 5) {
+      brandTapRef.current.count = 0;
+      setError(null);
+      setInfoNotice(null);
+      setDevPasscode('');
+      setNeedsCloudGoogleLink(false);
+      setMode('developer_login');
+    }
+  };
 
   const handleVerifyActivationCode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -454,6 +476,38 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
     }
   };
 
+  const handleDeveloperPasscodeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = devPasscode.trim();
+    if (!cleaned) {
+      setError('يرجى إدخال كلمة مرور الأدمن المطور.');
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    setInfoNotice(null);
+    try {
+      const res = await loginAdminPasscode(cleaned);
+      if (isCloudAdminToken(res.token) && !isAuthorizedAdminUser(auth.currentUser)) {
+        setNeedsCloudGoogleLink(true);
+        setInfoNotice('تم التحقق من كلمة المرور. أكمل ربط حساب Google للسحابة مرة واحدة.');
+        return;
+      }
+      await saveDeveloperSession({ token: res.token, name: res.name });
+      onAuthenticated({
+        kind: 'admin',
+        token: res.token,
+        name: res.name,
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'كلمة مرور الأدمن المطور غير صحيحة.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleDeveloperGoogleLogin = async () => {
     setSubmitting(true);
     setError(null);
@@ -470,56 +524,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       });
     } catch (err) {
       setError(formatAuthError(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleAccountantLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isAppFrozen) {
-      setError(globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE);
-      return;
-    }
-    setSubmitting(true);
-    setError(null);
-    setInfoNotice(null);
-    try {
-      const { token, accountant } = await loginAccountantByPhoneAndPassword({
-        phone: accPhone,
-        password: accPassword,
-      });
-      const state = await loadAccountantStationState(accountant, token);
-      onAuthenticated({
-        kind: 'accountant',
-        token,
-        accountant,
-        access: {
-          code: accountant.activationCode || accountant.id,
-          role: 'accountant',
-          accountantId: accountant.id,
-          name: accountant.name,
-          phone: accountant.phone,
-          stationId: accountant.stationId,
-          stationName: accountant.stationName || state.station.stationName,
-          assignedZones: [],
-          permissions: {
-            canRecordReadings: false,
-            canCollectCash: true,
-            canSendInvoices: true,
-            canViewDebts: true,
-          },
-          active: accountant.active,
-          createdBy: accountant.createdBy || 'manager',
-          createdAt: accountant.createdAt,
-          updatedAt: accountant.updatedAt || accountant.createdAt,
-        },
-        state,
-      });
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'تعذر تسجيل دخول المحاسب.',
-      );
     } finally {
       setSubmitting(false);
     }
@@ -544,14 +548,17 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
   return (
     <div
       dir="rtl"
-      className="min-h-[100dvh] w-full bg-gradient-to-br from-[#041224] via-[#062738] to-[#053328] flex flex-col items-center justify-center px-4 py-8 safe-top safe-bottom"
+      className="min-h-[100dvh] w-full bg-gradient-to-br from-[#041224] via-[#062738] to-[#053328] flex flex-col items-center justify-center px-3.5 sm:px-6 py-6 sm:py-10 safe-top safe-bottom"
     >
-      {/* Top Brand */}
-      <div className="text-center mb-6 space-y-2">
-        <div className="w-16 h-16 mx-auto rounded-2xl bg-emerald-400/20 border border-emerald-400/40 text-emerald-300 inline-flex items-center justify-center shadow-lg">
-          <Zap className="w-8 h-8" />
+      {/* Top Brand (5 taps on icon silently open Developer Admin login) */}
+      <div className="text-center mb-5 sm:mb-6 space-y-2 max-w-md w-full px-1">
+        <div
+          onClick={handleBrandIconTap}
+          className="w-14 h-14 sm:w-16 sm:h-16 mx-auto rounded-2xl bg-emerald-400/20 border border-emerald-400/40 text-emerald-300 inline-flex items-center justify-center shadow-lg select-none"
+        >
+          <Zap className="w-7 h-7 sm:w-8 sm:h-8" />
         </div>
-        <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+        <h1 className="text-xl sm:text-3xl font-extrabold text-white tracking-tight leading-snug">
           نظام إدارة الكهرباء التجارية
         </h1>
         <p className="text-xs sm:text-sm text-emerald-200/80">
@@ -560,30 +567,30 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       </div>
 
       {/* Main Card */}
-      <div className="w-full max-w-md bg-white text-slate-900 rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5">
+      <div className="w-full max-w-md bg-white text-slate-900 rounded-2xl sm:rounded-3xl shadow-2xl p-5 sm:p-8 space-y-5">
         {isAppFrozen && mode !== 'developer_login' && (
-          <div className="flex items-start gap-2 text-xs font-extrabold text-rose-900 bg-rose-100 border-2 border-rose-500 rounded-xl p-3.5">
+          <div className="flex items-start gap-2 text-xs sm:text-sm font-extrabold text-rose-900 bg-rose-100 border-2 border-rose-500 rounded-xl p-3.5 leading-relaxed">
             <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
             <span>{globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE}</span>
           </div>
         )}
         {forcedNotice && (
-          <div className="flex items-start gap-2 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+          <div className="flex items-start gap-2 text-xs sm:text-sm font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
             <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
             <span>{forcedNotice}</span>
           </div>
         )}
         {mode === 'code_entry' && (
           <form onSubmit={handleVerifyActivationCode} className="space-y-5">
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <label
                 htmlFor="activation-code-input"
-                className="block text-sm font-extrabold text-slate-800"
+                className="block text-sm sm:text-base font-extrabold text-slate-800"
               >
                 أدخل كود التفعيل
               </label>
               <div className="relative">
-                <KeyRound className="w-5 h-5 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <KeyRound className="w-5 h-5 text-slate-400 absolute right-3 sm:right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="activation-code-input"
                   type="text"
@@ -593,16 +600,16 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                     setCodeInput(e.target.value.toUpperCase());
                     if (error) setError(null);
                   }}
-                  placeholder="MGR-XXXX / COL-XXXX / ACC-XXXX"
+                  placeholder="MGR- / COL- / ACC-"
                   autoComplete="off"
                   autoCapitalize="characters"
-                  className="w-full min-h-[54px] pr-11 pl-4 py-3 text-center text-lg sm:text-xl font-extrabold tracking-widest font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                  className="w-full min-h-[52px] sm:min-h-[56px] pr-10 pl-3 sm:pr-11 sm:pl-4 py-3 text-center text-base sm:text-xl font-extrabold tracking-wider sm:tracking-widest font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
                 />
               </div>
             </div>
 
             {error && (
-              <div className="flex items-start gap-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <div className="flex items-start gap-2 text-xs sm:text-sm font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
                 <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
@@ -615,33 +622,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
             >
               {submitting ? 'جاري التحقق من الكود...' : 'تفعيل والدخول'}
             </button>
-
-            <div className="pt-2 border-t border-slate-100 flex items-center justify-center gap-4 flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setInfoNotice(null);
-                  setMode('accountant_login');
-                }}
-                className="text-xs font-bold text-teal-700 hover:text-teal-900 transition-colors cursor-pointer inline-flex items-center gap-1"
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                دخول المحاسب (هاتف + كلمة مرور)
-              </button>
-              <span className="text-slate-300">|</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setInfoNotice(null);
-                  setMode('developer_login');
-                }}
-                className="text-xs font-semibold text-slate-500 hover:text-emerald-700 transition-colors cursor-pointer"
-              >
-                دخول المطور (Google)
-              </button>
-            </div>
           </form>
         )}
 
@@ -651,11 +631,11 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               <div className="w-11 h-11 mx-auto rounded-2xl bg-emerald-100 text-emerald-700 inline-flex items-center justify-center">
                 <ShieldCheck className="w-6 h-6" />
               </div>
-              <h2 className="text-lg font-extrabold text-slate-900">
+              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
                 إنشاء رمز PIN من 4 أرقام
               </h2>
               {(pendingActivation?.access ?? binding?.cachedAccess) && (
-                <p className="text-xs text-slate-600">
+                <p className="text-xs sm:text-sm text-slate-600">
                   {(pendingActivation?.access ?? binding?.cachedAccess)?.role ===
                   'manager'
                     ? 'مدير المحطة'
@@ -672,7 +652,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
             </div>
 
             {infoNotice && (
-              <div className="flex items-start gap-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+              <div className="flex items-start gap-2 text-xs sm:text-sm font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3 leading-relaxed">
                 <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
                 <span>{infoNotice}</span>
               </div>
@@ -682,7 +662,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               <div>
                 <label
                   htmlFor="new-pin-input"
-                  className="block text-xs font-bold text-slate-700 mb-1"
+                  className="block text-xs sm:text-sm font-bold text-slate-700 mb-1"
                 >
                   رمز PIN الجديد (4 أرقام)
                 </label>
@@ -699,7 +679,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                       if (error) setError(null);
                     }}
                     placeholder="••••"
-                    className="w-full min-h-[54px] px-11 py-2.5 text-center text-2xl font-extrabold tracking-[0.7em] font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                    className="w-full min-h-[52px] sm:min-h-[56px] px-10 sm:px-11 py-2.5 text-center text-2xl sm:text-3xl font-extrabold tracking-[0.4em] sm:tracking-[0.65em] font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
                   />
                   <button
                     type="button"
@@ -718,7 +698,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               <div>
                 <label
                   htmlFor="confirm-pin-input"
-                  className="block text-xs font-bold text-slate-700 mb-1"
+                  className="block text-xs sm:text-sm font-bold text-slate-700 mb-1"
                 >
                   تأكيد رمز PIN
                 </label>
@@ -734,13 +714,13 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                     if (error) setError(null);
                   }}
                   placeholder="••••"
-                  className="w-full min-h-[54px] px-4 py-2.5 text-center text-2xl font-extrabold tracking-[0.7em] font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                  className="w-full min-h-[52px] sm:min-h-[56px] px-10 sm:px-11 py-2.5 text-center text-2xl sm:text-3xl font-extrabold tracking-[0.4em] sm:tracking-[0.65em] font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
                 />
               </div>
             </div>
 
             {error && (
-              <div className="flex items-start gap-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <div className="flex items-start gap-2 text-xs sm:text-sm font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
                 <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
@@ -762,10 +742,10 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               <div className="w-11 h-11 mx-auto rounded-2xl bg-emerald-100 text-emerald-700 inline-flex items-center justify-center">
                 <Lock className="w-5 h-5" />
               </div>
-              <h2 className="text-lg font-extrabold text-slate-900">
+              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
                 أدخل رمز PIN
               </h2>
-              <p className="text-xs text-slate-600">
+              <p className="text-xs sm:text-sm text-slate-600">
                 {binding.role === 'manager'
                   ? 'مدير المحطة'
                   : binding.role === 'accountant'
@@ -791,7 +771,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                     if (error) setError(null);
                   }}
                   placeholder="••••"
-                  className="w-full min-h-[58px] px-11 py-3 text-center text-3xl font-extrabold tracking-[0.75em] font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                  className="w-full min-h-[56px] sm:min-h-[60px] px-10 sm:px-11 py-3 text-center text-2xl sm:text-3xl font-extrabold tracking-[0.4em] sm:tracking-[0.65em] font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
                 />
                 <button
                   type="button"
@@ -808,7 +788,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
             </div>
 
             {error && (
-              <div className="flex items-start gap-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <div className="flex items-start gap-2 text-xs sm:text-sm font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
                 <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
@@ -824,70 +804,55 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
           </form>
         )}
 
-        {mode === 'accountant_login' && (
-          <form onSubmit={handleAccountantLogin} className="space-y-4">
+        {mode === 'developer_login' && (
+          <form onSubmit={handleDeveloperPasscodeLogin} className="space-y-4">
             <div className="text-center space-y-1">
-              <div className="w-11 h-11 mx-auto rounded-2xl bg-teal-100 text-teal-800 inline-flex items-center justify-center">
-                <BookOpen className="w-6 h-6" />
+              <div className="w-11 h-11 mx-auto rounded-2xl bg-slate-900 text-emerald-400 inline-flex items-center justify-center">
+                <ShieldCheck className="w-6 h-6" />
               </div>
-              <h2 className="text-lg font-extrabold text-slate-900">
-                دخول المحاسب
+              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
+                لوحة الأدمن المطور
               </h2>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                أدخل رقم الهاتف اليمني (9 أرقام بدون +967) وكلمة المرور المخصصة من مدير المحطة.
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                أدخل كلمة مرور الأدمن المطور للدخول.
               </p>
             </div>
 
-            <div>
-              <label
-                htmlFor="acc-phone-input"
-                className="block text-xs font-bold text-slate-700 mb-1"
-              >
-                رقم الهاتف (9 أرقام)
-              </label>
-              <div className="relative">
-                <Phone className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="acc-phone-input"
-                  type="tel"
-                  dir="ltr"
-                  maxLength={9}
-                  value={accPhone}
-                  onChange={(e) => {
-                    setAccPhone(e.target.value.replace(/\D/g, '').slice(0, 9));
-                    if (error) setError(null);
-                  }}
-                  placeholder="77xxxxxxx"
-                  className="w-full min-h-[50px] pr-10 pl-4 py-2.5 text-base font-extrabold font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
-                />
+            {infoNotice && (
+              <div className="flex items-start gap-2 text-xs sm:text-sm font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3 leading-relaxed">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <span>{infoNotice}</span>
               </div>
-            </div>
+            )}
 
             <div>
               <label
-                htmlFor="acc-password-input"
-                className="block text-xs font-bold text-slate-700 mb-1"
+                htmlFor="developer-passcode-input"
+                className="block text-xs sm:text-sm font-bold text-slate-700 mb-1"
               >
-                كلمة المرور
+                كلمة مرور الأدمن المطور
               </label>
               <div className="relative">
                 <input
-                  id="acc-password-input"
-                  type={showAccPassword ? 'text' : 'password'}
-                  value={accPassword}
+                  id="developer-passcode-input"
+                  type={showDevPasscode ? 'text' : 'password'}
+                  dir="ltr"
+                  autoFocus
+                  autoComplete="off"
+                  value={devPasscode}
                   onChange={(e) => {
-                    setAccPassword(e.target.value);
+                    setDevPasscode(e.target.value);
                     if (error) setError(null);
                   }}
-                  placeholder="••••••"
-                  className="w-full min-h-[50px] px-11 py-2.5 text-base font-bold bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
+                  placeholder="••••••••••"
+                  className="w-full min-h-[52px] px-11 py-2.5 text-center text-base sm:text-lg font-extrabold font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-slate-900 focus:bg-white"
                 />
                 <button
                   type="button"
-                  onClick={() => setShowAccPassword((v) => !v)}
+                  onClick={() => setShowDevPasscode((v) => !v)}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
                 >
-                  {showAccPassword ? (
+                  {showDevPasscode ? (
                     <EyeOff className="w-5 h-5" />
                   ) : (
                     <Eye className="w-5 h-5" />
@@ -897,79 +862,54 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
             </div>
 
             {error && (
-              <div className="flex items-start gap-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <div className="flex items-start gap-2 text-xs sm:text-sm font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
                 <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full min-h-[52px] py-3 px-6 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer"
-            >
-              {submitting ? 'جاري التحقق والدخول...' : 'دخول المحاسب'}
-            </button>
+            {!needsCloudGoogleLink ? (
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full min-h-[52px] py-3 px-6 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                {submitting ? 'جاري التحقق...' : 'دخول لوحة المطور'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleDeveloperGoogleLogin()}
+                className="w-full min-h-[52px] py-3 px-6 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-sm sm:text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {submitting ? 'جاري الربط...' : 'المتابعة بحساب Google للسحابة'}
+              </button>
+            )}
 
             <div className="pt-1 text-center">
               <button
                 type="button"
                 onClick={() => {
                   setError(null);
-                  setMode('code_entry');
+                  setInfoNotice(null);
+                  setNeedsCloudGoogleLink(false);
+                  setMode(
+                    binding
+                      ? binding.pinHash
+                        ? 'pin_unlock'
+                        : 'pin_setup'
+                      : 'code_entry',
+                  );
                 }}
-                className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                className="text-xs sm:text-sm font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
               >
-                العودة إلى كود التفعيل
+                رجوع
               </button>
             </div>
           </form>
-        )}
-
-        {mode === 'developer_login' && (
-          <div className="space-y-4">
-            <div className="text-center space-y-1">
-              <div className="w-11 h-11 mx-auto rounded-2xl bg-slate-900 text-emerald-400 inline-flex items-center justify-center">
-                <ShieldCheck className="w-6 h-6" />
-              </div>
-              <h2 className="text-lg font-extrabold text-slate-900">
-                دخول المطور بحساب Google
-              </h2>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                مخصص للأدمن المطور فقط للوصول إلى قاعدة البيانات السحابية وإدارة الأكواد والمحطات.
-              </p>
-            </div>
-
-            {error && (
-              <div className="flex items-start gap-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
-                <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
-                <span>{error}</span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void handleDeveloperGoogleLogin()}
-              className="w-full min-h-[52px] py-3 px-6 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
-            >
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              {submitting ? 'جاري المصادقة عبر Google...' : 'المتابعة بحساب Google للمطور'}
-            </button>
-
-            <div className="pt-1 text-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setMode('code_entry');
-                }}
-                className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
-              >
-                العودة إلى كود التفعيل
-              </button>
-            </div>
-          </div>
         )}
       </div>
     </div>

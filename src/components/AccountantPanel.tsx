@@ -570,7 +570,9 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-lg bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
           >
             <KeyRound className="w-3.5 h-3.5" />
-            تعيين / تغيير كلمة المرور
+            {accProfile.phone
+              ? 'تعديل الهاتف وكلمة المرور'
+              : 'تفعيل الهاتف وكلمة المرور'}
           </button>
           {!officialStarted && (
             <button
@@ -591,14 +593,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       {/* Daily Reconciliation Summary Bar (Above Tabs) */}
       <section className="rounded-2xl bg-gradient-to-br from-[#062738] via-[#083545] to-[#0F766E] text-white p-4 sm:p-5 shadow-lg space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-sm sm:text-base font-extrabold">
+          <div className="flex flex-wrap items-center gap-2 text-sm sm:text-base font-extrabold">
             <Wallet className="w-5 h-5 text-emerald-300 shrink-0" />
             <span>مطابقة تحصيل اليوم</span>
             <input
               type="date"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="mr-2 px-2.5 py-1 text-xs font-mono-nums font-bold rounded-lg bg-white/15 border border-white/25 text-white focus:outline-none"
+              className="px-2.5 py-1.5 text-base sm:text-sm font-mono-nums font-bold rounded-lg bg-white/15 border border-white/25 text-white focus:outline-none"
             />
           </div>
           <div className="flex flex-wrap items-center gap-2 print:hidden">
@@ -740,22 +742,22 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="relative">
+            <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
+              <div className="relative w-full sm:w-auto">
                 <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="بحث برقم المشترك، العداد، الاسم أو الهاتف..."
-                  className="w-64 sm:w-72 min-h-[42px] pr-9 pl-3 py-1.5 text-xs sm:text-sm font-bold border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  className="w-full sm:w-72 min-h-[44px] pr-9 pl-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
                 />
               </div>
 
               <select
                 value={zoneFilter}
                 onChange={(e) => setZoneFilter(e.target.value)}
-                className="min-h-[42px] px-3 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                className="w-full sm:w-auto min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
               >
                 <option value="all">كل الحارات</option>
                 {zones.map((z) => (
@@ -768,7 +770,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               <select
                 value={subFilter}
                 onChange={(e) => setSubFilter(e.target.value as SubFilterMode)}
-                className="min-h-[42px] px-3 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                className="w-full sm:w-auto min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
               >
                 <option value="all">كل المشتركين</option>
                 <option value="has_debt">عليهم متأخرات</option>
@@ -935,11 +937,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 print:hidden">
+              <div className="flex flex-wrap items-center gap-2 print:hidden w-full sm:w-auto">
                 <select
                   value={selectedLedgerSubscriber?.id ?? ''}
                   onChange={(e) => setSelectedLedgerSubId(e.target.value)}
-                  className="min-h-[40px] max-w-[230px] px-3 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                  className="w-full sm:w-auto sm:max-w-[240px] min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
                 >
                   {activeSubscribersSource.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -953,7 +955,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   onChange={(e) =>
                     setLedgerMethodFilter(e.target.value as 'all' | PaymentMethod)
                   }
-                  className="min-h-[40px] px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                  className="w-full sm:w-auto min-h-[44px] px-2.5 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
                 >
                   <option value="all">كل الوسائل</option>
                   {ALL_PAYMENT_METHODS.map((m) => (
@@ -1122,7 +1124,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           onClick={() => setPayingSubscriber(null)}
         >
           <div
-            className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-2xl"
+            className="bg-white rounded-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
@@ -1174,7 +1176,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <select
                   value={payMethod}
                   onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
-                  className="w-full min-h-[44px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl bg-white"
+                  className="w-full min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-xl bg-white"
                 >
                   {ALL_PAYMENT_METHODS.map((m) => (
                     <option key={m} value={m}>
@@ -1196,7 +1198,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     value={payRef}
                     onChange={(e) => setPayRef(e.target.value)}
                     placeholder="مثال: TXN-984512"
-                    className="w-full min-h-[44px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    className="w-full min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold font-mono-nums border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   />
                 </div>
               )}
@@ -1210,7 +1212,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   value={payNotes}
                   onChange={(e) => setPayNotes(e.target.value)}
                   placeholder="مثال: سداد جزئي / تحصيل مكتب"
-                  className="w-full min-h-[40px] px-3 py-2 text-xs font-medium border border-slate-300 rounded-xl"
+                  className="w-full min-h-[44px] px-3 py-2 text-base sm:text-sm font-medium border border-slate-300 rounded-xl"
                 />
               </div>
 
@@ -1259,7 +1261,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 value={newMeterDraft}
                 onChange={(e) => setNewMeterDraft(e.target.value)}
                 placeholder="أدخل رقم العداد الجديد (أو اتركه فارغاً)"
-                className="w-full min-h-[44px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
               />
               <div className="flex items-center gap-2">
                 <button
@@ -1306,7 +1308,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 value={reversalReason}
                 onChange={(e) => setReversalReason(e.target.value)}
                 placeholder="سبب القيد العكسي (مثال: إدخال مبلغ خاطئ)"
-                className="w-full min-h-[42px] px-3 py-2 text-xs font-bold border border-slate-300 rounded-xl"
+                className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm font-bold border border-slate-300 rounded-xl"
               />
               <div className="flex items-center gap-2">
                 <button
@@ -1335,13 +1337,13 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           onClick={() => setPasswordModalOpen(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl"
+            className="bg-white rounded-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                 <KeyRound className="w-4 h-4 text-teal-700" />
-                تعيين / تغيير كلمة مرور المحاسب
+                تفعيل الهاتف وكلمة مرور المحاسب
               </h3>
               <button
                 type="button"
@@ -1352,7 +1354,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-600">
-              يمكنك استخدام رقم الهاتف (9 أرقام) وكلمة المرور للدخول مباشرة، بالإضافة إلى كود التفعيل.
+              أدخل رقم الهاتف اليمني (9 أرقام) وكلمة المرور لتفعيل بيانات هاتفك وحسابك.
             </p>
             <form onSubmit={handleSaveSelfPassword} className="space-y-3">
               <div>
@@ -1368,7 +1370,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     setPwPhoneDraft(e.target.value.replace(/\D/g, '').slice(0, 9))
                   }
                   placeholder="77xxxxxxx"
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                  className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-xl"
                 />
               </div>
               <div>
@@ -1380,7 +1382,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   value={pwNewDraft}
                   onChange={(e) => setPwNewDraft(e.target.value)}
                   placeholder="••••••"
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                  className="w-full min-h-[44px] px-3 py-2 text-base font-bold border border-slate-300 rounded-xl"
                 />
               </div>
               <div>
@@ -1392,7 +1394,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   value={pwConfirmDraft}
                   onChange={(e) => setPwConfirmDraft(e.target.value)}
                   placeholder="••••••"
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                  className="w-full min-h-[44px] px-3 py-2 text-base font-bold border border-slate-300 rounded-xl"
                 />
               </div>
               {pwError && (
@@ -1404,14 +1406,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <button
                   type="submit"
                   disabled={savingPassword}
-                  className="flex-1 min-h-[42px] bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+                  className="flex-1 min-h-[44px] bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs sm:text-sm font-extrabold rounded-xl cursor-pointer"
                 >
                   {savingPassword ? 'جاري الحفظ...' : 'حفظ بيانات الدخول'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setPasswordModalOpen(false)}
-                  className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                  className="min-h-[44px] px-4 bg-slate-100 text-slate-800 text-xs sm:text-sm font-bold rounded-xl cursor-pointer"
                 >
                   إلغاء
                 </button>
@@ -1428,7 +1430,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           onClick={() => setAddSubModalOpen(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl"
+            className="bg-white rounded-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
@@ -1460,7 +1462,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     value={newSubNumber}
                     onChange={(e) => setNewSubNumber(e.target.value)}
                     placeholder="مثال: 1123 أو 45"
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                    className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-xl"
                   />
                 </div>
                 <div>
@@ -1473,7 +1475,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     value={newSubMeter}
                     onChange={(e) => setNewSubMeter(e.target.value)}
                     placeholder="اختياري"
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                    className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-xl"
                   />
                 </div>
               </div>
@@ -1486,7 +1488,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   value={newSubName}
                   onChange={(e) => setNewSubName(e.target.value)}
                   placeholder="الاسم الثلاثي"
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                  className="w-full min-h-[44px] px-3 py-2 text-base font-bold border border-slate-300 rounded-xl"
                 />
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1503,7 +1505,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                       setNewSubPhone(e.target.value.replace(/\D/g, '').slice(0, 9))
                     }
                     placeholder="77xxxxxxx"
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                    className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-xl"
                   />
                 </div>
                 <div>
@@ -1515,7 +1517,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     value={newSubZone}
                     onChange={(e) => setNewSubZone(e.target.value)}
                     placeholder="شارع عام"
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                    className="w-full min-h-[44px] px-3 py-2 text-base font-bold border border-slate-300 rounded-xl"
                   />
                 </div>
               </div>
@@ -1530,7 +1532,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     step="0.01"
                     value={newSubPrevReading}
                     onChange={(e) => setNewSubPrevReading(e.target.value)}
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                    className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-xl"
                   />
                 </div>
                 <div>
@@ -1542,7 +1544,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     min={0}
                     value={newSubPrevDebt}
                     onChange={(e) => setNewSubPrevDebt(e.target.value)}
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                    className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-xl"
                   />
                 </div>
               </div>
@@ -1555,14 +1557,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <button
                   type="submit"
                   disabled={savingNewSub}
-                  className="flex-1 min-h-[42px] bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+                  className="flex-1 min-h-[44px] bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs sm:text-sm font-extrabold rounded-xl cursor-pointer"
                 >
                   {savingNewSub ? 'جاري الحفظ...' : 'حفظ المشترك'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setAddSubModalOpen(false)}
-                  className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                  className="min-h-[44px] px-4 bg-slate-100 text-slate-800 text-xs sm:text-sm font-bold rounded-xl cursor-pointer"
                 >
                   إلغاء
                 </button>

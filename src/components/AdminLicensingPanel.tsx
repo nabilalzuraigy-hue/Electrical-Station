@@ -271,13 +271,18 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   );
 
   useEffect(() => {
-    if (adminToken && isAuthorizedAdminUser(auth.currentUser)) {
+    if (!adminToken) return;
+    if (isAuthorizedAdminUser(auth.currentUser)) {
       if (!autoRestoredRef.current) {
         autoRestoredRef.current = true;
         void syncOverviewSilentlyOnMount();
       } else {
         void loadAdminData();
       }
+      return;
+    }
+    if (!isCloudAdminToken(adminToken)) {
+      void loadAdminData();
     }
   }, [adminToken, cloudSyncTick, syncOverviewSilentlyOnMount, loadAdminData]);
 
@@ -709,7 +714,10 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
 
 
-  if (!adminToken || !isAuthorizedAdminUser(auth.currentUser)) {
+  if (
+    !adminToken ||
+    (isCloudAdminToken(adminToken) && !isAuthorizedAdminUser(auth.currentUser))
+  ) {
     return (
       <div className="max-w-md mx-auto py-10">
         <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-5">
@@ -748,16 +756,16 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   return (
     <div className="space-y-8">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-6">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
-            <ShieldCheck className="w-6 h-6 text-teal-700" />
-            لوحة الأدمن المطور · الصلاحية المطلقة
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-5 sm:pb-6">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 flex items-center gap-2">
+            <ShieldCheck className="w-6 h-6 text-teal-700 shrink-0" />
+            <span className="leading-snug">لوحة الأدمن المطور · الصلاحية المطلقة</span>
           </h1>
-          <p className="text-sm text-slate-600 mt-1">
+          <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
             توليد أكواد مديري المحطات والمحصّلين يدوياً، ورفع كشوفات Excel للمشتركين لكل محطة معزولة.{' '}
             <span dir="ltr" className="font-mono-nums text-xs text-teal-700 font-semibold">
-              ({auth.currentUser?.email || ADMIN_GOOGLE_EMAIL})
+              ({auth.currentUser?.email || 'جلسة الأدمن المطور'})
             </span>
           </p>
         </div>
@@ -789,28 +797,28 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs text-slate-500">المحطات المستقلة</div>
-          <div className="text-2xl font-bold text-slate-900 font-mono-nums mt-2">
+          <div className="text-xl sm:text-2xl font-bold text-slate-900 font-mono-nums mt-2">
             {stations.length}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs text-slate-500">أكواد مديري المحطات</div>
-          <div className="text-2xl font-bold text-teal-700 font-mono-nums mt-2">
+          <div className="text-xl sm:text-2xl font-bold text-teal-700 font-mono-nums mt-2">
             {codes.filter((c) => c.role === 'manager').length}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs text-slate-500">أكواد المحصّلين</div>
-          <div className="text-2xl font-bold text-slate-900 font-mono-nums mt-2">
+          <div className="text-xl sm:text-2xl font-bold text-slate-900 font-mono-nums mt-2">
             {codes.filter((c) => c.role === 'collector').length}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs text-slate-500">إجمالي المشتركين المرفوعين</div>
-          <div className="text-2xl font-bold text-slate-900 font-mono-nums mt-2">
+          <div className="text-xl sm:text-2xl font-bold text-slate-900 font-mono-nums mt-2">
             {stations.reduce((sum, s) => sum + (s.subscriberCount ?? 0), 0)}
           </div>
         </div>
@@ -897,7 +905,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       {/* Main Grid: Manual Code Generator + Admin-Exclusive Excel Upload */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Manual Manager/Collector Code Generator */}
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
           <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
             <KeyRound className="w-5 h-5 text-teal-700" />
             توليد كود يدوي (مدير محطة / محصّل)
@@ -1072,7 +1080,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </section>
 
         {/* Admin-Exclusive Excel Upload (supports 3,000 - 5,000+ subscribers in chunks) */}
-        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-teal-700" />
@@ -1151,7 +1159,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       </div>
 
       {/* Manual Subscriber Creation (for Real Simulation) */}
-      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
@@ -1684,12 +1692,12 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
       {/* Developer-Admin Exclusive Deletion Console for Readings, Receipts & Expenses */}
       {stations.length > 0 && (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
-            <div>
+            <div className="min-w-0">
               <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <Lock className="w-4 h-4 text-rose-700" />
-                إدارة ومسح القراءات وسندات القبض والمصاريف (صلاحية الأدمن المطور فقط)
+                <Lock className="w-4 h-4 text-rose-700 shrink-0" />
+                <span>إدارة ومسح القراءات وسندات القبض والمصاريف (صلاحية الأدمن المطور فقط)</span>
               </h2>
               <p className="text-xs text-slate-600 mt-1">
                 لا يمتلك مدير المحطة أو المحصّل أي صلاحية لحذف أي قراءة أو سند أو مصروف. المسح يتم من هنا حصراً.
@@ -1698,7 +1706,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
             <select
               value={inspectStationId}
               onChange={(e) => setInspectStationId(e.target.value)}
-              className="min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-lg bg-white"
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
             >
               {stations.map((st) => (
                 <option key={st.stationId} value={st.stationId}>

@@ -1685,14 +1685,13 @@ async function startServer() {
     '/api/admin/app-freeze',
     requireAdminOrFirebaseAdmin,
     (req, res) => {
-      const session = (req as Request & { adminSession: SessionPayload })
-        .adminSession;
+      const session = (req as Request & { session?: SessionPayload }).session;
       const appFrozen = Boolean(req.body?.appFrozen);
       const nowIso = new Date().toISOString();
       store.appFrozen = appFrozen;
       store.appFrozenMessage = GLOBAL_APP_FREEZE_MSG;
       store.appFrozenUpdatedAt = nowIso;
-      store.appFrozenUpdatedBy = session.name || 'الأدمن المطور';
+      store.appFrozenUpdatedBy = session?.name || 'الأدمن المطور';
       saveStore(store);
       res.json({
         appFrozen: store.appFrozen,

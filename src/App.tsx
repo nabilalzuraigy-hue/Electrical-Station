@@ -20,6 +20,7 @@ import { isCloudAdminToken } from './lib/cloudAdminStore';
 import {
   clearDeveloperSession,
   clearDeviceBinding,
+  loadDeveloperSession,
   saveDeveloperSession,
 } from './lib/devicePinAuth';
 import {
@@ -160,8 +161,19 @@ function StationWorkspace() {
             setAdminToken(res.token);
             setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
           } else if (active) {
-            setAdminToken(null);
-            await clearDeveloperSession();
+            const savedDev = await loadDeveloperSession();
+            if (!active) return;
+            if (savedDev?.token && !isCloudAdminToken(savedDev.token)) {
+              setAdminToken(savedDev.token);
+              setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
+            } else {
+              setAdminToken((prev) =>
+                prev && !isCloudAdminToken(prev) ? prev : null,
+              );
+              if (savedDev?.token && isCloudAdminToken(savedDev.token)) {
+                await clearDeveloperSession();
+              }
+            }
           }
         } catch {
           // Non-blocking on startup
