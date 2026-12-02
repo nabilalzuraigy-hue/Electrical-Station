@@ -253,40 +253,6 @@ export function normalizeCodeForHash(raw: string): string {
     .replace(/[^A-Z0-9-]/g, '');
 }
 
-export function normalizeArabicIdentifierForHash(raw: string): string {
-  return raw
-    .trim()
-    .replace(/\s+/g, ' ')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .toLowerCase();
-}
-
-export function normalizePhoneForHash(raw: string): string {
-  const digits = raw
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/\D/g, '');
-  if (digits.startsWith('00967')) return digits.slice(5);
-  if (digits.startsWith('967') && digits.length >= 11) return digits.slice(3);
-  if (digits.startsWith('0') && digits.length === 10) return digits.slice(1);
-  return digits;
-}
-
 export async function computeStaffAccessHash(code: string): Promise<string> {
   return sha256Hex(`staff:${normalizeCodeForHash(code)}`);
-}
-
-export async function computeSubscriberPortalHash(
-  identifier: string,
-  phone: string,
-  kind: 'name' | 'meter' = 'name',
-): Promise<string> {
-  const normPhone = normalizePhoneForHash(phone);
-  if (kind === 'meter') {
-    return sha256Hex(`sub_meter:${identifier.trim().toLowerCase()}:${normPhone}`);
-  }
-  return sha256Hex(
-    `sub_name:${normalizeArabicIdentifierForHash(identifier)}:${normPhone}`,
-  );
 }

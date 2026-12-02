@@ -19,6 +19,7 @@ import {
 import {
   createOrUpdateAccountantInCloud,
   fetchStationAccountingInitial,
+  issueAccountantActivationCode,
   toggleAccountantActiveStatus,
 } from '../lib/accountant';
 import {
@@ -75,6 +76,8 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
   const [accBusy, setAccBusy] = useState(false);
   const [accError, setAccError] = useState<string | null>(null);
   const [accSuccess, setAccSuccess] = useState<string | null>(null);
+  const [issuedAccCode, setIssuedAccCode] = useState<string | null>(null);
+  const [copiedAccCode, setCopiedAccCode] = useState<string | null>(null);
 
   const managerCode =
     staffToken.startsWith('cloud_')
@@ -164,6 +167,51 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
     }
   };
 
+  const handleIssueAccountantCode = async (existingAcc?: AccountantProfile) => {
+    setAccError(null);
+    setAccSuccess(null);
+    setIssuedAccCode(null);
+    const targetName = existingAcc ? existingAcc.name : accName.trim();
+    if (targetName.length < 2) {
+      setAccError('يرجى إدخال اسم المحاسب أولاً لتوليد كود التفعيل.');
+      return;
+    }
+    setAccBusy(true);
+    try {
+      const res = await issueAccountantActivationCode({
+        stationId: state.station.stationId,
+        stationName: state.station.stationName,
+        accountantId: existingAcc?.id,
+        name: targetName,
+        phone: existingAcc ? existingAcc.phone : accPhone,
+        password: existingAcc ? undefined : accPassword,
+        existingActivationCode: existingAcc?.activationCode,
+        createdBy: managerName || 'مدير المحطة',
+        managerCode,
+        staffToken: staffToken.startsWith('cloud_') ? undefined : staffToken,
+      });
+      setAccountants((prev) => [
+        res.accountant,
+        ...prev.filter((a) => a.id !== res.accountant.id),
+      ]);
+      setIssuedAccCode(res.activationCode);
+      setAccSuccess(
+        `تم إصدار كود تفعيل المحاسب (${res.accountant.name}): ${res.activationCode}`,
+      );
+      if (!existingAcc) {
+        setAccName('');
+        setAccPhone('');
+        setAccPassword('');
+      }
+    } catch (err) {
+      setAccError(
+        err instanceof Error ? err.message : 'تعذر توليد كود تفعيل المحاسب.',
+      );
+    } finally {
+      setAccBusy(false);
+    }
+  };
+
   const handleToggleAccountant = async (acc: AccountantProfile) => {
     setAccError(null);
     setAccBusy(true);
@@ -185,11 +233,16 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
     }
   };
 
-  const handleCopy = async (txt: string) => {
+  const handleCopy = async (txt: string, accTag?: string) => {
     try {
       await navigator.clipboard.writeText(txt);
-      setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 1800);
+      if (accTag) {
+        setCopiedAccCode(accTag);
+        setTimeout(() => setCopiedAccCode(null), 1800);
+      } else {
+        setCopiedCode(true);
+        setTimeout(() => setCopiedCode(false), 1800);
+      }
     } catch {
       // ignore
     }
@@ -258,15 +311,15 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
         )}
       </div>
 
-      {/* 2. Accountant Management (Locked strictly to this 1 station, phone + password) */}
+      {/* 2. Accountant Management (Locked strictly to this 1 station, phone + password OR ACC-... code) */}
       <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
         <div>
           <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-slate-700" />
-            محاسبو المحطة (دخول برقم الهاتف + كلمة المرور)
+            محاسبو المحطة (برقم الهاتف + كلمة المرور أو كود التفعيل)
           </div>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            يرتبط المحاسب بهذه المحطة فقط ({state.station.stationName}) ويدخل من صفحة الدخول الرئيسية برقم هاتف يمني (9 أرقام بدون +967) وكلمة مرور.
+            بدون مدة صلاحية (يعمل حتى إيقافه من المدير) · يرتبط بمحطة ({state.station.stationName}) فقط ويدخل برقم الهاتف وكلمة المرور أو بكود التفعيل (ACC-...) مع إمكانية تعيين كلمة مروره لاحقاً.
           </p>
         </div>
 
@@ -294,14 +347,23 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
             placeholder="كلمة مرور (4+ أحرف)"
             className="min-h-[42px] px-3 py-2 text-xs font-bold bg-white border border-slate-300 rounded-lg"
           />
-          <div className="sm:col-span-3">
+          <div className="sm:col-span-3 flex flex-wrap items-center gap-2">
             <button
               type="submit"
               disabled={accBusy}
               className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              {accBusy ? 'جاري الحفظ...' : 'إضافة / تحديث محاسب'}
+              {accBusy ? 'جاري الحفظ...' : 'إضافة / تحديث (هاتف + كلمة مرور)'}
+            </button>
+            <button
+              type="button"
+              disabled={accBusy}
+              onClick={() => void handleIssueAccountantCode()}
+              className="px-4 py-2 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              توليد كود تفعيل للمحاسب (ACC-...)
             </button>
           </div>
         </form>
@@ -312,42 +374,88 @@ export const ManagerStaffManagementCard: React.FC<ManagerStaffManagementCardProp
             {accSuccess}
           </p>
         )}
+        {issuedAccCode && (
+          <div className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-xs">
+            <span className="font-bold text-emerald-900">
+              كود تفعيل المحاسب:{' '}
+              <span dir="ltr" className="font-mono-nums text-sm mr-1">
+                {issuedAccCode}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCopy(issuedAccCode, issuedAccCode)}
+              className="px-2.5 py-1 bg-white border border-emerald-300 rounded text-emerald-800 font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Copy className="w-3 h-3" />
+              {copiedAccCode === issuedAccCode ? 'تم النسخ' : 'نسخ'}
+            </button>
+          </div>
+        )}
 
         {accountants.length > 0 && (
           <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg">
             {accountants.map((acc) => (
               <div
                 key={acc.id}
-                className="px-3 py-2.5 flex items-center justify-between gap-2 text-xs"
+                className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
               >
-                <div>
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-bold text-slate-900">{acc.name}</span>
-                  <span dir="ltr" className="mr-2 font-mono-nums text-slate-500">
-                    {acc.phone}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={accBusy}
-                  onClick={() => void handleToggleAccountant(acc)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
-                    acc.active
-                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-rose-50 hover:text-rose-800'
-                      : 'bg-rose-50 text-rose-800 border border-rose-200 hover:bg-emerald-50 hover:text-emerald-800'
-                  }`}
-                >
-                  {acc.active ? (
-                    <>
-                      <UserCheck className="w-3 h-3" />
-                      مفعّل (إيقاف)
-                    </>
-                  ) : (
-                    <>
-                      <UserX className="w-3 h-3" />
-                      موقوف (تفعيل)
-                    </>
+                  {acc.phone && (
+                    <span dir="ltr" className="font-mono-nums text-slate-500">
+                      {acc.phone}
+                    </span>
                   )}
-                </button>
+                  {acc.activationCode && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(acc.activationCode!, acc.activationCode)
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-50 border border-teal-200 text-teal-800 font-mono-nums font-bold text-[11px] cursor-pointer"
+                    >
+                      <span dir="ltr">{acc.activationCode}</span>
+                      <Copy className="w-3 h-3" />
+                      {copiedAccCode === acc.activationCode ? 'نُسخ' : ''}
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {!acc.activationCode && (
+                    <button
+                      type="button"
+                      disabled={accBusy}
+                      onClick={() => void handleIssueAccountantCode(acc)}
+                      className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <KeyRound className="w-3 h-3" />
+                      إصدار كود
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={accBusy}
+                    onClick={() => void handleToggleAccountant(acc)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                      acc.active
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-rose-50 hover:text-rose-800'
+                        : 'bg-rose-50 text-rose-800 border border-rose-200 hover:bg-emerald-50 hover:text-emerald-800'
+                    }`}
+                  >
+                    {acc.active ? (
+                      <>
+                        <UserCheck className="w-3 h-3" />
+                        مفعّل (إيقاف)
+                      </>
+                    ) : (
+                      <>
+                        <UserX className="w-3 h-3" />
+                        موقوف (تفعيل)
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             ))}
           </div>

@@ -440,6 +440,26 @@ export async function cloudAdminDeleteAccessCode(
   return { deleted: true, code };
 }
 
+function parseValidRealSubNum(raw: unknown): string {
+  const digits = String(raw ?? '')
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  if (!digits) {
+    throw new Error('رقم المشترك مطلوب ولا يمكن أن يكون فارغاً.');
+  }
+  if (!/^\d+$/.test(digits)) {
+    throw new Error(`رقم المشترك غير صالح (${digits}). يجب أن يكون رقماً صحيحاً من 1 إلى 8999.`);
+  }
+  const n = Number(digits);
+  if (n >= 9001 && n <= 9020) {
+    throw new Error(`الرقم ${n} مخصص لوضع التجربة فقط (9001–9020).`);
+  }
+  if (!Number.isInteger(n) || n < 1 || n > 8999) {
+    throw new Error(`رقم المشترك (${n}) خارج النطاق المسموح (1 إلى 8999).`);
+  }
+  return String(n);
+}
+
 export async function cloudAdminUploadSubscribersChunked(params: {
   stationId: string;
   subscribers: Subscriber[];
@@ -457,12 +477,22 @@ export async function cloudAdminUploadSubscribersChunked(params: {
 
   const total = params.subscribers.length;
   const now = new Date().toISOString();
+  const seenInBatch = new Set<string>();
   for (let i = 0; i < total; i++) {
     const sub = params.subscribers[i];
-    const id = normalizeId(sub.id || `sub_${sub.meterNumber}`);
+    const subNum = parseValidRealSubNum(
+      sub.subscriberNumber || sub.id?.replace(/^sub_/, ''),
+    );
+    if (seenInBatch.has(subNum)) {
+      throw new Error(`رقم المشترك (${subNum}) مكرر في الملف.`);
+    }
+    seenInBatch.add(subNum);
+    const id = normalizeId(`sub_${subNum}`);
     bucket.subscribers[id] = {
       ...sub,
       id,
+      subscriberNumber: subNum,
+      meterNumber: (sub.meterNumber || '').trim(),
       syncStatus: 'synced',
       updatedAt: sub.updatedAt || now,
     };
@@ -479,15 +509,17 @@ export async function cloudAdminFetchStationSubscribers(
 ): Promise<Subscriber[]> {
   const vault = await loadCloudVault();
   const bucket = vault.stationData[stationId] ?? emptyBucket();
-  return Object.values(bucket.subscribers)
-    .sort((a, b) => a.sequenceOrder - b.sequenceOrder)
-    .map((s) => ({ ...s, syncStatus: 'synced' as const }));
+  return Object.values(bucket.subscribers).map((s) => ({
+    ...s,
+    syncStatus: 'synced' as const,
+  }));
 }
 
 export async function cloudAdminCreateManualSubscriber(params: {
   stationId: string;
+  subscriberNumber: string;
   subscriberName: string;
-  meterNumber: string;
+  meterNumber?: string;
   phone: string;
   previousReading: number;
   previousDebtYer: number;
@@ -500,14 +532,28 @@ export async function cloudAdminCreateManualSubscriber(params: {
     throw new Error('المحطة غير موجودة.');
   }
   const bucket = vault.stationData[params.stationId] ?? emptyBucket();
+  const subNum = parseValidRealSubNum(params.subscriberNumber);
+  const id = normalizeId(`sub_${subNum}`);
+  const dup = Object.values(bucket.subscribers).some(
+    (s) =>
+      s.id === id ||
+      String(s.subscriberNumber || s.id.replace(/^sub_/, '')).trim() === subNum,
+  );
+  if (dup) {
+    throw new Error(`رقم المشترك (${subNum}) مسجل مسبقاً في هذه المحطة.`);
+  }
+
   const now = new Date().toISOString();
-  const id = normalizeId(`sub_${params.meterNumber}`);
+  const meterClean = (params.meterNumber ?? '').trim();
   const seq =
     params.sequenceOrder ?? Object.keys(bucket.subscribers).length + 1;
 
   const subscriber: Subscriber = {
     id,
-    meterNumber: params.meterNumber.trim(),
+    subscriberNumber: subNum,
+    meterNumber: meterClean,
+    needsMeterNumberCompletion: !meterClean,
+    needsMeterReview: false,
     subscriberName: params.subscriberName.trim(),
     phone: params.phone.trim() || '770000000',
     previousReading: Math.max(0, Number(params.previousReading) || 0),

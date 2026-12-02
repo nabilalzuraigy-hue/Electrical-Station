@@ -4,8 +4,6 @@ import {
   Camera,
   Copy,
   Download,
-  Eye,
-  Lock,
   MapPin,
   MessageCircle,
   MessageSquare,
@@ -28,13 +26,12 @@ import {
   saveStationLocalState,
   sendCollectorLocationInCloud,
   sendInstantManagerAlert,
-  verifyMeterPhotoWithGemini,
   type StationLocalState,
 } from '../lib/offlineDb';
 import {
-  extractMeterReadingFromImage,
-  type MeterOcrResult,
-} from '../lib/meterOcr';
+  enqueueSilentMeterMatch,
+  processPendingMatchQueue,
+} from '../lib/silentMatchQueue';
 import {
   loadLocalMeterPhotos,
   markLocalMeterPhotosSent,
@@ -236,11 +233,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [selectedZone, setSelectedZone] = useState('all');
   const [selectedSubscriberId, setSelectedSubscriberId] = useState<string>('');
 
-  // OCR & Native Camera Capture State
-  const [ocrResult, setOcrResult] = useState<MeterOcrResult | null>(null);
-  const [extractingReading, setExtractingReading] = useState(false);
+  // Manual Reading Input State
   const [finalReadingInput, setFinalReadingInput] = useState('');
-  const [showEnhancedPreview, setShowEnhancedPreview] = useState(false);
 
   // Proof photo (IndexedDB local memory) & Billing
   const [proofPhotoUrl, setProofPhotoUrl] = useState<string>('');
@@ -255,8 +249,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [ocrHint, setOcrHint] = useState<string | null>(null);
   const [cashPaidInput, setCashPaidInput] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [aiRedAlertNotice, setAiRedAlertNotice] = useState<string | null>(null);
-  const [verifyingWithAi, setVerifyingWithAi] = useState(false);
   const [savedInvoiceText, setSavedInvoiceText] = useState<string | null>(null);
   const [copiedInvoice, setCopiedInvoice] = useState(false);
   const [gpsEnabled, setGpsEnabled] = useState(false);
@@ -319,6 +311,15 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       active = false;
     };
   }, [state.station.stationId]);
+
+  // Silently retry queued pending_match verifications when online (e.g., next day after 429 quota)
+  useEffect(() => {
+    if (!isOnline || isManagerPreview || !state.station.stationId) return;
+    void processPendingMatchQueue({
+      stationId: state.station.stationId,
+      staffToken,
+    });
+  }, [isOnline, isManagerPreview, state.station.stationId, staffToken]);
 
 
   const resolvedCollectorName =
@@ -424,28 +425,28 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
   const routeSubscribers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return [...state.subscribers]
-      .sort((a, b) => a.sequenceOrder - b.sequenceOrder)
-      .filter((sub) => {
-        if (
-          !subscriberMatchesAssignedZones(
-            sub.zoneStreet,
-            assignedZones,
-            sub.importedLocally,
-          )
-        ) {
-          return false;
-        }
-        if (selectedZone !== 'all' && sub.zoneStreet !== selectedZone)
-          return false;
-        if (!q) return true;
-        return (
-          sub.meterNumber.toLowerCase().includes(q) ||
-          sub.meterNumber.slice(-4).toLowerCase().includes(q) ||
-          sub.subscriberName.toLowerCase().includes(q) ||
-          sub.phone.includes(q)
-        );
-      });
+    return state.subscribers.filter((sub) => {
+      if (
+        !subscriberMatchesAssignedZones(
+          sub.zoneStreet,
+          assignedZones,
+          sub.importedLocally,
+        )
+      ) {
+        return false;
+      }
+      if (selectedZone !== 'all' && sub.zoneStreet !== selectedZone)
+        return false;
+      if (!q) return true;
+      const subNum = (sub.subscriberNumber || sub.id.replace(/^sub_/, '')).toLowerCase();
+      return (
+        subNum.includes(q) ||
+        sub.meterNumber.toLowerCase().includes(q) ||
+        sub.meterNumber.slice(-4).toLowerCase().includes(q) ||
+        sub.subscriberName.toLowerCase().includes(q) ||
+        sub.phone.includes(q)
+      );
+    });
   }, [state.subscribers, searchTerm, selectedZone, assignedZones]);
 
   const selectedSubscriber: Subscriber | undefined = useMemo(
@@ -515,10 +516,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   }
 
   const resetReadingWorkspace = () => {
-    setOcrResult(null);
-    setExtractingReading(false);
     setFinalReadingInput('');
-    setShowEnhancedPreview(false);
     setCashPaidInput('');
     setProofPhotoUrl('');
     setProofSizeKb(0);
@@ -528,8 +526,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setNoPhotoReasonInput('');
     setOcrHint(null);
     setValidationError(null);
-    setAiRedAlertNotice(null);
-    setVerifyingWithAi(false);
     setSavedInvoiceText(null);
     setApprovedReadingSession(null);
     setLowerModalOpen(false);
@@ -590,10 +586,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     if (selectedSubscriber) {
       clearCollectorDraftPhoto(state.station.stationId, selectedSubscriber.id);
     }
-    setOcrResult(null);
-    setExtractingReading(false);
     setFinalReadingInput('');
-    setShowEnhancedPreview(false);
     setProofPhotoUrl('');
     setProofSizeKb(0);
     setCurrentPhotoEntryId(null);
@@ -610,45 +603,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     ? computeSubscriber3MonthAvgKwh(selectedSubscriber, state.readings)
     : 0;
 
-  const runAutoMeterExtraction = async (
-    dataUrl: string,
-    _sizeKb: number,
-    prevVal: number,
-  ) => {
-    setExtractingReading(true);
-    setOcrResult(null);
-    setValidationError(null);
-    setOcrHint(null);
-
-    try {
-      const result = await extractMeterReadingFromImage({
-        imageDataUrl: dataUrl,
-        stationId: state.station.stationId,
-        staffToken,
-        previousReading: prevVal,
-        avg3MonthsKwh,
-      });
-
-      setExtractingReading(false);
-      setOcrResult(result);
-
-      if (!result.accepted || result.reading === null) {
-        setPhotoStatus(null);
-        setOcrHint('تعذرت القراءة الآلية — يمكنك كتابة القراءة يدوياً والاعتماد مباشرة.');
-        return;
-      }
-
-      setFinalReadingInput((prev) => (prev.trim() ? prev : String(result.reading)));
-      setPhotoStatus(null);
-      setOcrHint(null);
-      setValidationError(null);
-    } catch {
-      setExtractingReading(false);
-      setPhotoStatus(null);
-      setOcrHint('تعذرت القراءة الآلية — يمكنك كتابة القراءة يدوياً والاعتماد مباشرة.');
-    }
-  };
-
   const handlePhotoUpload = async (
     event: React.ChangeEvent<HTMLInputElement>,
   ) => {
@@ -660,8 +614,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setManualNoPhotoMode(false);
     setNoPhotoReasonInput('');
     setApprovedReadingSession(null);
-    setPhotoStatus('جاري ربط الصورة بالقراءة الحالية...');
-    setShowEnhancedPreview(false);
+    setPhotoStatus(null);
 
     try {
       let dataUrl = '';
@@ -707,15 +660,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       } catch {
         // Keep bound proofPhotoUrl even if IndexedDB storage fails
       }
-
-      const currentBaseline = getSubscriberPreviousBaseline(
-        selectedSubscriber,
-        state.readings,
-      );
-      await runAutoMeterExtraction(dataUrl, sizeKb, currentBaseline);
     } catch {
       setPhotoStatus(null);
-      setOcrHint('تعذرت القراءة الآلية — يمكنك كتابة القراءة يدوياً.');
     } finally {
       event.target.value = '';
     }
@@ -925,7 +871,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     : selectedSubscriber
       ? getSubscriberPreviousBaseline(selectedSubscriber, state.readings)
       : 0;
-  const ocrOriginalReading = ocrResult?.accepted ? ocrResult.reading : null;
   const normalizedFinalInput = normalizeAsciiDigits(finalReadingInput);
   const parsedFinalInput = Number(normalizedFinalInput);
 
@@ -939,11 +884,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const trimmedNoPhotoReason = noPhotoReasonInput.trim();
   const isManualNoPhotoApproved = Boolean(!proofPhotoUrl && manualNoPhotoMode && trimmedNoPhotoReason);
   const hasPhotoOrManualReason = Boolean(proofPhotoUrl) || isManualNoPhotoApproved;
-
-  const isManuallyEdited =
-    ocrOriginalReading !== null &&
-    activeFinalReading !== null &&
-    activeFinalReading !== ocrOriginalReading;
 
   const isClosedHouseZero = activeApprovedSession
     ? activeApprovedSession.isClosedHouseZero
@@ -1178,8 +1118,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
     const isManualNoPhoto = Boolean(options?.manualNoPhoto);
     const cleanNoPhotoReason = (options?.noPhotoReason ?? '').trim().slice(0, 300);
-    const isManualWithoutOcr =
-      ocrOriginalReading === null && activeFinalReading !== null;
     const effectivePhoto = isManualNoPhoto
       ? ''
       : options?.overridePhotoUrl || proofPhotoUrl;
@@ -1187,71 +1125,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     const photoEntryIdToUpdate = isManualNoPhoto ? null : currentPhotoEntryId;
     const enteredReadingVal = activeFinalReading;
 
-    // Run Vision verification when Admin-enabled (skip when manual no-photo or offline)
-    let aiVerificationStatus: MeterReading['aiVerificationStatus'] =
-      !isManualNoPhoto && stateRef.current.station.aiPhotoVerificationEnabled
-        ? 'pending_offline'
-        : 'skipped';
-    let aiDetectedReading: number | undefined;
-    let aiConfidence: number | undefined;
-    let aiVerificationReason: string | undefined;
-    let aiMismatchTriggered = false;
-    let aiServerAlert: ManagerAlert | null = null;
+    // Silent background match only (never shown or blocking on Collector)
+    const aiVerificationStatus: MeterReading['aiVerificationStatus'] =
+      !isManualNoPhoto && effectivePhoto ? 'pending_offline' : 'skipped';
 
-    setAiRedAlertNotice(null);
-    if (
-      !isManualNoPhoto &&
-      stateRef.current.station.aiPhotoVerificationEnabled &&
-      effectivePhoto &&
-      isOnline &&
-      staffToken &&
-      !isManagerPreview
-    ) {
-      setVerifyingWithAi(true);
-      try {
-        const aiRes = await verifyMeterPhotoWithGemini({
-          staffToken,
-          stationId: stateRef.current.station.stationId,
-          imageBase64: effectivePhoto,
-          claimedReading: enteredReadingVal,
-          previousReading: currentBaseline,
-          subscriberId: targetSubId,
-          subscriberName: targetSub.subscriberName,
-          meterNumber: targetSub.meterNumber,
-          readingId,
-          collectorName,
-        });
-        aiConfidence = aiRes.confidence;
-        if (aiRes.detectedReading !== null) {
-          aiDetectedReading = aiRes.detectedReading;
-        }
-        if (aiRes.matched) {
-          aiVerificationStatus = 'matched';
-        } else {
-          aiVerificationStatus = 'mismatch';
-          aiVerificationReason = aiRes.discrepancyReason;
-          aiMismatchTriggered = true;
-          if (aiRes.alert) {
-            aiServerAlert = {
-              ...aiRes.alert,
-              syncStatus: 'synced',
-              serverSynced: true,
-              firestoreSynced: false,
-            };
-          }
-          setAiRedAlertNotice(
-            `تنبيه أحمر فوري: ${aiRes.discrepancyReason || `صورة العداد (${aiRes.detectedReading ?? 'غير مقروءة'}) لا تطابق القراءة المدخلة (${enteredReadingVal})`}`,
-          );
-        }
-      } catch {
-        aiVerificationStatus = 'pending_offline';
-      } finally {
-        setVerifyingWithAi(false);
-      }
-    }
-
-    const requiresManagerApproval =
-      Boolean(options?.lowerReason) || aiMismatchTriggered;
+    const requiresManagerApproval = Boolean(options?.lowerReason);
 
     const newReading: MeterReading = {
       id: readingId,
@@ -1275,16 +1153,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             readingNote: `اعتماد يدوي بدون صورة: ${cleanNoPhotoReason}`,
           }
         : {}),
-      readingSource:
-        isManualNoPhoto || isManuallyEdited || isManualWithoutOcr
-          ? 'manual_override'
-          : 'camera_ocr',
-      ocrConfidence: ocrResult?.confidence ?? 0,
-      ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
-      wasManuallyEdited: isManualNoPhoto || isManuallyEdited || isManualWithoutOcr,
-      ...(isManualNoPhoto || isManuallyEdited || isManualWithoutOcr
-        ? { editedAt: now }
-        : {}),
+      readingSource: 'manual_override',
+      ocrConfidence: 0,
+      wasManuallyEdited: true,
+      editedAt: now,
       approvalStatus: requiresManagerApproval ? 'pending_manager' : 'approved',
       ...(options?.lowerReason ? { lowerReadingReason: options.lowerReason } : {}),
       ...(options?.newMeterNumber ? { newMeterNumber: options.newMeterNumber } : {}),
@@ -1298,9 +1170,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       highConsumptionWarning:
         avg3MonthsKwh > 0 && computedConsumption > avg3MonthsKwh * 3,
       aiVerificationStatus,
-      ...(typeof aiDetectedReading === 'number' ? { aiDetectedReading } : {}),
-      ...(typeof aiConfidence === 'number' ? { aiConfidence } : {}),
-      ...(aiVerificationReason ? { aiVerificationReason } : {}),
       ...(gpsPosition
         ? {
             gpsLat: gpsPosition.lat,
@@ -1357,7 +1226,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         meterNumber: targetSub.meterNumber,
         collectorName,
         collectorCode: resolvedCollectorCode || undefined,
-        ...(ocrOriginalReading !== null ? { ocrOriginalReading } : {}),
         editedReading: enteredReadingVal,
         previousReading: currentBaseline,
         difference: Math.round((enteredReadingVal - currentBaseline) * 100) / 100,
@@ -1462,7 +1330,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     });
 
     const updatedSubRecord = updatedSubscribers.find((s) => s.id === targetSubId);
-    const localAlerts = aiServerAlert ? [aiServerAlert, ...alertsToQueue] : alertsToQueue;
+    const localAlerts = alertsToQueue;
 
     const nextLocalState: StationLocalState = {
       ...latestBeforeSave,
@@ -1556,6 +1424,30 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       }
     }
 
+    if (!isManualNoPhoto && effectivePhoto && !isManagerPreview) {
+      void enqueueSilentMeterMatch({
+        stationId: nextLocalState.station.stationId,
+        readingId,
+        subscriberId: targetSubId,
+        subscriberNumber:
+          targetSub.subscriberNumber || targetSubId.replace(/^sub_/, ''),
+        meterNumber: targetSub.meterNumber,
+        subscriberName: targetSub.subscriberName,
+        collectorCode: resolvedCollectorCode || collectorUid,
+        collectorName,
+        claimedReading: enteredReadingVal,
+        photoDataUrl: effectivePhoto,
+        capturedAt: now,
+      }).then((enqueued) => {
+        if (enqueued && isOnline) {
+          void processPendingMatchQueue({
+            stationId: nextLocalState.station.stationId,
+            staffToken,
+          });
+        }
+      });
+    }
+
     // Immediate non-blocking background dispatch (text-only) + 10s -> 30s silent retry if queued
     void dispatchReadingToCloudBackground({
       stationId: nextLocalState.station.stationId,
@@ -1634,10 +1526,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       setValidationError('يرجى إدخال سبب عدم التصوير أولاً.');
       return;
     }
-    if (extractingReading) {
-      setValidationError('يرجى الانتظار حتى تكتمل قراءة العداد.');
-      return;
-    }
     if (activeFinalReading === null) {
       setValidationError('يرجى كتابة رقم القراءة الحالية أولاً.');
       return;
@@ -1695,10 +1583,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     }
     if (!proofPhotoUrl && manualNoPhotoMode && !trimmedNoPhotoReason) {
       setValidationError('يرجى إدخال سبب عدم التصوير أولاً.');
-      return;
-    }
-    if (extractingReading) {
-      setValidationError('يرجى الانتظار حتى تكتمل قراءة العداد.');
       return;
     }
     if (activeFinalReading === null) {
@@ -1832,14 +1716,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           </div>
         </div>
 
-        {state.station.aiPhotoVerificationEnabled && (
-          <div className="text-xs font-bold text-slate-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-              مطابقة صورة العداد مع رقم القراءة مفعّلة ومشفّرة — أي اختلاف يطلق تنبيهاً أحمر فورياً للمدير.
-            </span>
-          </div>
-        )}
         {gpsStatusText && (
           <div className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex items-center gap-2">
             <MapPin className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
@@ -1909,13 +1785,13 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                 >
                   <div className="flex-1 flex items-center gap-3 min-w-0">
                     <div
-                      className={`w-9 h-9 rounded-lg flex items-center justify-center text-xs font-bold font-mono-nums shrink-0 ${
+                      className={`min-w-[2.5rem] h-9 px-1.5 rounded-lg flex items-center justify-center text-xs font-bold font-mono-nums shrink-0 ${
                         active
                           ? 'bg-teal-700 text-white'
                           : 'bg-slate-100 text-slate-700'
                       }`}
                     >
-                      {sub.sequenceOrder}
+                      {sub.subscriberNumber || sub.id.replace(/^sub_/, '')}
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-bold text-slate-900 truncate">
@@ -1923,7 +1799,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5 truncate">
                         عداد{' '}
-                        <span className="font-mono-nums">{sub.meterNumber}</span>{' '}
+                        <span className="font-mono-nums">
+                          {sub.meterNumber || 'بدون عداد'}
+                        </span>{' '}
                         · {sub.zoneStreet} · السابقة{' '}
                         <span className="font-mono-nums">
                           {subBaseline}
@@ -2043,19 +1921,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                   {permissions.canRecordReadings && (
                     <div className="space-y-3">
                       <div className="relative h-52 rounded-xl bg-slate-900 overflow-hidden flex items-center justify-center border border-slate-800">
-                        {showEnhancedPreview &&
-                        (ocrResult?.enhancedPreviewUrl ||
-                          ocrResult?.zoomedBwPreviewUrl) ? (
-                          <img
-                            src={
-                              ocrResult.enhancedPreviewUrl ||
-                              ocrResult.zoomedBwPreviewUrl
-                            }
-                            alt="منطقة شاشة العداد المقصوصة والمحسّنة"
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-contain bg-white"
-                          />
-                        ) : proofPhotoUrl ? (
+                        {proofPhotoUrl ? (
                           <img
                             src={proofPhotoUrl}
                             alt={`صورة العداد ${selectedSubscriber.meterNumber}`}
@@ -2066,7 +1932,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                           <div className="text-center px-4 space-y-2">
                             <ScanLine className="w-8 h-8 text-teal-400 mx-auto" />
                             <p className="text-xs text-slate-200 font-medium">
-                              التقط صورة العداد كاملة كما هي لقراءة الأرقام تلقائياً
+                              التقط صورة العداد ثم أدخل القراءة يدوياً
                             </p>
                           </div>
                         )}
@@ -2084,21 +1950,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                               : 'محفوظة في الهاتف'}
                           </div>
                         )}
-
-                        {proofPhotoUrl &&
-                          (ocrResult?.enhancedPreviewUrl ||
-                            ocrResult?.zoomedBwPreviewUrl) && (
-                            <button
-                              type="button"
-                              onClick={() => setShowEnhancedPreview((v) => !v)}
-                              className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-md bg-slate-950/80 hover:bg-slate-900 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5 text-teal-300" />
-                              {showEnhancedPreview
-                                ? 'الصورة الأصلية'
-                                : 'المنطقة المقصوصة'}
-                            </button>
-                          )}
                       </div>
 
                       <input
@@ -2376,22 +2227,12 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             setApprovedReadingSession(null);
                           }
                         }}
-                        disabled={extractingReading}
-                        placeholder={
-                          extractingReading
-                            ? 'جاري قراءة العداد...'
-                            : 'اكتب أو عدّل القراءة يدوياً'
-                        }
-                        className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 disabled:bg-slate-100"
+                        placeholder="أدخل القراءة يدوياً"
+                        className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
                       />
                       {ocrHint && (
                         <p className="text-[11px] text-amber-800 font-medium mt-1">
                           {ocrHint}
-                        </p>
-                      )}
-                      {isManuallyEdited && activeFinalReading !== null && (
-                        <p className="text-[11px] text-slate-600 font-medium mt-1">
-                          المقروء آلياً ({ocrOriginalReading}) ← المعتمد حالياً ({activeFinalReading})
                         </p>
                       )}
                     </div>
@@ -2425,13 +2266,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     </div>
                   )}
 
-                  {aiRedAlertNotice && (
-                    <div className="flex items-start gap-2.5 text-xs font-bold text-rose-900 bg-rose-100 border-2 border-rose-500 rounded-lg px-3.5 py-3">
-                      <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
-                      <span>{aiRedAlertNotice}</span>
-                    </div>
-                  )}
-
                   {validationError && (
                     <p className="text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
                       {validationError}
@@ -2444,8 +2278,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                       <button
                         type="button"
                         onClick={handleRecapture}
-                        disabled={extractingReading || verifyingWithAi}
-                        className="min-h-[48px] py-3 px-4 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                        className="min-h-[48px] py-3 px-4 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <RotateCcw className="w-4 h-4" />
                         إعادة التقاط
@@ -2454,19 +2287,13 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                         type="button"
                         onClick={() => void handleApproveReadingOnly()}
                         disabled={
-                          extractingReading ||
-                          verifyingWithAi ||
                           !hasPhotoOrManualReason ||
                           activeFinalReading === null ||
                           Boolean(activeApprovedSession)
                         }
                         className="min-h-[48px] py-3 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
                       >
-                        {extractingReading
-                          ? 'جاري القراءة...'
-                          : verifyingWithAi
-                            ? 'جاري المطابقة...'
-                            : 'اعتماد القراءة'}
+                        اعتماد القراءة
                       </button>
                     </div>
                   )}
@@ -2590,8 +2417,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                   {/* 9. الزر السفلي: حفظ السند وإغلاق */}
                   <button
                     type="submit"
-                    disabled={extractingReading || verifyingWithAi}
-                    className="w-full min-h-[50px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-sm font-bold rounded-lg transition-colors cursor-pointer"
+                    className="w-full min-h-[50px] py-3 px-4 bg-teal-700 hover:bg-teal-800 text-white text-sm font-bold rounded-lg transition-colors cursor-pointer"
                   >
                     حفظ السند وإغلاق
                   </button>

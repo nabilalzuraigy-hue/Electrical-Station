@@ -5,9 +5,11 @@ import {
   BookOpen,
   CheckCircle2,
   Download,
+  KeyRound,
   Printer,
   RotateCcw,
   Search,
+  UserPlus,
   Users,
   Wallet,
   Wrench,
@@ -16,6 +18,7 @@ import {
 import {
   buildUnifiedSubscriberLedger,
   computeDailyReconciliation,
+  createRealSubscriberAsStaff,
   createReversingPaymentEntry,
   exportDailyReconciliationExcel,
   exportSubscriberLedgerExcel,
@@ -23,6 +26,7 @@ import {
   getSubscriberNumber,
   matchesSubscriberSearch,
   recordManualPayment,
+  setAccountantPasswordBySelf,
   sortSubscribersByRule0,
   subscribeAccountingRealtime,
   updateSubscriberMeterOnly,
@@ -116,6 +120,32 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     useState<StationPaymentRecord | null>(null);
   const [reversalReason, setReversalReason] = useState('');
   const [submittingReversal, setSubmittingReversal] = useState(false);
+
+  // Self password setup/update modal
+  const [accProfile, setAccProfile] = useState<AccountantProfile>(accountant);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
+  const [pwPhoneDraft, setPwPhoneDraft] = useState(accountant.phone || '');
+  const [pwNewDraft, setPwNewDraft] = useState('');
+  const [pwConfirmDraft, setPwConfirmDraft] = useState('');
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+
+  // Add real subscriber modal (1 - 8999 saved as-is without sorting or renumbering)
+  const [addSubModalOpen, setAddSubModalOpen] = useState(false);
+  const [newSubNumber, setNewSubNumber] = useState('');
+  const [newSubName, setNewSubName] = useState('');
+  const [newSubMeter, setNewSubMeter] = useState('');
+  const [newSubPhone, setNewSubPhone] = useState('');
+  const [newSubZone, setNewSubZone] = useState('شارع عام');
+  const [newSubPrevReading, setNewSubPrevReading] = useState('0');
+  const [newSubPrevDebt, setNewSubPrevDebt] = useState('0');
+  const [savingNewSub, setSavingNewSub] = useState(false);
+  const [addSubError, setAddSubError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAccProfile(accountant);
+    setPwPhoneDraft((prev) => prev || accountant.phone || '');
+  }, [accountant]);
 
   const officialStarted = Boolean(state.station.officialModeStarted);
 
@@ -426,6 +456,81 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     }
   };
 
+  const handleSaveSelfPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    if (pwNewDraft.length < 4) {
+      setPwError('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.');
+      return;
+    }
+    if (pwNewDraft !== pwConfirmDraft) {
+      setPwError('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setSavingPassword(true);
+    try {
+      const updated = await setAccountantPasswordBySelf({
+        stationId: state.station.stationId,
+        stationName: state.station.stationName,
+        accountant: accProfile,
+        phone: pwPhoneDraft,
+        password: pwNewDraft,
+        staffToken,
+      });
+      setAccProfile(updated);
+      setPasswordModalOpen(false);
+      setPwNewDraft('');
+      setPwConfirmDraft('');
+      setFeedback({
+        kind: 'ok',
+        text: `تم حفظ رقم الهاتف (${updated.phone}) وكلمة المرور بنجاح للدخول في المرات القادمة.`,
+      });
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : 'تعذر حفظ كلمة المرور.');
+    } finally {
+      setSavingPassword(false);
+    }
+  };
+
+  const handleAddRealSubscriber = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddSubError(null);
+    setSavingNewSub(true);
+    try {
+      const res = await createRealSubscriberAsStaff({
+        stationId: state.station.stationId,
+        subscriberNumber: newSubNumber,
+        subscriberName: newSubName,
+        meterNumber: newSubMeter,
+        phone: newSubPhone,
+        zoneStreet: newSubZone,
+        previousReading: Number(newSubPrevReading) || 0,
+        previousDebtYer: Number(newSubPrevDebt) || 0,
+        allSubscribers: state.subscribers,
+        accountantId: accountant.id,
+        staffToken,
+      });
+      onUpdateState({ ...state, subscribers: res.updatedList });
+      setAddSubModalOpen(false);
+      setNewSubNumber('');
+      setNewSubName('');
+      setNewSubMeter('');
+      setNewSubPhone('');
+      setNewSubPrevReading('0');
+      setNewSubPrevDebt('0');
+      setFeedback({
+        kind: 'ok',
+        text: `تم حفظ المشترك #${res.subscriber.subscriberNumber} «${res.subscriber.subscriberName}» كما هو.`,
+      });
+    } catch (err) {
+      setAddSubError(
+        err instanceof Error ? err.message : 'تعذر إضافة المشترك.',
+      );
+    } finally {
+      setSavingNewSub(false);
+    }
+  };
+
   return (
     <div dir="rtl" className="space-y-5">
       {/* Header */}
@@ -440,7 +545,9 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             )}
           </h1>
           <p className="text-xs text-slate-600 mt-1">
-            المحاسب: <strong>{accountant.name}</strong> ({accountant.phone}) · الربط المرجعي: رقم المشترك
+            المحاسب: <strong>{accProfile.name}</strong>{' '}
+            {accProfile.phone ? `(${accProfile.phone})` : ''}
+            {accProfile.activationCode ? ` · كود: ${accProfile.activationCode}` : ''} · الربط المرجعي: رقم المشترك
           </p>
         </div>
 
@@ -451,6 +558,20 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               isOnline ? 'bg-emerald-500' : 'bg-slate-400'
             }`}
           />
+          <button
+            type="button"
+            onClick={() => {
+              setPwError(null);
+              setPwPhoneDraft(accProfile.phone || '');
+              setPwNewDraft('');
+              setPwConfirmDraft('');
+              setPasswordModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-lg bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            تعيين / تغيير كلمة المرور
+          </button>
           {!officialStarted && (
             <button
               type="button"
@@ -655,6 +776,20 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <option value="needs_meter">يحتاج إكمال رقم العداد</option>
                 <option value="duplicate_meter">عداد مكرر (يحتاج مراجعة)</option>
               </select>
+
+              {!useTestLedger && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddSubError(null);
+                    setAddSubModalOpen(true);
+                  }}
+                  className="min-h-[42px] px-3.5 py-1.5 text-xs font-extrabold rounded-lg bg-teal-700 hover:bg-teal-800 text-white inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  إضافة مشترك (1–8999)
+                </button>
+              )}
             </div>
           </div>
 
@@ -1184,6 +1319,249 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setReversingPayment(null)}
+                  className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Self Password Setup / Change Modal */}
+      {passwordModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => setPasswordModalOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-teal-700" />
+                تعيين / تغيير كلمة مرور المحاسب
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPasswordModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              يمكنك استخدام رقم الهاتف (9 أرقام) وكلمة المرور للدخول مباشرة، بالإضافة إلى كود التفعيل.
+            </p>
+            <form onSubmit={handleSaveSelfPassword} className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  رقم الهاتف اليمني (9 أرقام بدون +967)
+                </label>
+                <input
+                  type="tel"
+                  dir="ltr"
+                  maxLength={9}
+                  value={pwPhoneDraft}
+                  onChange={(e) =>
+                    setPwPhoneDraft(e.target.value.replace(/\D/g, '').slice(0, 9))
+                  }
+                  placeholder="77xxxxxxx"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  كلمة المرور الجديدة (4 أحرف/أرقام على الأقل)
+                </label>
+                <input
+                  type="password"
+                  value={pwNewDraft}
+                  onChange={(e) => setPwNewDraft(e.target.value)}
+                  placeholder="••••••"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  تأكيد كلمة المرور
+                </label>
+                <input
+                  type="password"
+                  value={pwConfirmDraft}
+                  onChange={(e) => setPwConfirmDraft(e.target.value)}
+                  placeholder="••••••"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                />
+              </div>
+              {pwError && (
+                <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2">
+                  {pwError}
+                </p>
+              )}
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={savingPassword}
+                  className="flex-1 min-h-[42px] bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+                >
+                  {savingPassword ? 'جاري الحفظ...' : 'حفظ بيانات الدخول'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPasswordModalOpen(false)}
+                  className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add Real Subscriber Modal (1 - 8999 saved as-is) */}
+      {addSubModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => setAddSubModalOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-teal-700" />
+                إضافة مشترك برقم ثابت (1 إلى 8999)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAddSubModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              يُحفظ رقم المشترك كما تدخله تماماً بدون فرز أو إعادة ترقيم. رقم العداد اختياري وثانوي.
+            </p>
+            <form onSubmit={handleAddRealSubscriber} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    رقم المشترك (1 إلى 8999) *
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    inputMode="numeric"
+                    value={newSubNumber}
+                    onChange={(e) => setNewSubNumber(e.target.value)}
+                    placeholder="مثال: 1123 أو 45"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    رقم العداد (اختياري / ثانوي)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={newSubMeter}
+                    onChange={(e) => setNewSubMeter(e.target.value)}
+                    placeholder="اختياري"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  اسم المشترك الكامل *
+                </label>
+                <input
+                  type="text"
+                  value={newSubName}
+                  onChange={(e) => setNewSubName(e.target.value)}
+                  placeholder="الاسم الثلاثي"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    رقم الهاتف (اختياري)
+                  </label>
+                  <input
+                    type="tel"
+                    dir="ltr"
+                    maxLength={9}
+                    value={newSubPhone}
+                    onChange={(e) =>
+                      setNewSubPhone(e.target.value.replace(/\D/g, '').slice(0, 9))
+                    }
+                    placeholder="77xxxxxxx"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    الحارة / الشارع
+                  </label>
+                  <input
+                    type="text"
+                    value={newSubZone}
+                    onChange={(e) => setNewSubZone(e.target.value)}
+                    placeholder="شارع عام"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    القراءة السابقة (ك.و.س)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={newSubPrevReading}
+                    onChange={(e) => setNewSubPrevReading(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    المتأخرات السابقة (ر.ي)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={newSubPrevDebt}
+                    onChange={(e) => setNewSubPrevDebt(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-bold font-mono-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+              {addSubError && (
+                <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2">
+                  {addSubError}
+                </p>
+              )}
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={savingNewSub}
+                  className="flex-1 min-h-[42px] bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-xl cursor-pointer"
+                >
+                  {savingNewSub ? 'جاري الحفظ...' : 'حفظ المشترك'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddSubModalOpen(false)}
                   className="min-h-[42px] px-4 bg-slate-100 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
                 >
                   إلغاء

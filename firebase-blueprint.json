@@ -6,7 +6,7 @@
       "type": "object",
       "properties": {
         "code": { "type": "string", "pattern": "^[A-Z0-9\\-]+$", "maxLength": 40 },
-        "role": { "type": "string", "enum": ["manager", "collector"] },
+        "role": { "type": "string", "enum": ["manager", "collector", "accountant"] },
         "stationId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "active": { "type": "boolean" },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 120 },
@@ -15,6 +15,9 @@
         "stationName": { "type": "string", "maxLength": 120 },
         "assignedZones": { "type": "array" },
         "permissions": { "type": "object" },
+        "permissionMode": { "type": "string", "enum": ["full", "read_only", "record_no_send", "suspended"] },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "managerCode": { "type": "string", "maxLength": 40 },
         "pinResetAt": { "type": "string", "maxLength": 60 },
         "createdAt": { "type": "string", "maxLength": 60 },
         "updatedAt": { "type": "string", "maxLength": 60 }
@@ -214,30 +217,6 @@
       },
       "required": ["subscriberId", "meterNumber", "subscriberName", "readingId", "amountPaidYer", "remainingBalanceYer", "collectorUid", "collectorName", "paidAt", "createdAt"]
     },
-    "SubscriberPortalRecord": {
-      "title": "SubscriberPortalRecord",
-      "description": "Hashed subscriber lookup record for passwordless subscriber portal.",
-      "type": "object",
-      "properties": {
-        "stationId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
-        "stationName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "meterNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
-        "subscriberName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "zoneStreet": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "previousReading": { "type": "number" },
-        "currentReading": { "type": "number" },
-        "consumptionKwh": { "type": "number" },
-        "currentBillYer": { "type": "number" },
-        "previousDebtYer": { "type": "number" },
-        "totalDueYer": { "type": "number" },
-        "lastReadingPhotoUrl": { "type": "string", "maxLength": 0 },
-        "lastPaymentYer": { "type": "number" },
-        "readingsJson": { "type": "string", "maxLength": 150000 },
-        "receiptsJson": { "type": "string", "maxLength": 150000 },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["stationId", "stationName", "meterNumber", "subscriberName", "zoneStreet", "previousReading", "currentReading", "consumptionKwh", "currentBillYer", "previousDebtYer", "totalDueYer", "lastReadingPhotoUrl", "lastPaymentYer", "updatedAt"]
-    },
     "ManagerAlert": {
       "title": "ManagerAlert",
       "description": "Field anomaly or AI photo-reading mismatch alert reported to the station manager (text-only; meter photos remain on collector phone).",
@@ -305,6 +284,7 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 120 },
         "phone": { "type": "string", "minLength": 7, "maxLength": 25 },
         "active": { "type": "boolean" },
+        "activationCode": { "type": "string", "maxLength": 40 },
         "createdBy": { "type": "string", "maxLength": 120 },
         "managerCode": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "maxLength": 60 },
@@ -463,6 +443,48 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["kind", "stationId", "accessJson", "stationJson", "collectorsJson", "stationDataJson", "updatedByEmail", "updatedAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global application freeze configuration controlled exclusively by Developer Admin.",
+      "type": "object",
+      "properties": {
+        "appFrozen": { "type": "boolean" },
+        "message": { "type": "string", "maxLength": 300 },
+        "updatedBy": { "type": "string", "maxLength": 150 },
+        "updatedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["appFrozen", "message", "updatedAt"]
+    },
+    "MeterMatch": {
+      "title": "MeterMatch",
+      "description": "Silent Gemini photo verification result visible strictly to the Station Manager.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "stationId": { "type": "string", "maxLength": 128 },
+        "readingId": { "type": "string", "maxLength": 128 },
+        "subscriberId": { "type": "string", "maxLength": 128 },
+        "subscriberNumber": { "type": "string", "maxLength": 40 },
+        "meterNumber": { "type": "string", "maxLength": 40 },
+        "subscriberName": { "type": "string", "maxLength": 120 },
+        "collectorCode": { "type": "string", "maxLength": 60 },
+        "collectorName": { "type": "string", "maxLength": 120 },
+        "claimedReading": { "type": "number" },
+        "detectedReading": { "type": "number" },
+        "matched": { "type": "boolean" },
+        "unreadable": { "type": "boolean" },
+        "confidence": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "delayedFromQueue": { "type": "boolean" },
+        "capturedAt": { "type": "string", "maxLength": 60 },
+        "matchedAt": { "type": "string", "maxLength": 60 },
+        "reviewed": { "type": "boolean" },
+        "reviewedAt": { "type": "string", "maxLength": 60 },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "managerCode": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "stationId", "readingId", "subscriberId", "subscriberNumber", "subscriberName", "collectorCode", "collectorName", "claimedReading", "matched", "confidence", "capturedAt", "matchedAt"]
     }
   },
   "firestore": {
@@ -550,9 +572,13 @@
       "schema": { "$ref": "#/entities/CollectorLocation" },
       "description": "Live GPS tracking coordinates for active collectors."
     },
-    "/subscriberPortals/{lookupHash}": {
-      "schema": { "$ref": "#/entities/SubscriberPortalRecord" },
-      "description": "Single-document hashed lookup for subscriber portal verification."
+    "/stations/{stationId}/meterMatches/{matchId}": {
+      "schema": { "$ref": "#/entities/MeterMatch" },
+      "description": "Silent Gemini OCR match reports visible exclusively to Station Manager."
+    },
+    "/appConfig/{docId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Developer Admin-only global freeze state document."
     }
   }
 }

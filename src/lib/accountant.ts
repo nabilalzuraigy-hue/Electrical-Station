@@ -67,16 +67,8 @@ export function getSubscriberNumber(sub: Pick<Subscriber, 'id' | 'subscriberNumb
   return sub.id.replace(/^sub_/, '').replace(/^test_/, '');
 }
 
-export function sortSubscribersByRule0<
-  T extends { zoneStreet?: string; sequenceOrder?: number; subscriberName?: string },
->(list: T[]): T[] {
-  return [...list].sort((a, b) => {
-    const zCmp = (a.zoneStreet || '').localeCompare(b.zoneStreet || '', 'ar');
-    if (zCmp !== 0) return zCmp;
-    const sCmp = (a.sequenceOrder || 0) - (b.sequenceOrder || 0);
-    if (sCmp !== 0) return sCmp;
-    return (a.subscriberName || '').localeCompare(b.subscriberName || '', 'ar');
-  });
+export function sortSubscribersByRule0<T>(list: T[]): T[] {
+  return [...list];
 }
 
 export function withComputedMeterFlags(subscribers: Subscriber[]): Subscriber[] {
@@ -658,6 +650,144 @@ export async function updateSubscriberMeterOnly(params: {
   return updatedList;
 }
 
+export function validateRealSubscriberNumber(
+  raw: string,
+  existingSubscribers: Array<Pick<Subscriber, 'id' | 'subscriberNumber'>>,
+): string {
+  const cleaned = normalizeDigits(raw).trim();
+  if (!cleaned) {
+    throw new Error('رقم المشترك مطلوب ولا يمكن أن يكون فارغاً.');
+  }
+  if (!/^\d+$/.test(cleaned)) {
+    throw new Error('رقم المشترك يجب أن يكون رقماً صحيحاً بين 1 و 8999.');
+  }
+  const num = Number(cleaned);
+  if (num >= 9001 && num <= 9020) {
+    throw new Error('هذا الرقم (9001–9020) مخصص لوضع التجربة فقط.');
+  }
+  if (!Number.isInteger(num) || num < 1 || num > 8999) {
+    throw new Error('رقم المشترك خارج النطاق المسموح (1 إلى 8999).');
+  }
+  const normalized = String(num);
+  const dup = existingSubscribers.some(
+    (s) =>
+      getSubscriberNumber(s) === normalized || s.id === `sub_${normalized}`,
+  );
+  if (dup) {
+    throw new Error(`رقم المشترك (${normalized}) مسجل مسبقاً في هذه المحطة.`);
+  }
+  return normalized;
+}
+
+export async function createRealSubscriberAsStaff(params: {
+  stationId: string;
+  subscriberNumber: string;
+  subscriberName: string;
+  meterNumber?: string;
+  phone?: string;
+  zoneStreet?: string;
+  previousReading?: number;
+  previousDebtYer?: number;
+  allSubscribers: Subscriber[];
+  accountantId?: string;
+  managerCode?: string;
+  staffToken?: string;
+}): Promise<{ subscriber: Subscriber; updatedList: Subscriber[] }> {
+  const subNum = validateRealSubscriberNumber(
+    params.subscriberNumber,
+    params.allSubscribers,
+  );
+  const cleanName = params.subscriberName.replace(/\s+/g, ' ').trim();
+  if (cleanName.length < 2) {
+    throw new Error('يرجى إدخال اسم المشترك الكامل (حرفان على الأقل).');
+  }
+  const cleanMeter = normalizeDigits(params.meterNumber ?? '').slice(0, 40);
+  const cleanPhone = params.phone ? normalizeYemeniPhone(params.phone) : '';
+  const cleanZone = (params.zoneStreet ?? '').trim() || 'شارع عام';
+  const prevReading = Math.max(0, Number(params.previousReading) || 0);
+  const prevDebtYer = Math.max(0, Number(params.previousDebtYer) || 0);
+  const safeStationId = getSafeId(params.stationId);
+  const subId = `sub_${subNum}`;
+  const nowIso = new Date().toISOString();
+
+  const createdRaw: Subscriber = {
+    id: subId,
+    subscriberNumber: subNum,
+    meterNumber: cleanMeter,
+    needsMeterNumberCompletion: !cleanMeter,
+    needsMeterReview: false,
+    subscriberName: cleanName.slice(0, 120),
+    phone: cleanPhone,
+    previousReading: prevReading,
+    currentReading: prevReading,
+    previousDebtYer: prevDebtYer,
+    creditBalanceYer: 0,
+    zoneStreet: cleanZone.slice(0, 120),
+    sequenceOrder: params.allSubscribers.length + 1,
+    syncStatus: 'synced',
+    updatedAt: nowIso,
+  };
+
+  // Preserve exact insertion order without sorting or renumbering
+  const updatedList = withComputedMeterFlags([
+    ...params.allSubscribers,
+    createdRaw,
+  ]);
+  const created = updatedList.find((s) => s.id === subId) ?? createdRaw;
+
+  try {
+    const fsPayload: Record<string, unknown> = {
+      subscriberNumber: created.subscriberNumber,
+      meterNumber: created.meterNumber,
+      needsMeterNumberCompletion: Boolean(created.needsMeterNumberCompletion),
+      needsMeterReview: Boolean(created.needsMeterReview),
+      subscriberName: created.subscriberName,
+      phone: created.phone,
+      previousReading: created.previousReading,
+      currentReading: created.currentReading,
+      previousDebtYer: created.previousDebtYer,
+      creditBalanceYer: 0,
+      zoneStreet: created.zoneStreet,
+      sequenceOrder: created.sequenceOrder,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.managerCode) {
+      fsPayload.managerCode = params.managerCode.trim().toUpperCase();
+    }
+    if (params.accountantId) {
+      fsPayload.accountantId = params.accountantId;
+    }
+    await setDoc(doc(db, 'stations', safeStationId, 'subscribers', subId), fsPayload, {
+      merge: true,
+    });
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.CREATE, `stations/${safeStationId}/subscribers/${subId}`);
+    }
+  }
+
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    void fetch(`/api/stations/${encodeURIComponent(safeStationId)}/subscribers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.staffToken}`,
+      },
+      body: JSON.stringify({
+        subscriberNumber: created.subscriberNumber,
+        subscriberName: created.subscriberName,
+        meterNumber: created.meterNumber,
+        phone: created.phone,
+        zoneStreet: created.zoneStreet,
+        previousReading: created.previousReading,
+        previousDebtYer: created.previousDebtYer,
+      }),
+    }).catch(() => {});
+  }
+
+  return { subscriber: created, updatedList };
+}
+
 export function computeDailyReconciliation(params: {
   targetDate?: string; // YYYY-MM-DD
   receipts: PaymentReceipt[];
@@ -1052,7 +1182,7 @@ export async function toggleAccountantActiveStatus(params: {
   }
 
   try {
-    const phoneHash = await computeAccountantPhoneHash(params.accountant.phone);
+    const cleanPhone = normalizeYemeniPhone(params.accountant.phone);
     const accPayload: Record<string, unknown> = {
       id: updated.id,
       stationId: safeStationId,
@@ -1060,34 +1190,325 @@ export async function toggleAccountantActiveStatus(params: {
       name: updated.name,
       phone: updated.phone,
       active: updated.active,
+      ...(updated.activationCode ? { activationCode: updated.activationCode } : {}),
       createdAt: updated.createdAt,
       updatedAt: nowIso,
     };
     if (params.managerCode) {
       accPayload.managerCode = params.managerCode.trim().toUpperCase();
     }
-    await setDoc(doc(db, 'stations', safeStationId, 'accountants', updated.id), accPayload, {
-      merge: true,
-    });
-    const loginSnap = await getDoc(doc(db, 'accountantLogins', phoneHash)).catch(() => null);
-    if (loginSnap?.exists()) {
-      const existingIdx = loginSnap.data() as Record<string, unknown>;
-      await setDoc(
-        doc(db, 'accountantLogins', phoneHash),
-        {
-          ...existingIdx,
-          active: updated.active,
-          updatedAt: nowIso,
-          ...(params.managerCode
-            ? { managerCode: params.managerCode.trim().toUpperCase() }
-            : {}),
-        },
-        { merge: true },
-      );
+    const writes: Promise<unknown>[] = [
+      setDoc(doc(db, 'stations', safeStationId, 'accountants', updated.id), accPayload, {
+        merge: true,
+      }),
+    ];
+    if (cleanPhone.length >= 7) {
+      const phoneHash = await computeAccountantPhoneHash(cleanPhone);
+      const loginSnap = await getDoc(doc(db, 'accountantLogins', phoneHash)).catch(() => null);
+      if (loginSnap?.exists()) {
+        const existingIdx = loginSnap.data() as Record<string, unknown>;
+        writes.push(
+          setDoc(
+            doc(db, 'accountantLogins', phoneHash),
+            {
+              ...existingIdx,
+              active: updated.active,
+              updatedAt: nowIso,
+              ...(params.managerCode
+                ? { managerCode: params.managerCode.trim().toUpperCase() }
+                : {}),
+            },
+            { merge: true },
+          ),
+        );
+      }
     }
+    if (updated.activationCode && params.managerCode) {
+      const codeUpper = updated.activationCode.trim().toUpperCase();
+      const codeSnap = await getDoc(doc(db, 'codes', codeUpper)).catch(() => null);
+      if (codeSnap?.exists()) {
+        writes.push(
+          setDoc(
+            doc(db, 'codes', codeUpper),
+            {
+              ...codeSnap.data(),
+              active: updated.active,
+              managerCode: params.managerCode.trim().toUpperCase(),
+              updatedAt: nowIso,
+            },
+            { merge: true },
+          ),
+        );
+      }
+    }
+    await Promise.all(writes);
   } catch (err) {
     if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
       handleFirestoreError(err, OperationType.UPDATE, `stations/${safeStationId}/accountants`);
+    }
+  }
+
+  return updated;
+}
+
+function generateLocalAccountantCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const block = () =>
+    Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+  return `ACC-${block()}-${block()}`;
+}
+
+export async function issueAccountantActivationCode(params: {
+  stationId: string;
+  stationName: string;
+  accountantId?: string;
+  name: string;
+  phone?: string;
+  password?: string;
+  existingActivationCode?: string;
+  createdBy: string;
+  managerCode?: string;
+  staffToken?: string;
+}): Promise<{ accountant: AccountantProfile; activationCode: string }> {
+  const safeStationId = getSafeId(params.stationId);
+  const cleanName = params.name.trim();
+  if (cleanName.length < 2) {
+    throw new Error('يرجى إدخال اسم المحاسب الكامل.');
+  }
+  const cleanPhone = params.phone ? normalizeYemeniPhone(params.phone) : '';
+  if (cleanPhone && !isValidYemeni9DigitPhone(cleanPhone)) {
+    throw new Error('رقم الهاتف إذا أُدخل يجب أن يكون رقماً يمنياً من 9 أرقام.');
+  }
+
+  let backendAccountant: AccountantProfile | null = null;
+  let issuedCode = params.existingActivationCode?.trim().toUpperCase() || '';
+
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    const resp = await fetch(
+      `/api/stations/${encodeURIComponent(safeStationId)}/accountants/issue-code`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          accountantId: params.accountantId,
+          name: cleanName,
+          phone: cleanPhone,
+          password: params.password || '',
+        }),
+      },
+    ).catch(() => null);
+
+    if (resp) {
+      const data = (await resp.json().catch(() => ({}))) as {
+        accountant?: AccountantProfile;
+        codeRecord?: { code?: string };
+        error?: string;
+      };
+      if (!resp.ok) {
+        throw new Error(data.error || 'تعذر توليد كود التفعيل للمحاسب.');
+      }
+      if (data.accountant) backendAccountant = data.accountant;
+      if (data.codeRecord?.code) issuedCode = data.codeRecord.code;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const activationCode = issuedCode || generateLocalAccountantCode();
+  const accountantId =
+    backendAccountant?.id ||
+    params.accountantId ||
+    (cleanPhone ? `acc_${cleanPhone}` : `acc_${Date.now().toString(36)}`);
+
+  const accountant: AccountantProfile = backendAccountant ?? {
+    id: accountantId,
+    stationId: safeStationId,
+    stationName: params.stationName,
+    name: cleanName.slice(0, 120),
+    phone: cleanPhone,
+    active: true,
+    activationCode,
+    createdBy: params.createdBy,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    const mgrCode = params.managerCode?.trim().toUpperCase();
+    const accPayload: Record<string, unknown> = {
+      id: accountant.id,
+      stationId: safeStationId,
+      stationName: params.stationName,
+      name: accountant.name,
+      phone: accountant.phone,
+      active: accountant.active,
+      activationCode,
+      createdBy: accountant.createdBy || params.createdBy || 'manager',
+      createdAt: accountant.createdAt || nowIso,
+      updatedAt: nowIso,
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+    };
+
+    const codePayload: Record<string, unknown> = {
+      code: activationCode,
+      role: 'accountant',
+      stationId: safeStationId,
+      active: accountant.active,
+      createdBy: params.createdBy || 'manager',
+      name: accountant.name,
+      phone: accountant.phone,
+      stationName: params.stationName,
+      assignedZones: [],
+      permissions: {
+        canRecordReadings: false,
+        canCollectCash: true,
+        canSendInvoices: true,
+        canViewDebts: true,
+      },
+      accountantId: accountant.id,
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+      pinResetAt: null,
+      createdAt: accountant.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    const writes: Promise<unknown>[] = [
+      setDoc(doc(db, 'stations', safeStationId, 'accountants', accountant.id), accPayload, {
+        merge: true,
+      }),
+      setDoc(doc(db, 'codes', activationCode), codePayload, { merge: true }),
+    ];
+
+    if (cleanPhone && params.password && params.password.length >= 4) {
+      const phoneHash = await computeAccountantPhoneHash(cleanPhone);
+      const salt = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const verifier = await computeAccountantPasswordVerifier(salt, params.password);
+      writes.push(
+        setDoc(
+          doc(db, 'accountantLogins', phoneHash),
+          {
+            stationId: safeStationId,
+            stationName: params.stationName,
+            accountantId: accountant.id,
+            name: accountant.name,
+            phone: cleanPhone,
+            salt,
+            passwordVerifier: verifier,
+            active: accountant.active,
+            ...(mgrCode ? { managerCode: mgrCode } : {}),
+            updatedAt: nowIso,
+          },
+          { merge: true },
+        ),
+      );
+    }
+
+    await Promise.all(writes);
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.WRITE, `codes/${activationCode}`);
+    }
+  }
+
+  return { accountant, activationCode };
+}
+
+export async function setAccountantPasswordBySelf(params: {
+  stationId: string;
+  stationName: string;
+  accountant: AccountantProfile;
+  phone: string;
+  password: string;
+  staffToken?: string;
+}): Promise<AccountantProfile> {
+  const safeStationId = getSafeId(params.stationId);
+  const cleanPhone = normalizeYemeniPhone(params.phone);
+  if (!isValidYemeni9DigitPhone(cleanPhone)) {
+    throw new Error('يرجى إدخال رقم هاتف يمني صحيح من 9 أرقام (يبدأ بـ 7 أو 1).');
+  }
+  if (!params.password || params.password.length < 4) {
+    throw new Error('كلمة المرور يجب أن تكون 4 أحرف/أرقام على الأقل.');
+  }
+
+  let updatedFromServer: AccountantProfile | null = null;
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    const resp = await fetch(
+      `/api/stations/${encodeURIComponent(safeStationId)}/accountants/${encodeURIComponent(params.accountant.id)}/password`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          phone: cleanPhone,
+          password: params.password,
+        }),
+      },
+    ).catch(() => null);
+    if (resp) {
+      const data = (await resp.json().catch(() => ({}))) as {
+        accountant?: AccountantProfile;
+        error?: string;
+      };
+      if (!resp.ok) {
+        throw new Error(data.error || 'تعذر حفظ كلمة المرور.');
+      }
+      if (data.accountant) updatedFromServer = data.accountant;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const phoneHash = await computeAccountantPhoneHash(cleanPhone);
+  const salt = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const verifier = await computeAccountantPasswordVerifier(salt, params.password);
+
+  const updated: AccountantProfile = updatedFromServer ?? {
+    ...params.accountant,
+    phone: cleanPhone,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await Promise.all([
+      setDoc(
+        doc(db, 'stations', safeStationId, 'accountants', params.accountant.id),
+        {
+          id: params.accountant.id,
+          stationId: safeStationId,
+          stationName: params.stationName || params.accountant.stationName || '',
+          name: params.accountant.name,
+          phone: cleanPhone,
+          active: params.accountant.active,
+          ...(params.accountant.activationCode
+            ? { activationCode: params.accountant.activationCode }
+            : {}),
+          createdAt: params.accountant.createdAt,
+          updatedAt: nowIso,
+        },
+        { merge: true },
+      ),
+      setDoc(
+        doc(db, 'accountantLogins', phoneHash),
+        {
+          stationId: safeStationId,
+          stationName: params.stationName || params.accountant.stationName || '',
+          accountantId: params.accountant.id,
+          name: params.accountant.name,
+          phone: cleanPhone,
+          salt,
+          passwordVerifier: verifier,
+          active: params.accountant.active,
+          updatedAt: nowIso,
+        },
+        { merge: true },
+      ),
+    ]);
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      handleFirestoreError(err, OperationType.WRITE, `accountantLogins/${phoneHash}`);
     }
   }
 
@@ -1148,7 +1569,7 @@ export async function loginAccountantByPhoneAndPassword(params: {
   }
   const idxData = idxSnap.data() as Record<string, unknown>;
   if (idxData.active === false) {
-    throw new Error('تم إيقاف حساب المحاسب من قِبل مدير المحطة.');
+    throw new Error('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
   }
   const salt = String(idxData.salt ?? '');
   const expectedVerifier = String(idxData.passwordVerifier ?? '');
@@ -1164,7 +1585,7 @@ export async function loginAccountantByPhoneAndPassword(params: {
     () => null,
   );
   if (accSnap?.exists() && accSnap.data().active === false) {
-    throw new Error('تم إيقاف حساب المحاسب من قِبل مدير المحطة.');
+    throw new Error('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
   }
 
   return {
@@ -1288,6 +1709,9 @@ export function subscribeAccountingRealtime(params: {
               name: String(x.name ?? ''),
               phone: String(x.phone ?? ''),
               active: x.active !== false,
+              ...(typeof x.activationCode === 'string' && x.activationCode
+                ? { activationCode: x.activationCode }
+                : {}),
               createdBy: String(x.createdBy ?? ''),
               createdAt: String(x.createdAt ?? new Date().toISOString()),
               updatedAt: String(x.updatedAt ?? ''),

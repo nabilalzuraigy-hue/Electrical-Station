@@ -16,7 +16,6 @@ import {
   ADMIN_GOOGLE_EMAIL,
   auth,
   computeStaffAccessHash,
-  computeSubscriberPortalHash,
   db,
   handleFirestoreError,
   isAuthorizedAdminUser,
@@ -39,7 +38,6 @@ import {
   type StationConfig,
   type StationTariffSettings,
   type Subscriber,
-  type SubscriberLookupResult,
 } from '../types/station';
 
 export interface AdminStoreBackupPayload {
@@ -208,7 +206,14 @@ function mapDocToAccessCodeRecord(
   raw: Record<string, unknown>,
 ): AccessCodeRecord | null {
   const code = normalizeCodeForHash(String(raw.code ?? docId));
-  const role = raw.role === 'collector' ? 'collector' : raw.role === 'manager' ? 'manager' : null;
+  const role =
+    raw.role === 'collector'
+      ? 'collector'
+      : raw.role === 'manager'
+        ? 'manager'
+        : raw.role === 'accountant'
+          ? 'accountant'
+          : null;
   const stationId = String(raw.stationId ?? '').trim();
   if (!code || !role || !stationId) return null;
 
@@ -221,7 +226,14 @@ function mapDocToAccessCodeRecord(
     stationId,
     active: raw.active !== false,
     createdBy: String(raw.createdBy ?? ADMIN_GOOGLE_EMAIL),
-    name: String(raw.name ?? (role === 'manager' ? 'مدير المحطة' : 'المحصّل')),
+    name: String(
+      raw.name ??
+        (role === 'manager'
+          ? 'مدير المحطة'
+          : role === 'accountant'
+            ? 'محاسب المحطة'
+            : 'المحصّل'),
+    ),
     phone: String(raw.phone ?? ''),
     stationName: String(raw.stationName ?? stationId),
     assignedZones: Array.isArray(raw.assignedZones)
@@ -235,17 +247,30 @@ function mapDocToAccessCodeRecord(
             canSendInvoices: true,
             canViewDebts: true,
           }
-        : {
-            canRecordReadings: rawPerms.canRecordReadings !== false,
-            canCollectCash: rawPerms.canCollectCash !== false,
-            canSendInvoices: rawPerms.canSendInvoices !== false,
-            canViewDebts: rawPerms.canViewDebts !== false,
-          },
+        : role === 'accountant'
+          ? {
+              canRecordReadings: false,
+              canCollectCash: true,
+              canSendInvoices: true,
+              canViewDebts: true,
+            }
+          : {
+              canRecordReadings: rawPerms.canRecordReadings !== false,
+              canCollectCash: rawPerms.canCollectCash !== false,
+              canSendInvoices: rawPerms.canSendInvoices !== false,
+              canViewDebts: rawPerms.canViewDebts !== false,
+            },
     ...(raw.permissionMode === 'full' ||
     raw.permissionMode === 'read_only' ||
     raw.permissionMode === 'record_no_send' ||
     raw.permissionMode === 'suspended'
       ? { permissionMode: raw.permissionMode }
+      : {}),
+    ...(typeof raw.accountantId === 'string' && raw.accountantId
+      ? { accountantId: raw.accountantId }
+      : {}),
+    ...(typeof raw.managerCode === 'string' && raw.managerCode
+      ? { managerCode: raw.managerCode }
       : {}),
     pinResetAt:
       typeof raw.pinResetAt === 'string' && raw.pinResetAt
@@ -287,6 +312,8 @@ export async function saveAccessCodeToFirestore(
             canViewDebts: codeRec.permissions?.canViewDebts !== false,
           },
     ...(codeRec.permissionMode ? { permissionMode: codeRec.permissionMode } : {}),
+    ...(codeRec.accountantId ? { accountantId: codeRec.accountantId } : {}),
+    ...(codeRec.managerCode ? { managerCode: codeRec.managerCode } : {}),
     pinResetAt: codeRec.pinResetAt ?? null,
     createdAt: codeRec.createdAt || new Date().toISOString(),
     updatedAt: codeRec.updatedAt || new Date().toISOString(),
@@ -426,7 +453,7 @@ export async function deleteAccessCodeFromFirestore(
   }
 }
 
-async function syncStaffAndPortalCachesToFirestore(
+async function syncStaffCachesToFirestore(
   backup: AdminStoreBackupPayload,
   adminEmail: string,
 ): Promise<void> {
@@ -434,7 +461,7 @@ async function syncStaffAndPortalCachesToFirestore(
   const codes = Object.values(backup.codes ?? {});
   const stationData = backup.stationData ?? {};
 
-  // 1. Sync per-code `codes/{code}` and `staffVault/{accessHash}` docs
+  // Sync per-code `codes/{code}` and `staffVault/{accessHash}` docs
   for (const codeRec of codes) {
     try {
       await saveAccessCodeToFirestore(codeRec);
@@ -466,65 +493,6 @@ async function syncStaffAndPortalCachesToFirestore(
       });
     } catch {
       // Non-blocking
-    }
-  }
-
-  // 2. Sync subscriberPortals/{lookupHash} docs (text-only, no meter photos)
-  for (const [stationId, station] of Object.entries(stations)) {
-    if (!station) continue;
-    const bucket = stripPhotosFromStationBucket(stationData[stationId] ?? {});
-    const subs = Object.values(bucket.subscribers ?? {});
-    if (subs.length === 0 || subs.length > 500) continue;
-
-    const allReadings = Object.values(bucket.readings ?? {});
-    const allReceipts = Object.values(bucket.receipts ?? {});
-
-    for (const sub of subs) {
-      if (!sub?.subscriberName || !sub?.meterNumber || !sub?.phone) continue;
-      const subReadings = allReadings
-        .filter((r) => r.subscriberId === sub.id || r.meterNumber === sub.meterNumber)
-        .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-      const subReceipts = allReceipts
-        .filter((rc) => rc.subscriberId === sub.id || rc.meterNumber === sub.meterNumber)
-        .sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-      const latestRd = subReadings[0];
-      const latestRc = subReceipts[0];
-
-      const portalDoc = {
-        stationId: station.stationId,
-        stationName: station.stationName,
-        meterNumber: sub.meterNumber,
-        subscriberName: sub.subscriberName,
-        zoneStreet: sub.zoneStreet || 'عام',
-        previousReading: latestRd?.previousReading ?? sub.previousReading ?? 0,
-        currentReading: latestRd?.currentReading ?? sub.currentReading ?? 0,
-        consumptionKwh: latestRd?.consumptionKwh ?? 0,
-        currentBillYer: latestRd?.currentBillYer ?? 0,
-        previousDebtYer: sub.previousDebtYer ?? 0,
-        totalDueYer: latestRd?.totalDueYer ?? sub.previousDebtYer ?? 0,
-        lastReadingPhotoUrl: '',
-        lastPaymentYer: latestRc?.amountPaidYer ?? 0,
-        readingsJson: JSON.stringify(subReadings.slice(0, 12)),
-        receiptsJson: JSON.stringify(subReceipts.slice(0, 12)),
-        updatedAt: serverTimestamp(),
-      };
-
-      try {
-        const nameHash = await computeSubscriberPortalHash(
-          sub.subscriberName,
-          sub.phone,
-          'name',
-        );
-        const meterHash = await computeSubscriberPortalHash(
-          sub.meterNumber,
-          sub.phone,
-          'meter',
-        );
-        await setDoc(doc(db, 'subscriberPortals', nameHash), portalDoc);
-        await setDoc(doc(db, 'subscriberPortals', meterHash), portalDoc);
-      } catch {
-        // Non-blocking
-      }
     }
   }
 }
@@ -634,8 +602,8 @@ export async function saveAdminStoreToFirestore(
     handleFirestoreError(err, OperationType.WRITE, 'adminVault/meta');
   }
 
-  // Sync top-level `codes` collection, `staffVault`, and `subscriberPortals`
-  await syncStaffAndPortalCachesToFirestore(backup, adminEmail);
+  // Sync top-level `codes` collection and `staffVault`
+  await syncStaffCachesToFirestore(backup, adminEmail);
 
   return {
     stationCount,
@@ -853,9 +821,7 @@ export async function loadStaffVaultFromFirestore(
       data.stationDataJson || '{}',
     ) as RawStationBucket;
 
-    const subscribers = Object.values(bucket.subscribers ?? {}).sort(
-      (a, b) => (a.sequenceOrder ?? 0) - (b.sequenceOrder ?? 0),
-    );
+    const subscribers = Object.values(bucket.subscribers ?? {});
     const readings = Object.values(bucket.readings ?? {}).sort((a, b) =>
       String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
     );
@@ -886,97 +852,6 @@ export async function loadStaffVaultFromFirestore(
       alerts,
       expenses,
       collectorLocations,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function loadSubscriberPortalFromFirestore(
-  identifier: string,
-  phone: string,
-): Promise<SubscriberLookupResult | null> {
-  try {
-    const nameHash = await computeSubscriberPortalHash(identifier, phone, 'name');
-    let snap = await getDoc(doc(db, 'subscriberPortals', nameHash));
-    if (!snap.exists()) {
-      const meterHash = await computeSubscriberPortalHash(
-        identifier,
-        phone,
-        'meter',
-      );
-      snap = await getDoc(doc(db, 'subscriberPortals', meterHash));
-    }
-    if (!snap.exists()) return null;
-
-    const d = snap.data() as {
-      stationId?: string;
-      stationName?: string;
-      meterNumber?: string;
-      subscriberName?: string;
-      zoneStreet?: string;
-      previousReading?: number;
-      currentReading?: number;
-      consumptionKwh?: number;
-      currentBillYer?: number;
-      previousDebtYer?: number;
-      totalDueYer?: number;
-      readingsJson?: string;
-      receiptsJson?: string;
-      updatedAt?: Timestamp;
-    };
-
-    const readings: MeterReading[] = d.readingsJson
-      ? (JSON.parse(d.readingsJson) as MeterReading[])
-      : [
-          {
-            id: `rd_cloud_${d.meterNumber ?? '0'}`,
-            subscriberId: `sub_${d.meterNumber ?? '0'}`,
-            meterNumber: d.meterNumber ?? '',
-            subscriberName: d.subscriberName ?? '',
-            previousReading: Number(d.previousReading ?? 0),
-            currentReading: Number(d.currentReading ?? 0),
-            consumptionKwh: Number(d.consumptionKwh ?? 0),
-            kwhPriceYer: 0,
-            currentBillYer: Number(d.currentBillYer ?? 0),
-            previousDebtYer: Number(d.previousDebtYer ?? 0),
-            totalDueYer: Number(d.totalDueYer ?? 0),
-            photoUrl: '',
-            photoSizeKb: 0,
-            hasLocalPhoto: false,
-            collectorUid: 'cloud',
-            collectorName: 'السحابة',
-            recordedAt:
-              d.updatedAt?.toDate?.()?.toISOString?.() ||
-              new Date().toISOString(),
-            syncStatus: 'synced',
-          },
-        ];
-
-    const receipts: PaymentReceipt[] = d.receiptsJson
-      ? (JSON.parse(d.receiptsJson) as PaymentReceipt[])
-      : [];
-
-    const subscriber: Subscriber = {
-      id: `sub_${d.meterNumber ?? '0'}`,
-      meterNumber: d.meterNumber ?? '',
-      subscriberName: d.subscriberName ?? '',
-      phone,
-      previousReading: Number(d.previousReading ?? 0),
-      currentReading: Number(d.currentReading ?? 0),
-      previousDebtYer: Number(d.previousDebtYer ?? 0),
-      zoneStreet: d.zoneStreet ?? 'عام',
-      sequenceOrder: 1,
-      syncStatus: 'synced',
-      updatedAt:
-        d.updatedAt?.toDate?.()?.toISOString?.() || new Date().toISOString(),
-    };
-
-    return {
-      stationName: d.stationName || 'المحطة',
-      subscriber,
-      readings,
-      receipts,
     };
   } catch {
     return null;
@@ -1916,6 +1791,7 @@ export interface RealtimeSyncSubscriptionParams {
   role: 'admin' | 'manager' | 'collector' | 'accountant';
   stationId?: string;
   collectorCode?: string;
+  accountantId?: string;
   onTariffUpdate?: (tariff: StationTariffSettings) => void;
   onActivityUpdate?: (activity: {
     readings?: MeterReading[];
@@ -1933,6 +1809,7 @@ export interface RealtimeSyncSubscriptionParams {
     updatedAt?: string;
   }) => void;
   onCollectorSuspended?: (reason: string) => void;
+  onAccountantSuspended?: (reason: string) => void;
   onAdminCloudChanged?: () => void;
 }
 
@@ -2178,7 +2055,7 @@ export function subscribeRoleRealtimeSync(
           updatedAt,
         });
         if (!preset.active || mode === 'suspended') {
-          params.onCollectorSuspended?.('تم إيقافك من مدير المحطة');
+          params.onCollectorSuspended?.('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
         }
       });
     };
@@ -2203,7 +2080,7 @@ export function subscribeRoleRealtimeSync(
             const x = snap.data() as Record<string, unknown>;
             if (x.active === false) {
               runGuarded(() => {
-                params.onCollectorSuspended?.('تم إيقافك من مدير المحطة');
+                params.onCollectorSuspended?.('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
               });
             }
           }
@@ -2211,6 +2088,39 @@ export function subscribeRoleRealtimeSync(
         () => {},
       ),
     );
+  }
+
+  // 8. Accountant live suspension listener (both profile doc & optional activation code doc)
+  if (params.role === 'accountant' && params.accountantId) {
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'stations', safeStationId, 'accountants', params.accountantId),
+        (snap) => {
+          if (snap.exists() && snap.data().active === false) {
+            runGuarded(() => {
+              params.onAccountantSuspended?.('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
+            });
+          }
+        },
+        () => {},
+      ),
+    );
+    if (params.collectorCode) {
+      const accCode = normalizeCodeForHash(params.collectorCode);
+      unsubscribers.push(
+        onSnapshot(
+          doc(db, 'codes', accCode),
+          (snap) => {
+            if (snap.exists() && snap.data().active === false) {
+              runGuarded(() => {
+                params.onAccountantSuspended?.('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
+              });
+            }
+          },
+          () => {},
+        ),
+      );
+    }
   }
 
   return () => {

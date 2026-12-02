@@ -37,11 +37,20 @@ import {
   verifyDevicePin,
   type DeviceCodeBinding,
 } from '../lib/devicePinAuth';
-import type { AccessCodeRecord } from '../types/station';
+import {
+  GLOBAL_APP_FREEZE_MESSAGE,
+  SUSPENDED_STAFF_MESSAGE,
+} from '../lib/appFreeze';
+import type {
+  AccessCodeRecord,
+  AccountantProfile,
+  GlobalAppFreezeState,
+} from '../types/station';
 
 interface ActivationGateProps {
   onAuthenticated: (result: UnifiedLoginResult) => void;
   forcedNotice?: string | null;
+  globalFreeze?: GlobalAppFreezeState | null;
 }
 
 type GateScreenMode =
@@ -55,13 +64,16 @@ type GateScreenMode =
 interface PendingActivationPayload {
   token: string;
   access: AccessCodeRecord;
+  accountant?: AccountantProfile;
   state: StationLocalState;
 }
 
 export const ActivationGate: React.FC<ActivationGateProps> = ({
   onAuthenticated,
   forcedNotice = null,
+  globalFreeze = null,
 }) => {
+  const isAppFrozen = Boolean(globalFreeze?.appFrozen);
   const [mode, setMode] = useState<GateScreenMode>('loading');
   const [binding, setBinding] = useState<DeviceCodeBinding | null>(null);
   const [pendingActivation, setPendingActivation] =
@@ -116,8 +128,8 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
         if (statusRes.status === 'deactivated') {
           setCodeDeactivated(true);
           setError(
-            existingBinding.role === 'collector'
-              ? 'تم إيقافك من مدير المحطة'
+            existingBinding.role === 'collector' || existingBinding.role === 'accountant'
+              ? SUSPENDED_STAFF_MESSAGE
               : 'تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.',
           );
         } else if (statusRes.status === 'pin_reset') {
@@ -144,6 +156,10 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
   const handleVerifyActivationCode = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAppFrozen) {
+      setError(globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE);
+      return;
+    }
     const cleaned = codeInput.trim().toUpperCase();
     if (cleaned.length < 4) {
       setError('يرجى إدخال كود التفعيل الصحيح.');
@@ -157,8 +173,8 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       const res = await loginWithAccessCode(cleaned);
       if (!res.access.active) {
         setError(
-          res.access.role === 'collector'
-            ? 'تم إيقافك من مدير المحطة'
+          res.access.role === 'collector' || res.access.role === 'accountant'
+            ? SUSPENDED_STAFF_MESSAGE
             : 'تم إلغاء تفعيل هذا الكود من قِبل المطور.',
         );
         return;
@@ -166,6 +182,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       setPendingActivation({
         token: res.token,
         access: res.access,
+        ...(res.accountant ? { accountant: res.accountant } : {}),
         state: res.state,
       });
       setPinInput('');
@@ -230,8 +247,28 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
     return fallbackState;
   };
 
+  const buildAccountantProfileFromAccess = (
+    access: AccessCodeRecord,
+    stationName: string,
+  ): AccountantProfile => ({
+    id: access.accountantId || `acc_code_${access.code}`,
+    stationId: access.stationId,
+    stationName: access.stationName || stationName,
+    name: access.name || 'محاسب المحطة',
+    phone: access.phone || '',
+    active: access.active,
+    activationCode: access.code,
+    createdBy: access.createdBy || 'manager',
+    createdAt: access.createdAt,
+    updatedAt: access.updatedAt || access.createdAt,
+  });
+
   const handleSaveNewPin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAppFrozen) {
+      setError(globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE);
+      return;
+    }
     const pin4 = normalizePinDigits(pinInput);
     const confirm4 = normalizePinDigits(confirmPinInput);
 
@@ -258,6 +295,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
       let token = pendingActivation?.token ?? `cloud_${targetAccess.code}`;
       let access = targetAccess;
+      let accountant = pendingActivation?.accountant;
       let state = pendingActivation?.state;
 
       if (!state) {
@@ -265,10 +303,24 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
           const onlineRes = await loginWithAccessCode(targetAccess.code);
           token = onlineRes.token;
           access = onlineRes.access;
+          accountant = onlineRes.accountant ?? accountant;
           state = onlineRes.state;
         } catch {
           state = await buildLocalFallbackState(targetAccess);
         }
+      }
+
+      if (access.role === 'accountant') {
+        onAuthenticated({
+          kind: 'accountant',
+          token,
+          access,
+          accountant:
+            accountant ??
+            buildAccountantProfileFromAccess(access, state.station.stationName),
+          state,
+        });
+        return;
       }
 
       onAuthenticated({
@@ -288,14 +340,18 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
   const handlePinUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAppFrozen) {
+      setError(globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE);
+      return;
+    }
     if (!binding) {
       setMode('code_entry');
       return;
     }
     if (codeDeactivated) {
       setError(
-        binding.role === 'collector'
-          ? 'تم إيقافك من مدير المحطة'
+        binding.role === 'collector' || binding.role === 'accountant'
+          ? SUSPENDED_STAFF_MESSAGE
           : 'تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.',
       );
       return;
@@ -326,8 +382,8 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       if (statusRes.status === 'deactivated') {
         setCodeDeactivated(true);
         setError(
-          binding.role === 'collector'
-            ? 'تم إيقافك من مدير المحطة'
+          binding.role === 'collector' || binding.role === 'accountant'
+            ? SUSPENDED_STAFF_MESSAGE
             : 'تم إلغاء تفعيل هذا الكود من قِبل المطور. تواصل مع الإدارة.',
         );
         return;
@@ -346,6 +402,19 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
       if (statusRes.status === 'ok') {
         await updateDeviceBindingAccess(statusRes.access);
+        if (statusRes.access.role === 'accountant') {
+          onAuthenticated({
+            kind: 'accountant',
+            token: statusRes.token,
+            access: statusRes.access,
+            accountant: buildAccountantProfileFromAccess(
+              statusRes.access,
+              statusRes.state.station.stationName,
+            ),
+            state: statusRes.state,
+          });
+          return;
+        }
         onAuthenticated({
           kind: 'staff',
           token: statusRes.token,
@@ -357,6 +426,19 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
       // Offline unlock using locally cached state on the phone
       const localState = await buildLocalFallbackState(binding.cachedAccess);
+      if (binding.cachedAccess.role === 'accountant') {
+        onAuthenticated({
+          kind: 'accountant',
+          token: `cloud_${binding.boundCode}`,
+          access: binding.cachedAccess,
+          accountant: buildAccountantProfileFromAccess(
+            binding.cachedAccess,
+            localState.station.stationName,
+          ),
+          state: localState,
+        });
+        return;
+      }
       onAuthenticated({
         kind: 'staff',
         token: `cloud_${binding.boundCode}`,
@@ -395,6 +477,10 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
   const handleAccountantLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAppFrozen) {
+      setError(globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE);
+      return;
+    }
     setSubmitting(true);
     setError(null);
     setInfoNotice(null);
@@ -405,11 +491,13 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       });
       const state = await loadAccountantStationState(accountant, token);
       onAuthenticated({
-        kind: 'staff',
+        kind: 'accountant',
         token,
+        accountant,
         access: {
-          code: accountant.id,
+          code: accountant.activationCode || accountant.id,
           role: 'accountant',
+          accountantId: accountant.id,
           name: accountant.name,
           phone: accountant.phone,
           stationId: accountant.stationId,
@@ -417,8 +505,8 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
           assignedZones: [],
           permissions: {
             canRecordReadings: false,
-            canCollectCash: false,
-            canSendInvoices: false,
+            canCollectCash: true,
+            canSendInvoices: true,
             canViewDebts: true,
           },
           active: accountant.active,
@@ -473,6 +561,12 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
       {/* Main Card */}
       <div className="w-full max-w-md bg-white text-slate-900 rounded-3xl shadow-2xl p-6 sm:p-8 space-y-5">
+        {isAppFrozen && mode !== 'developer_login' && (
+          <div className="flex items-start gap-2 text-xs font-extrabold text-rose-900 bg-rose-100 border-2 border-rose-500 rounded-xl p-3.5">
+            <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+            <span>{globalFreeze?.message || GLOBAL_APP_FREEZE_MESSAGE}</span>
+          </div>
+        )}
         {forcedNotice && (
           <div className="flex items-start gap-2 text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
             <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
@@ -499,7 +593,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                     setCodeInput(e.target.value.toUpperCase());
                     if (error) setError(null);
                   }}
-                  placeholder="MGR-XXXX أو COL-XXXX"
+                  placeholder="MGR-XXXX / COL-XXXX / ACC-XXXX"
                   autoComplete="off"
                   autoCapitalize="characters"
                   className="w-full min-h-[54px] pr-11 pl-4 py-3 text-center text-lg sm:text-xl font-extrabold tracking-widest font-mono-nums bg-slate-50 border border-slate-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
@@ -516,7 +610,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || isAppFrozen}
               className="w-full min-h-[52px] py-3 px-6 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer"
             >
               {submitting ? 'جاري التحقق من الكود...' : 'تفعيل والدخول'}
@@ -565,7 +659,10 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                   {(pendingActivation?.access ?? binding?.cachedAccess)?.role ===
                   'manager'
                     ? 'مدير المحطة'
-                    : 'المحصّل الميداني'}
+                    : (pendingActivation?.access ?? binding?.cachedAccess)?.role ===
+                        'accountant'
+                      ? 'محاسب المحطة'
+                      : 'المحصّل الميداني'}
                   :{' '}
                   <span className="font-bold text-slate-900">
                     {(pendingActivation?.access ?? binding?.cachedAccess)?.name}
@@ -669,7 +766,12 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                 أدخل رمز PIN
               </h2>
               <p className="text-xs text-slate-600">
-                {binding.role === 'manager' ? 'مدير المحطة' : 'المحصّل'}:{' '}
+                {binding.role === 'manager'
+                  ? 'مدير المحطة'
+                  : binding.role === 'accountant'
+                    ? 'محاسب المحطة'
+                    : 'المحصّل'}
+                :{' '}
                 <span className="font-bold text-slate-900">{binding.name}</span>
               </p>
             </div>

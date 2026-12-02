@@ -943,14 +943,6 @@ export async function parseFoundationalSubscribersExcelFile(
     };
   });
 
-  flagged.sort((a, b) => {
-    const zCmp = (a.zoneStreet || '').localeCompare(b.zoneStreet || '', 'ar');
-    if (zCmp !== 0) return zCmp;
-    const seqCmp = (a.sequenceOrder || 0) - (b.sequenceOrder || 0);
-    if (seqCmp !== 0) return seqCmp;
-    return (a.subscriberName || '').localeCompare(b.subscriberName || '', 'ar');
-  });
-
   return {
     subscribers: flagged,
     missingMeterCount,

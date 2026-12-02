@@ -43,7 +43,7 @@ export const StationOwnerBrochureModal: React.FC<
               الدليل الشامل لأصحاب المحطات — المحصّل ومدير المحطة (PDF بالصور)
             </h2>
             <p className="text-xs text-slate-600 mt-0.5">
-              يشمل جميع خصائص ومميزات عمل المحصّل الميداني ولوحة مدير المحطة وبوابة المشترك
+              يشمل جميع خصائص ومميزات عمل المحصّل الميداني ولوحة مدير المحطة والمحاسب
             </p>
           </div>
 
@@ -158,29 +158,19 @@ export const StationOwnerBrochureModal: React.FC<
             </div>
           </div>
 
-          {/* Step 3: Subscriber */}
+          {/* Step 3: Accountant & Governance */}
           <div className="border border-slate-200 rounded-2xl p-5 space-y-4">
             <h4 className="text-base font-bold text-slate-900 border-b border-slate-100 pb-2">
-              3. شفافية المشترك وسجل السداد
+              3. المحاسبة المالية وعزل الصلاحيات
             </h4>
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
-              <ol className="md:col-span-7 list-decimal pr-5 space-y-2 text-xs sm:text-sm text-slate-700 leading-relaxed">
-                <li>
-                  يدخل المشترك باسمه المسجل في كشف Excel ورقم هاتفه فقط دون تعقيد.
-                </li>
-                <li>
-                  يعرض النظام القراءة المعتمدة من المدير فقط، الاستهلاك (أو «استهلاك صفر - بيت مغلق»)، مبلغ الفاتورة، المتبقي المستحق، وسجل سندات القبض الكامل.
-                </li>
-              </ol>
-              <div className="md:col-span-5">
-                <img
-                  src={BROCHURE_IMAGES.subscriber}
-                  alt="استعلام المشترك عن الفاتورة وسندات القبض"
-                  referrerPolicy="no-referrer"
-                  className="w-full rounded-xl border border-slate-200 object-cover aspect-[4/3]"
-                />
-              </div>
-            </div>
+            <ol className="list-decimal pr-5 space-y-2 text-xs sm:text-sm text-slate-700 leading-relaxed">
+              <li>
+                يعمل النظام بربط مرجعي عبر رقم المشترك الثابت (1 إلى 8999) مع دعم تسجيل السداد عبر النقد والمحافظ الإلكترونية والحوالات.
+              </li>
+              <li>
+                تظل الاستعلامات وكشوف الحسابات حصرية داخل حسابات مدير المحطة والمحاسب والمحصّل فقط بدون أي دخول عام.
+              </li>
+            </ol>
           </div>
         </div>
       </div>

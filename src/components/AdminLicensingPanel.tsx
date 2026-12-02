@@ -10,6 +10,7 @@ import {
   LogOut,
   PlusCircle,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -53,10 +54,16 @@ import {
   loadStationTariffSettingsFromFirestore,
   saveAdminStoreToFirestore,
 } from '../lib/firestoreBackup';
+import {
+  GLOBAL_APP_FREEZE_MESSAGE,
+  setGlobalAppFreezeAdmin,
+  subscribeGlobalAppFreeze,
+} from '../lib/appFreeze';
 import { StationOwnerBrochureModal } from './StationOwnerBrochureModal';
 import type {
   AccessCodeRecord,
   DieselExpenseEntry,
+  GlobalAppFreezeState,
   MeterReading,
   PaymentReceipt,
   StationConfig,
@@ -94,6 +101,13 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [deletingStationId, setDeletingStationId] = useState<string | null>(null);
   const [togglingAiStationId, setTogglingAiStationId] = useState<string | null>(null);
   const [brochureOpen, setBrochureOpen] = useState(false);
+  const [globalFreeze, setGlobalFreeze] = useState<GlobalAppFreezeState>({
+    appFrozen: false,
+    message: GLOBAL_APP_FREEZE_MESSAGE,
+    updatedAt: '',
+  });
+  const [confirmFreezeToggle, setConfirmFreezeToggle] = useState(false);
+  const [togglingFreeze, setTogglingFreeze] = useState(false);
 
   const autoRestoredRef = useRef(false);
 
@@ -124,6 +138,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [manualSubStationId, setManualSubStationId] = useState('');
   const [stationSubscribers, setStationSubscribers] = useState<Subscriber[]>([]);
   const [loadingSubscribers, setLoadingSubscribers] = useState(false);
+  const [subNumber, setSubNumber] = useState('');
   const [subName, setSubName] = useState('');
   const [subMeter, setSubMeter] = useState('');
   const [subPhone, setSubPhone] = useState('');
@@ -277,6 +292,36 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       void loadStationDetails(inspectStationId);
     }
   }, [adminToken, inspectStationId, cloudSyncTick, loadStationDetails]);
+
+  useEffect(() => {
+    if (!adminToken) return;
+    return subscribeGlobalAppFreeze(setGlobalFreeze);
+  }, [adminToken]);
+
+  const handleToggleGlobalFreeze = async (targetFrozen: boolean) => {
+    setTogglingFreeze(true);
+    setFeedback(null);
+    try {
+      const next = await setGlobalAppFreezeAdmin({
+        appFrozen: targetFrozen,
+        updatedByEmail: auth.currentUser?.email || ADMIN_GOOGLE_EMAIL,
+        adminSessionToken: adminToken,
+      });
+      setGlobalFreeze(next);
+      setConfirmFreezeToggle(false);
+      setFeedback(
+        targetFrozen
+          ? 'تم تجميد التطبيق كلياً على جميع مديري المحطات والمحصّلين والمحاسبين.'
+          : 'تم فك تجميد التطبيق واستعادة العمل لجميع الأدوار.',
+      );
+    } catch (err) {
+      setFeedback(
+        err instanceof Error ? err.message : 'تعذر تحديث حالة تجميد التطبيق.',
+      );
+    } finally {
+      setTogglingFreeze(false);
+    }
+  };
 
   const handleGoogleAdminLogin = async () => {
     setAuthSubmitting(true);
@@ -512,12 +557,24 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       setFeedback('يرجى اختيار المحطة المستهدفة لإضافة المشترك.');
       return;
     }
-    if (subName.trim().length < 2) {
-      setFeedback('يرجى إدخال اسم المشترك الكامل (حرفان على الأقل).');
+    const cleanSubNum = subNumber
+      .trim()
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+    if (!cleanSubNum || !/^\d+$/.test(cleanSubNum)) {
+      setFeedback('يرجى إدخال رقم مشترك صحيح بين 1 و 8999.');
       return;
     }
-    if (!subMeter.trim()) {
-      setFeedback('يرجى إدخال رقم العداد.');
+    const subInt = Number(cleanSubNum);
+    if (subInt >= 9001 && subInt <= 9020) {
+      setFeedback('الأرقام من 9001 إلى 9020 مخصصة لوضع التجربة فقط.');
+      return;
+    }
+    if (!Number.isInteger(subInt) || subInt < 1 || subInt > 8999) {
+      setFeedback('رقم المشترك خارج النطاق المسموح (1 إلى 8999).');
+      return;
+    }
+    if (subName.trim().length < 2) {
+      setFeedback('يرجى إدخال اسم المشترك الكامل (حرفان على الأقل).');
       return;
     }
 
@@ -530,9 +587,10 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         subSeqOrder.trim() !== '' ? Number(subSeqOrder) : undefined;
       const res = await createManualSubscriberAdmin(adminToken, {
         stationId: manualSubStationId,
+        subscriberNumber: String(subInt),
         subscriberName: subName.trim(),
         meterNumber: subMeter.trim(),
-        phone: subPhone.trim() || '770000000',
+        phone: subPhone.trim(),
         previousReading: Math.max(0, Number(subPrevReading) || 0),
         previousDebtYer: Math.max(0, Number(subPrevDebt) || 0),
         ...(avgVal !== undefined && Number.isFinite(avgVal) && avgVal >= 0
@@ -544,8 +602,9 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
           : {}),
       });
       setFeedback(
-        `تم إنشاء المشترك «${res.subscriber.subscriberName}» (عداد ${res.subscriber.meterNumber}) للمحاكاة بنجاح — إجمالي مشتركي المحطة: ${res.totalSubscribers}.`,
+        `تم إنشاء المشترك #${res.subscriber.subscriberNumber || subInt} «${res.subscriber.subscriberName}» بنجاح — إجمالي مشتركي المحطة: ${res.totalSubscribers}.`,
       );
+      setSubNumber('');
       setSubName('');
       setSubMeter('');
       setSubPhone('');
@@ -763,7 +822,77 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </div>
       )}
 
+      {/* Developer Admin-Only Global App Freeze Control */}
+      <section
+        className={`rounded-xl border p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+          globalFreeze.appFrozen
+            ? 'bg-rose-50 border-2 border-rose-500'
+            : 'bg-white border-slate-200'
+        }`}
+      >
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-sm sm:text-base font-extrabold text-slate-900">
+            <ShieldAlert
+              className={`w-5 h-5 shrink-0 ${
+                globalFreeze.appFrozen ? 'text-rose-700' : 'text-slate-700'
+              }`}
+            />
+            <span>
+              تجميد التطبيق كلياً (الأدمن المطور فقط) ·{' '}
+              <span
+                className={
+                  globalFreeze.appFrozen ? 'text-rose-700' : 'text-emerald-700'
+                }
+              >
+                {globalFreeze.appFrozen ? 'مجمّد حالياً' : 'يعمل بشكل طبيعي'}
+              </span>
+            </span>
+          </div>
+          <p className="text-xs text-slate-600">
+            عند تفعيل التجميد الشامل، يُقفل التطبيق فوراً في نفس اللحظة على جميع مديري المحطات والمحصّلين والمحاسبين برسالة تجميد، ويبقى الأدمن المطور فقط قادراً على الدخول وفك التجميد.
+          </p>
+        </div>
 
+        <div className="flex items-center gap-2 shrink-0">
+          {globalFreeze.appFrozen ? (
+            <button
+              type="button"
+              disabled={togglingFreeze}
+              onClick={() => void handleToggleGlobalFreeze(false)}
+              className="min-h-[42px] px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-lg cursor-pointer"
+            >
+              {togglingFreeze ? 'جاري فك التجميد...' : 'فك تجميد التطبيق'}
+            </button>
+          ) : !confirmFreezeToggle ? (
+            <button
+              type="button"
+              disabled={togglingFreeze}
+              onClick={() => setConfirmFreezeToggle(true)}
+              className="min-h-[42px] px-4 py-2 bg-rose-700 hover:bg-rose-800 disabled:bg-slate-300 text-white text-xs font-extrabold rounded-lg cursor-pointer"
+            >
+              تجميد التطبيق كلياً
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 bg-white border border-rose-300 rounded-lg p-1.5">
+              <button
+                type="button"
+                disabled={togglingFreeze}
+                onClick={() => void handleToggleGlobalFreeze(true)}
+                className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-xs font-extrabold rounded cursor-pointer"
+              >
+                {togglingFreeze ? 'جاري التجميد...' : 'تأكيد التجميد الشامل'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmFreezeToggle(false)}
+                className="px-2.5 py-1.5 text-xs font-bold text-slate-600 cursor-pointer"
+              >
+                إلغاء
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Main Grid: Manual Code Generator + Admin-Exclusive Excel Upload */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -952,7 +1081,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
           </div>
 
           <p className="text-xs text-slate-600 leading-relaxed">
-            صلاحية حصرية للأدمن المطور. يدعم رفع كشوفات كبيرة (3,000 إلى 5,000+ مشترك) عبر دفعات آمنة. يدخل المشترك لاحقاً بالاسم الكامل ورقم الهاتف المرفوع في الكشف.
+            صلاحية حصرية للأدمن المطور. يدعم رفع كشوفات كبيرة (3,000 إلى 5,000+ مشترك) عبر دفعات آمنة مع حفظ رقم المشترك (1–8999) كما هو بدون إعادة ترتيب.
           </p>
 
           <button
@@ -1016,7 +1145,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
           <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed space-y-1">
             <div className="font-semibold text-slate-800">رؤوس الأعمدة المطلوبة (بالعربية أو الإنجليزية):</div>
-            <div>رقم العداد · اسم المشترك · رقم الهاتف · القراءة السابقة · المتأخرات · الحارة/الشارع · ترتيب البيت</div>
+            <div>رقم المشترك (1-8999) · اسم المشترك · رقم العداد (اختياري) · رقم الهاتف · القراءة السابقة · المتأخرات · الحارة/الشارع</div>
           </div>
         </section>
       </div>
@@ -1030,7 +1159,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
               إنشاء مشترك يدوي (لعمل محاكاة حقيقية)
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              أضف مشتركين يدوياً لأي محطة لاختبار تطبيق المحصّل، لوحة المدير، وبوابة المشترك فوراً بدون الحاجة لملف Excel.
+              أضف مشتركين يدوياً لأي محطة لاختبار تطبيق المحصّل ولوحة المدير والمحاسب فوراً بدون الحاجة لملف Excel.
             </p>
           </div>
           <div className="w-full sm:w-64">
@@ -1050,10 +1179,25 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </div>
 
         <form onSubmit={handleCreateManualSubscriber} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                اسم المشترك الكامل
+                رقم المشترك (1 - 8999) *
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                inputMode="numeric"
+                value={subNumber}
+                onChange={(e) => setSubNumber(e.target.value)}
+                placeholder="مثال: 1123"
+                className="w-full min-h-[46px] px-3.5 py-2 text-base sm:text-lg font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                اسم المشترك الكامل *
               </label>
               <input
                 type="text"
@@ -1066,14 +1210,14 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                رقم العداد
+                رقم العداد (اختياري / ثانوي)
               </label>
               <input
                 type="text"
                 dir="ltr"
                 value={subMeter}
                 onChange={(e) => setSubMeter(e.target.value)}
-                placeholder="104501"
+                placeholder="اختياري: 104501"
                 className="w-full min-h-[46px] px-3.5 py-2 text-base sm:text-lg font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
             </div>
@@ -1189,7 +1333,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                 <table className="w-full text-xs sm:text-sm text-right">
                   <thead className="bg-slate-50 text-slate-600 text-xs border-b border-slate-200">
                     <tr>
-                      <th className="py-2.5 px-3 font-medium">الترتيب</th>
+                      <th className="py-2.5 px-3 font-medium">رقم المشترك</th>
                       <th className="py-2.5 px-3 font-medium">اسم المشترك</th>
                       <th className="py-2.5 px-3 font-medium">رقم العداد</th>
                       <th className="py-2.5 px-3 font-medium">الهاتف</th>
@@ -1202,14 +1346,14 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {stationSubscribers.slice(0, 50).map((sub) => (
                       <tr key={sub.id}>
-                        <td className="py-2.5 px-3 font-mono-nums text-slate-500">
-                          {sub.sequenceOrder}
+                        <td className="py-2.5 px-3 font-mono-nums font-bold text-teal-800">
+                          #{sub.subscriberNumber || sub.id.replace(/^sub_/, '')}
                         </td>
                         <td className="py-2.5 px-3 font-bold text-slate-900">
                           {sub.subscriberName}
                         </td>
-                        <td className="py-2.5 px-3 font-mono-nums font-bold text-teal-800">
-                          {sub.meterNumber}
+                        <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                          {sub.meterNumber || '—'}
                         </td>
                         <td className="py-2.5 px-3 font-mono-nums text-slate-700">
                           {sub.phone}

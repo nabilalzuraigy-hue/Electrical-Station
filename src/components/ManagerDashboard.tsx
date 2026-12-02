@@ -31,6 +31,12 @@ import {
   loadAlertsHistorySync,
   type AlertHistoryEntry,
 } from '../lib/alertsHistory';
+import {
+  markMeterMatchReviewed,
+  processPendingMatchQueue,
+  subscribeMeterMatchesRealtime,
+} from '../lib/silentMatchQueue';
+import { isTestSubscriberNumber } from '../lib/testMode';
 import { CollectorTrackingMap } from './CollectorTrackingMap';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import {
@@ -45,6 +51,7 @@ import {
   type CollectorProfile,
   type LowerReadingReason,
   type ManagerAlert,
+  type MeterMatchRecord,
 } from '../types/station';
 
 const LOWER_REASON_AR: Record<LowerReadingReason, string> = {
@@ -110,6 +117,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [alertsHistory, setAlertsHistory] = useState<AlertHistoryEntry[]>(() =>
     loadAlertsHistorySync(state.station.stationId),
   );
+  const [meterMatches, setMeterMatches] = useState<MeterMatchRecord[]>([]);
+  const [matchFilter, setMatchFilter] = useState<'all' | 'mismatches'>('all');
+  const [reviewingMatchId, setReviewingMatchId] = useState<string | null>(null);
 
   const [stationName, setStationName] = useState(state.station.stationName);
   const [kwhPrice, setKwhPrice] = useState(String(state.station.kwhPriceYer));
@@ -131,10 +141,59 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     state.station.tariffVersion,
   ]);
 
+  useEffect(() => {
+    const unsubMatches = subscribeMeterMatchesRealtime(
+      state.station.stationId,
+      setMeterMatches,
+    );
+    if (isOnline) {
+      void processPendingMatchQueue({
+        stationId: state.station.stationId,
+        staffToken,
+      });
+      if (staffToken && !staffToken.startsWith('cloud_')) {
+        void fetch(
+          `/api/stations/${encodeURIComponent(state.station.stationId)}/meter-matches`,
+          {
+            headers: { Authorization: `Bearer ${staffToken}` },
+          },
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { matches?: MeterMatchRecord[] } | null) => {
+            if (Array.isArray(data?.matches) && data.matches.length > 0) {
+              setMeterMatches((prev) => {
+                const map = new Map<string, MeterMatchRecord>();
+                [...prev, ...data.matches!].forEach((m) => map.set(m.id, m));
+                return Array.from(map.values()).sort((a, b) =>
+                  (b.matchedAt || b.capturedAt).localeCompare(
+                    a.matchedAt || a.capturedAt,
+                  ),
+                );
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    }
+    return () => {
+      unsubMatches();
+    };
+  }, [state.station.stationId, isOnline, staffToken]);
+
+  const officialSubscribers = useMemo(
+    () =>
+      state.subscribers.filter((s) => {
+        if (s.id.startsWith('test_')) return false;
+        const num = s.subscriberNumber || s.id.replace(/^sub_/, '');
+        return !isTestSubscriberNumber(num);
+      }),
+    [state.subscribers],
+  );
+
   const metrics = useMemo(() => {
-    const activeSubscribers = state.subscribers.length;
+    const activeSubscribers = officialSubscribers.length;
     const validReadings = state.readings.filter(
-      (r) => r.approvalStatus !== 'rejected',
+      (r) => r.approvalStatus !== 'rejected' && !r.subscriberId.startsWith('test_'),
     );
     const totalKwhSold = validReadings.reduce(
       (sum, r) => sum + r.consumptionKwh,
@@ -326,17 +385,17 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   const filteredSubscribers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return [...state.subscribers]
-      .sort((a, b) => a.sequenceOrder - b.sequenceOrder)
-      .filter((sub) => {
-        if (zoneFilter !== 'all' && sub.zoneStreet !== zoneFilter) return false;
-        if (!q) return true;
-        return (
-          sub.meterNumber.toLowerCase().includes(q) ||
-          sub.subscriberName.toLowerCase().includes(q) ||
-          sub.zoneStreet.toLowerCase().includes(q)
-        );
-      });
+    return state.subscribers.filter((sub) => {
+      if (zoneFilter !== 'all' && sub.zoneStreet !== zoneFilter) return false;
+      if (!q) return true;
+      const subNum = (sub.subscriberNumber || sub.id.replace(/^sub_/, '')).toLowerCase();
+      return (
+        subNum.includes(q) ||
+        sub.meterNumber.toLowerCase().includes(q) ||
+        sub.subscriberName.toLowerCase().includes(q) ||
+        sub.zoneStreet.toLowerCase().includes(q)
+      );
+    });
   }, [state.subscribers, searchQuery, zoneFilter]);
 
   const sortedAlerts = useMemo(() => {
@@ -349,17 +408,32 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     return all;
   }, [state.alerts, alertFilter]);
 
+  const unreviewedMismatchMatches = useMemo(
+    () => meterMatches.filter((m) => !m.matched && !m.reviewed),
+    [meterMatches],
+  );
+
+  const filteredMeterMatches = useMemo(
+    () =>
+      matchFilter === 'mismatches'
+        ? meterMatches.filter((m) => !m.matched)
+        : meterMatches,
+    [meterMatches, matchFilter],
+  );
+
   const pendingAlertsCount = useMemo(
-    () => (state.alerts ?? []).filter((al) => al.status === 'pending').length,
-    [state.alerts],
+    () =>
+      (state.alerts ?? []).filter((al) => al.status === 'pending').length +
+      unreviewedMismatchMatches.length,
+    [state.alerts, unreviewedMismatchMatches],
   );
 
   const pendingPhotoMismatchCount = useMemo(
     () =>
       (state.alerts ?? []).filter(
         (al) => al.status === 'pending' && al.alertType === 'photo_mismatch',
-      ).length,
-    [state.alerts],
+      ).length + unreviewedMismatchMatches.length,
+    [state.alerts, unreviewedMismatchMatches],
   );
 
   const latestReadingBySubscriber = useMemo(() => {
@@ -479,6 +553,33 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       };
     }
   }, [state.station.stationId, state.subscribers, state.alerts, zoneLossRows]);
+
+  const handleMarkMatchReviewed = async (match: MeterMatchRecord) => {
+    setReviewingMatchId(match.id);
+    try {
+      await markMeterMatchReviewed({
+        stationId: state.station.stationId,
+        match,
+        reviewedBy: managerName || 'مدير المحطة',
+        managerCode: state.station.licenseCode,
+        staffToken,
+      });
+      setMeterMatches((prev) =>
+        prev.map((m) =>
+          m.id === match.id
+            ? {
+                ...m,
+                reviewed: true,
+                reviewedAt: new Date().toISOString(),
+                reviewedBy: managerName || 'مدير المحطة',
+              }
+            : m,
+        ),
+      );
+    } finally {
+      setReviewingMatchId(null);
+    }
+  };
 
   // Manager can only acknowledge alerts (cannot edit or alter subscriber readings)
   const handleAcknowledgeAlert = async (alert: ManagerAlert) => {
@@ -1176,10 +1277,135 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         </div>
       )}
 
-      {/* TAB 2: Instant Red AI Photo-Verification Alerts & Field Alerts Queue */}
+      {/* TAB 2: Instant Red AI Photo-Verification Alerts, Secret Gemini Report & Field Alerts Queue */}
       {activeTab === 'alerts' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          <section className="xl:col-span-9 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+          <section className="xl:col-span-9 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-6">
+            {/* Secret Manager-Only Daily Reading Match Report */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
+                <div>
+                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                    <Sparkles className="w-5 h-5 text-teal-700" />
+                    مطابقة القراءات ({meterMatches.length})
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    تقرير سري خاص بمدير المحطة لمطابقة صور العدادات مع الأرقام المدخلة من المحصّل في الخلفية (للمشتركين الرسميين فقط).
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg self-start sm:self-auto">
+                  <button
+                    type="button"
+                    onClick={() => setMatchFilter('all')}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-md cursor-pointer ${
+                      matchFilter === 'all'
+                        ? 'bg-teal-700 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    الكل ({meterMatches.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMatchFilter('mismatches')}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-md cursor-pointer ${
+                      matchFilter === 'mismatches'
+                        ? 'bg-rose-700 text-white'
+                        : 'text-rose-700 hover:bg-rose-50'
+                    }`}
+                  >
+                    الاختلافات ({meterMatches.filter((m) => !m.matched).length})
+                  </button>
+                </div>
+              </div>
+
+              {filteredMeterMatches.length === 0 ? (
+                <div className="py-6 text-center text-xs text-slate-500 bg-white border border-slate-200 rounded-xl">
+                  {meterMatches.length === 0
+                    ? 'لا توجد نتائج مطابقة مسجلة في التقرير بعد.'
+                    : 'لا توجد حالات اختلاف بين الصور والقراءات المدخلة.'}
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-96 overflow-y-auto">
+                  {filteredMeterMatches.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        m.matched
+                          ? 'bg-white border-emerald-200'
+                          : m.reviewed
+                            ? 'bg-white border-amber-300'
+                            : 'bg-rose-50 border-2 border-rose-500'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        {!m.matched ? (
+                          <div className="text-xs sm:text-sm font-extrabold text-rose-900">
+                            المشترك رقم {m.subscriberNumber}، الرقم المدخل يختلف عن الصورة، راجعها
+                          </div>
+                        ) : (
+                          <div className="text-xs font-extrabold text-emerald-800">
+                            مطابق · المشترك رقم {m.subscriberNumber} ({m.subscriberName})
+                          </div>
+                        )}
+                        <div className="text-xs text-slate-700 flex flex-wrap items-center gap-2">
+                          <span className="font-semibold">{m.subscriberName}</span>
+                          {m.meterNumber && (
+                            <span className="font-mono-nums text-slate-500">
+                              (عداد {m.meterNumber})
+                            </span>
+                          )}
+                          <span>· المحصّل: {m.collectorName}</span>
+                          {m.delayedFromQueue && (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
+                              من طابور اليوم السابق
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs font-mono-nums text-slate-800 flex flex-wrap gap-3">
+                          <span>
+                            المدخل: <strong>{m.claimedReading}</strong>
+                          </span>
+                          <span>
+                            قراءة الصورة:{' '}
+                            <strong className={m.matched ? 'text-emerald-800' : 'text-rose-800'}>
+                              {m.detectedReading !== null
+                                ? m.detectedReading
+                                : 'غير مقروءة بوضوح'}
+                            </strong>
+                          </span>
+                          <span className="text-slate-500">
+                            {new Date(m.matchedAt || m.capturedAt).toLocaleString('ar-YE')}
+                          </span>
+                        </div>
+                      </div>
+
+                      {!m.matched && !m.reviewed ? (
+                        <button
+                          type="button"
+                          disabled={reviewingMatchId === m.id}
+                          onClick={() => void handleMarkMatchReviewed(m)}
+                          className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold bg-rose-700 hover:bg-rose-800 disabled:bg-slate-300 text-white rounded-lg inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          {reviewingMatchId === m.id ? 'جاري الحفظ...' : 'تمت المراجعة'}
+                        </button>
+                      ) : m.reviewed ? (
+                        <span className="text-[11px] font-bold text-teal-800 bg-teal-50 border border-teal-200 px-2.5 py-1 rounded-lg shrink-0">
+                          تمت المراجعة
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg shrink-0">
+                          سليم
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
               <div>
                 <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
@@ -1584,7 +1810,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 متابعة وتفعيل المحصّلين ({state.collectors.length})
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                يُصدر الأدمن المطور أكواد المحصّلين، ويمكنك هنا التحكم بتفعيل المحصّل وصلاحياته الميدانية.
+                بدون مدة صلاحية — يعمل كل محصّل أو محاسب بشكل دائم حتى إيقافه من مدير المحطة.
               </p>
             </div>
 
@@ -1738,7 +1964,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <table className="w-full text-sm text-right">
               <thead className="bg-slate-50 text-slate-600 text-xs border-b border-slate-200">
                 <tr>
-                  <th className="py-3 px-4 font-medium">الترتيب</th>
+                  <th className="py-3 px-4 font-medium">رقم المشترك</th>
                   <th className="py-3 px-4 font-medium">رقم العداد</th>
                   <th className="py-3 px-4 font-medium">اسم المشترك</th>
                   <th className="py-3 px-4 font-medium">الحارة / الشارع</th>
@@ -1770,11 +1996,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       key={sub.id}
                       className="hover:bg-slate-50/70 transition-colors"
                     >
-                      <td className="py-3 px-4 font-mono-nums text-slate-500">
-                        {sub.sequenceOrder}
+                      <td className="py-3 px-4 font-mono-nums font-bold text-teal-800">
+                        #{sub.subscriberNumber || sub.id.replace(/^sub_/, '')}
                       </td>
                       <td className="py-3 px-4 font-mono-nums font-semibold text-slate-900">
-                        {sub.meterNumber}
+                        {sub.meterNumber || '—'}
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-medium text-slate-900">

@@ -9,7 +9,6 @@ import {
   loadStationDocFromFirestore,
   loadStationSubscribersFromFirestore,
   loadStationTariffSettingsFromFirestore,
-  loadSubscriberPortalFromFirestore,
   mergeCloudActivityIntoAdminBackup,
   resolveManagerAlertInFirestore,
   saveAccessCodeToFirestore,
@@ -70,7 +69,6 @@ import {
   type StationConfig,
   type StationTariffSettings,
   type Subscriber,
-  type SubscriberLookupResult,
   type SyncProgress,
 } from '../types/station';
 
@@ -528,8 +526,9 @@ export async function createManualSubscriberAdmin(
   adminToken: string,
   params: {
     stationId: string;
+    subscriberNumber: string;
     subscriberName: string;
-    meterNumber: string;
+    meterNumber?: string;
     phone: string;
     previousReading: number;
     previousDebtYer: number;
@@ -1169,7 +1168,13 @@ export type UnifiedLoginResult =
       access: AccessCodeRecord;
       state: StationLocalState;
     }
-  | { kind: 'subscriber'; result: SubscriberLookupResult };
+  | {
+      kind: 'accountant';
+      token: string;
+      access: AccessCodeRecord;
+      accountant: AccountantProfile;
+      state: StationLocalState;
+    };
 
 export async function loginUnified(
   input: string | { username: string; password: string },
@@ -1205,13 +1210,28 @@ export async function loginUnified(
             collectorLocations?: CollectorLocationRecord[];
           };
         }
-      | { kind: 'subscriber'; result: SubscriberLookupResult }
+      | {
+          kind: 'accountant';
+          token: string;
+          access: AccessCodeRecord;
+          accountant: AccountantProfile;
+          state: {
+            station: StationConfig;
+            collectors?: AccessCodeRecord[];
+            subscribers?: Subscriber[];
+            readings?: MeterReading[];
+            receipts?: PaymentReceipt[];
+            alerts?: ManagerAlert[];
+            expenses?: DieselExpenseEntry[];
+            collectorLocations?: CollectorLocationRecord[];
+          };
+        }
     >('/api/auth/unified', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
 
-    if (res.kind === 'staff') {
+    if (res.kind === 'staff' || res.kind === 'accountant') {
       let cloudState = mapServerState(res.state);
       if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         const activity = await loadStationCloudActivityFromFirestore(
@@ -1224,6 +1244,15 @@ export async function loginUnified(
       const local = await loadStationLocalState(cloudState.station.stationId);
       const merged = mergeLocalPendingWithCloud(local, cloudState);
       await saveStationLocalState(merged);
+      if (res.kind === 'accountant') {
+        return {
+          kind: 'accountant',
+          token: res.token,
+          access: res.access,
+          accountant: res.accountant,
+          state: merged,
+        };
+      }
       return {
         kind: 'staff',
         token: res.token,
@@ -1251,7 +1280,11 @@ export async function loginUnified(
       const staffVault = await loadStaffVaultFromFirestore(codeCand);
       if (staffVault) {
         if (!staffVault.access.active) {
-          throw new Error('هذا الكود موقوف حالياً من الإدارة.');
+          throw new Error(
+            staffVault.access.role === 'collector' || staffVault.access.role === 'accountant'
+              ? 'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة'
+              : 'هذا الكود موقوف حالياً من الإدارة.',
+          );
         }
         if (staffVault.station.licenseStatus !== 'active') {
           throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
@@ -1275,22 +1308,33 @@ export async function loginUnified(
         const local = await loadStationLocalState(cloudState.station.stationId);
         const merged = mergeLocalPendingWithCloud(local, cloudState);
         await saveStationLocalState(merged);
+        if (staffVault.access.role === 'accountant') {
+          const accProfile: AccountantProfile = {
+            id: staffVault.access.accountantId || `acc_code_${codeCand}`,
+            stationId: cloudState.station.stationId,
+            stationName: cloudState.station.stationName,
+            name: staffVault.access.name || 'محاسب المحطة',
+            phone: staffVault.access.phone || '',
+            active: true,
+            activationCode: codeCand,
+            createdBy: staffVault.access.createdBy,
+            createdAt: staffVault.access.createdAt,
+            updatedAt: staffVault.access.updatedAt,
+          };
+          return {
+            kind: 'accountant',
+            token: `cloud_${codeCand}`,
+            access: staffVault.access,
+            accountant: accProfile,
+            state: merged,
+          };
+        }
         return {
           kind: 'staff',
           token: `cloud_${codeCand}`,
           access: staffVault.access,
           state: merged,
         };
-      }
-    }
-
-    if ('username' in payload && payload.username && payload.password) {
-      const portalRes = await loadSubscriberPortalFromFirestore(
-        payload.username,
-        payload.password,
-      );
-      if (portalRes) {
-        return { kind: 'subscriber', result: portalRes };
       }
     }
 
@@ -1305,6 +1349,7 @@ export async function loginUnified(
 export async function loginWithAccessCode(codeInput: string): Promise<{
   token: string;
   access: AccessCodeRecord;
+  accountant?: AccountantProfile;
   state: StationLocalState;
 }> {
   const code = normalizeActivationCode(codeInput);
@@ -1319,13 +1364,18 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       : null;
 
   if (cloudCodeDoc && !cloudCodeDoc.active) {
-    throw new Error('تم إلغاء تفعيل هذا الكود من الإدارة.');
+    throw new Error(
+      cloudCodeDoc.role === 'collector' || cloudCodeDoc.role === 'accountant'
+        ? 'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة'
+        : 'تم إلغاء تفعيل هذا الكود من الإدارة.',
+    );
   }
 
   try {
     const res = await apiRequest<{
       token: string;
       access: AccessCodeRecord;
+      accountant?: AccountantProfile;
       state: {
         station: StationConfig;
         collectors?: AccessCodeRecord[];
@@ -1350,7 +1400,11 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       : res.access;
 
     if (!mergedAccess.active) {
-      throw new Error('تم إلغاء تفعيل هذا الكود من الإدارة.');
+      throw new Error(
+        mergedAccess.role === 'collector' || mergedAccess.role === 'accountant'
+          ? 'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة'
+          : 'تم إلغاء تفعيل هذا الكود من الإدارة.',
+      );
     }
 
     let cloudState = mapServerState(res.state);
@@ -1369,6 +1423,7 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
     return {
       token: res.token,
       access: mergedAccess,
+      ...(res.accountant ? { accountant: res.accountant } : {}),
       state: merged,
     };
   } catch (err) {
@@ -1376,7 +1431,11 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
     if (staffVault) {
       const effectiveActive = cloudCodeDoc ? cloudCodeDoc.active : staffVault.access.active;
       if (!effectiveActive) {
-        throw new Error('تم إلغاء تفعيل هذا الكود من الإدارة.');
+        throw new Error(
+          staffVault.access.role === 'collector' || staffVault.access.role === 'accountant'
+            ? 'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة'
+            : 'تم إلغاء تفعيل هذا الكود من الإدارة.',
+        );
       }
       if (staffVault.station.licenseStatus !== 'active') {
         throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
@@ -1400,13 +1459,30 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       const local = await loadStationLocalState(cloudState.station.stationId);
       const merged = mergeLocalPendingWithCloud(local, cloudState);
       await saveStationLocalState(merged);
+      const accessOut: AccessCodeRecord = {
+        ...staffVault.access,
+        active: effectiveActive,
+        pinResetAt: cloudCodeDoc?.pinResetAt ?? staffVault.access.pinResetAt ?? null,
+      };
+      const accountantOut: AccountantProfile | undefined =
+        accessOut.role === 'accountant'
+          ? {
+              id: accessOut.accountantId || `acc_code_${code}`,
+              stationId: cloudState.station.stationId,
+              stationName: cloudState.station.stationName,
+              name: accessOut.name || 'محاسب المحطة',
+              phone: accessOut.phone || '',
+              active: true,
+              activationCode: code,
+              createdBy: accessOut.createdBy,
+              createdAt: accessOut.createdAt,
+              updatedAt: accessOut.updatedAt,
+            }
+          : undefined;
       return {
         token: `cloud_${code}`,
-        access: {
-          ...staffVault.access,
-          active: effectiveActive,
-          pinResetAt: cloudCodeDoc?.pinResetAt ?? staffVault.access.pinResetAt ?? null,
-        },
+        access: accessOut,
+        ...(accountantOut ? { accountant: accountantOut } : {}),
         state: merged,
       };
     }
@@ -3003,29 +3079,6 @@ export async function syncTariffIfAvailable(stationId: string, state: StationLoc
 }
 
 // ============================================================
-// Public Subscriber Portal Lookup (Name + Phone)
-// ============================================================
-
-export async function lookupSubscriberPublic(params: {
-  subscriberName: string;
-  phone: string;
-}): Promise<SubscriberLookupResult> {
-  try {
-    return await apiRequest<SubscriberLookupResult>('/api/subscriber/lookup', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
-  } catch (err) {
-    const cloudPortal = await loadSubscriberPortalFromFirestore(
-      params.subscriberName,
-      params.phone,
-    );
-    if (cloudPortal) return cloudPortal;
-    throw err;
-  }
-}
-
-// ============================================================
 // Excel Import & Export
 // ============================================================
 
@@ -3053,13 +3106,23 @@ function parseExcelNumber(raw: unknown): number {
 }
 
 const EXCEL_HEADER_ALIASES = {
+  subscriberNumber: [
+    'subscribernumber',
+    'subscriberno',
+    'subno',
+    'subnumber',
+    'رقمالمشترك',
+    'رقمالاشتراك',
+    'كودالمشترك',
+    'معرفالمشترك',
+  ],
   meterNumber: [
     'meternumber',
     'meter',
     'meterno',
-    'رقم العداد'.replace(/\s+/g, ''),
+    'رقمالعداد',
+    'رقمعداد',
     'العداد',
-    'رقمالاشتراك',
     'كودالعداد',
   ],
   subscriberName: [
@@ -3151,7 +3214,7 @@ export async function parseSubscribersExcelFile(
 
   if (matrix.length === 0) return [];
 
-  // Auto-detect actual header row in first 10 rows (handles title banners in old sheets)
+  // Auto-detect actual header row in first 10 rows
   let headerRowIndex = 0;
   let bestScore = -1;
   const maxScan = Math.min(10, matrix.length);
@@ -3174,6 +3237,7 @@ export async function parseSubscribersExcelFile(
   const findColIndex = (aliases: string[]): number =>
     headerCells.findIndex((h) => h && aliases.includes(h));
 
+  const idxSubNum = findColIndex(EXCEL_HEADER_ALIASES.subscriberNumber);
   const idxMeter = findColIndex(EXCEL_HEADER_ALIASES.meterNumber);
   const idxName = findColIndex(EXCEL_HEADER_ALIASES.subscriberName);
   const idxPhone = findColIndex(EXCEL_HEADER_ALIASES.phone);
@@ -3182,24 +3246,52 @@ export async function parseSubscribersExcelFile(
   const idxZone = findColIndex(EXCEL_HEADER_ALIASES.zoneStreet);
   const idxSeq = findColIndex(EXCEL_HEADER_ALIASES.sequenceOrder);
 
+  if (idxSubNum === -1) {
+    throw new Error('عمود "رقم المشترك" (1 إلى 8999) إلزامي في ملف Excel.');
+  }
   if (idxName === -1) {
-    return [];
+    throw new Error('عمود "اسم المشترك" إلزامي في ملف Excel.');
   }
 
   const ts = new Date().toISOString();
   const parsed: Subscriber[] = [];
-  const seenIds = new Set<string>();
+  const seenSubNums = new Set<string>();
 
   for (let r = headerRowIndex + 1; r < matrix.length; r++) {
     const row = matrix[r] ?? [];
+    const excelRowNum = r + 1;
+    const rawSubNum = normalizeArabicDigits(String(row[idxSubNum] ?? '')).trim();
     const subscriberName = String(row[idxName] ?? '')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!subscriberName) continue;
 
-    const rawMeter =
-      idxMeter >= 0 ? normalizeArabicDigits(String(row[idxMeter] ?? '')).trim() : '';
-    const meterNumber = rawMeter || String(parsed.length + 1001);
+    if (!rawSubNum && !subscriberName) continue;
+
+    if (!rawSubNum) {
+      throw new Error(`رقم المشترك فارغ في السطر ${excelRowNum}. رقم المشترك إلزامي (1 إلى 8999).`);
+    }
+    if (!/^\d+$/.test(rawSubNum)) {
+      throw new Error(`رقم المشترك غير صالح في السطر ${excelRowNum} (${rawSubNum}). يجب أن يكون رقماً صحيحاً من 1 إلى 8999.`);
+    }
+    const subInt = Number(rawSubNum);
+    if (subInt >= 9001 && subInt <= 9020) {
+      throw new Error(`رقم المشترك في السطر ${excelRowNum} (${subInt}) مخصص لوضع التجربة فقط (9001–9020).`);
+    }
+    if (!Number.isInteger(subInt) || subInt < 1 || subInt > 8999) {
+      throw new Error(`رقم المشترك في السطر ${excelRowNum} (${subInt}) خارج النطاق المسموح (1 إلى 8999).`);
+    }
+    const normalizedSubNum = String(subInt);
+    if (seenSubNums.has(normalizedSubNum)) {
+      throw new Error(`رقم المشترك مكرر في السطر ${excelRowNum} (${normalizedSubNum}).`);
+    }
+    seenSubNums.add(normalizedSubNum);
+
+    if (!subscriberName) {
+      throw new Error(`اسم المشترك فارغ في السطر ${excelRowNum}.`);
+    }
+
+    const meterNumber =
+      idxMeter >= 0 ? normalizeArabicDigits(String(row[idxMeter] ?? '')).trim().slice(0, 40) : '';
 
     const rawPhone =
       idxPhone >= 0
@@ -3218,17 +3310,16 @@ export async function parseSubscribersExcelFile(
         ? parseExcelNumber(row[idxSeq])
         : parsed.length + 1;
 
-    let subId = sanitizeFirestoreId(`sub_${meterNumber}`);
-    if (seenIds.has(subId)) {
-      subId = sanitizeFirestoreId(`sub_${meterNumber}_${parsed.length + 1}`);
-    }
-    seenIds.add(subId);
+    const subId = sanitizeFirestoreId(`sub_${normalizedSubNum}`);
 
     parsed.push({
       id: subId,
+      subscriberNumber: normalizedSubNum,
       meterNumber,
+      needsMeterNumberCompletion: !meterNumber,
+      needsMeterReview: false,
       subscriberName,
-      phone: rawPhone || '770000000',
+      phone: rawPhone,
       previousReading: Math.max(0, prevReading),
       currentReading: Math.max(0, prevReading),
       previousDebtYer: Math.max(0, prevDebt),
@@ -3246,6 +3337,7 @@ export async function parseSubscribersExcelFile(
 export function downloadExcelTemplate(): void {
   const sampleRows = [
     {
+      'رقم المشترك': 1123,
       'رقم العداد': '50101',
       'اسم المشترك': 'محمد علي صالح الحداد',
       'رقم الهاتف': '771112233',
@@ -3255,7 +3347,8 @@ export function downloadExcelTemplate(): void {
       'ترتيب البيت': 1,
     },
     {
-      'رقم العداد': '50102',
+      'رقم المشترك': 45,
+      'رقم العداد': '',
       'اسم المشترك': 'عبدالله أحمد قاسم',
       'رقم الهاتف': '773334455',
       'القراءة السابقة': 840,
@@ -3267,22 +3360,28 @@ export function downloadExcelTemplate(): void {
 
   const guideRows = [
     {
+      'رأس العمود المطلوب (عربي)': 'رقم المشترك',
+      'البديل الإنجليزي المقبول': 'subscriber_number',
+      'الحالة': 'إلزامي (1 إلى 8999)',
+      'التوضيح': 'رقم المشترك الثابت الذي يضعه المحاسب (يُحفظ كما هو بدون ترتيب أو إعادة ترقيم)',
+    },
+    {
       'رأس العمود المطلوب (عربي)': 'اسم المشترك',
       'البديل الإنجليزي المقبول': 'subscriber_name',
       'الحالة': 'إلزامي',
-      'التوضيح': 'الاسم الكامل للمشترك كما سيستعلم به المشترك أو يبحث به المحصّل',
-    },
-    {
-      'رأس العمود المطلوب (عربي)': 'رقم الهاتف',
-      'البديل الإنجليزي المقبول': 'phone',
-      'الحالة': 'إلزامي لدخول المشترك',
-      'التوضيح': 'رقم الهاتف المسجل (مثال: 771112233) بدون مسافات',
+      'التوضيح': 'الاسم الكامل للمشترك للبحث في تطبيق المحصّل ولوحة المدير والمحاسب',
     },
     {
       'رأس العمود المطلوب (عربي)': 'رقم العداد',
       'البديل الإنجليزي المقبول': 'meter_number',
-      'الحالة': 'موصى به جداً',
-      'التوضيح': 'رقم العداد الفريد لعدم تكرار أو دمج المشتركين خطأً',
+      'الحالة': 'اختياري (ثانوي)',
+      'التوضيح': 'رقم العداد ثانوي ويمكن تركه فارغاً أو تعديله لاحقاً عند تغيير العداد',
+    },
+    {
+      'رأس العمود المطلوب (عربي)': 'رقم الهاتف',
+      'البديل الإنجليزي المقبول': 'phone',
+      'الحالة': 'اختياري',
+      'التوضيح': 'رقم الهاتف المسجل (مثال: 771112233) لإرسال إشعارات الفاتورة والسند',
     },
     {
       'رأس العمود المطلوب (عربي)': 'القراءة السابقة',
@@ -3306,12 +3405,13 @@ export function downloadExcelTemplate(): void {
       'رأس العمود المطلوب (عربي)': 'ترتيب البيت',
       'البديل الإنجليزي المقبول': 'sequence_order',
       'الحالة': 'اختياري',
-      'التوضيح': 'رقم تسلسلي لترتيب المنازل في خط السير الميداني',
+      'التوضيح': 'ملاحظة ترتيب ميداني اختيارية ولا تغير رقم المشترك',
     },
   ];
 
   const mainSheet = XLSX.utils.json_to_sheet(sampleRows);
   mainSheet['!cols'] = [
+    { wch: 14 },
     { wch: 14 },
     { wch: 28 },
     { wch: 15 },

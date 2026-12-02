@@ -90,9 +90,9 @@ service cloud.firestore {
 
     function isValidAccessCodeDoc(data) {
       return data.keys().hasAll(['code', 'role', 'stationId', 'active', 'createdBy'])
-        && data.keys().hasOnly(['code', 'role', 'stationId', 'active', 'createdBy', 'name', 'phone', 'stationName', 'assignedZones', 'permissions', 'permissionMode', 'managerCode', 'pinResetAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'role', 'stationId', 'active', 'createdBy', 'name', 'phone', 'stationName', 'assignedZones', 'permissions', 'permissionMode', 'accountantId', 'managerCode', 'pinResetAt', 'createdAt', 'updatedAt'])
         && isValidCode(data.code)
-        && data.role in ['manager', 'collector']
+        && data.role in ['manager', 'collector', 'accountant']
         && isValidId(data.stationId)
         && data.active is bool
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 120
@@ -102,6 +102,7 @@ service cloud.firestore {
         && (!('assignedZones' in data) || (data.assignedZones is list && data.assignedZones.size() <= 30))
         && (!('permissions' in data) || isValidPermissionsMap(data.permissions))
         && (!('permissionMode' in data) || data.permissionMode in ['full', 'read_only', 'record_no_send', 'suspended'])
+        && (!('accountantId' in data) || isValidId(data.accountantId))
         && (!('managerCode' in data) || isValidCode(data.managerCode))
         && (!('pinResetAt' in data) || data.pinResetAt == null || (data.pinResetAt is string && data.pinResetAt.size() <= 60))
         && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60))
@@ -321,27 +322,6 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    function isValidPortalRecord(data) {
-      return data.keys().hasAll(['stationId', 'stationName', 'meterNumber', 'subscriberName', 'zoneStreet', 'previousReading', 'currentReading', 'consumptionKwh', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'lastReadingPhotoUrl', 'lastPaymentYer', 'updatedAt'])
-        && data.keys().hasOnly(['stationId', 'stationName', 'meterNumber', 'subscriberName', 'zoneStreet', 'previousReading', 'currentReading', 'consumptionKwh', 'currentBillYer', 'previousDebtYer', 'totalDueYer', 'lastReadingPhotoUrl', 'lastPaymentYer', 'readingsJson', 'receiptsJson', 'updatedAt'])
-        && isValidId(data.stationId)
-        && data.stationName is string && data.stationName.size() >= 2 && data.stationName.size() <= 120
-        && data.meterNumber is string && data.meterNumber.size() >= 2 && data.meterNumber.size() <= 40
-        && data.subscriberName is string && data.subscriberName.size() >= 2 && data.subscriberName.size() <= 120
-        && data.zoneStreet is string && data.zoneStreet.size() >= 1 && data.zoneStreet.size() <= 120
-        && data.previousReading is number && data.previousReading >= 0
-        && data.currentReading is number && data.currentReading >= 0
-        && data.consumptionKwh is number && data.consumptionKwh >= 0
-        && data.currentBillYer is number && data.currentBillYer >= 0
-        && data.previousDebtYer is number && data.previousDebtYer >= 0
-        && data.totalDueYer is number && data.totalDueYer >= 0
-        && data.lastReadingPhotoUrl is string && data.lastReadingPhotoUrl.size() == 0
-        && data.lastPaymentYer is number && data.lastPaymentYer >= 0
-        && (!('readingsJson' in data) || (data.readingsJson is string && data.readingsJson.size() <= 150000))
-        && (!('receiptsJson' in data) || (data.receiptsJson is string && data.receiptsJson.size() <= 150000))
-        && data.updatedAt is timestamp && data.updatedAt == request.time;
-    }
-
     function isValidManagerAlert(data) {
       return data.keys().hasAll(['stationId', 'subscriberId', 'meterNumber', 'subscriberName', 'collectorName', 'message', 'severity', 'resolved', 'createdAt'])
         && data.keys().hasOnly(['stationId', 'subscriberId', 'meterNumber', 'subscriberName', 'collectorCode', 'collectorName', 'alertType', 'editedReading', 'aiDetectedReading', 'aiConfidence', 'aiVerificationReason', 'noPhotoReason', 'hasLocalPhoto', 'message', 'severity', 'resolved', 'resolvedByCode', 'createdAt'])
@@ -398,13 +378,14 @@ service cloud.firestore {
 
     function isValidAccountantProfile(data) {
       return data.keys().hasAll(['id', 'stationId', 'name', 'phone', 'active', 'createdAt'])
-        && data.keys().hasOnly(['id', 'stationId', 'stationName', 'name', 'phone', 'active', 'createdBy', 'managerCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'stationId', 'stationName', 'name', 'phone', 'active', 'activationCode', 'createdBy', 'managerCode', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.stationId)
         && (!('stationName' in data) || (data.stationName is string && data.stationName.size() <= 120))
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
-        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 25
+        && data.phone is string && data.phone.size() <= 25
         && data.active is bool
+        && (!('activationCode' in data) || isValidCode(data.activationCode))
         && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 120))
         && (!('managerCode' in data) || isValidCode(data.managerCode))
         && data.createdAt is string && data.createdAt.size() <= 60
@@ -501,6 +482,42 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() <= 60;
     }
 
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['appFrozen', 'message', 'updatedAt'])
+        && data.keys().hasOnly(['appFrozen', 'message', 'updatedBy', 'updatedAt'])
+        && data.appFrozen is bool
+        && data.message is string && data.message.size() <= 300
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 150))
+        && data.updatedAt is string && data.updatedAt.size() <= 60;
+    }
+
+    function isValidMeterMatch(data) {
+      return data.keys().hasAll(['id', 'stationId', 'readingId', 'subscriberId', 'subscriberNumber', 'subscriberName', 'collectorCode', 'collectorName', 'claimedReading', 'matched', 'confidence', 'capturedAt', 'matchedAt'])
+        && data.keys().hasOnly(['id', 'stationId', 'readingId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'collectorCode', 'collectorName', 'claimedReading', 'detectedReading', 'matched', 'unreadable', 'confidence', 'reason', 'delayedFromQueue', 'capturedAt', 'matchedAt', 'reviewed', 'reviewedAt', 'reviewedBy', 'managerCode'])
+        && isValidId(data.id)
+        && isValidId(data.stationId)
+        && isValidId(data.readingId)
+        && isValidId(data.subscriberId)
+        && data.subscriberNumber is string && data.subscriberNumber.size() >= 1 && data.subscriberNumber.size() <= 40
+        && (!('meterNumber' in data) || (data.meterNumber is string && data.meterNumber.size() <= 40))
+        && data.subscriberName is string && data.subscriberName.size() >= 1 && data.subscriberName.size() <= 120
+        && data.collectorCode is string && data.collectorCode.size() >= 1 && data.collectorCode.size() <= 60
+        && data.collectorName is string && data.collectorName.size() >= 1 && data.collectorName.size() <= 120
+        && data.claimedReading is number && data.claimedReading >= 0
+        && (!('detectedReading' in data) || data.detectedReading == null || data.detectedReading is number)
+        && data.matched is bool
+        && (!('unreadable' in data) || data.unreadable is bool)
+        && data.confidence is number && data.confidence >= 0 && data.confidence <= 1
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 300))
+        && (!('delayedFromQueue' in data) || data.delayedFromQueue is bool)
+        && data.capturedAt is string && data.capturedAt.size() <= 60
+        && data.matchedAt is string && data.matchedAt.size() <= 60
+        && (!('reviewed' in data) || data.reviewed is bool)
+        && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 60))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 120))
+        && (!('managerCode' in data) || isValidCode(data.managerCode));
+    }
+
     match /admins/{uid} {
       allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
       allow list: if false;
@@ -508,7 +525,7 @@ service cloud.firestore {
       allow update, delete: if isValidId(uid) && isAdmin();
     }
 
-    // Activation codes: Developer Admin reads & writes all; Manager/Collector reads ONLY their exact code document
+    // Activation codes: Developer Admin reads & writes all; Station Manager creates/updates collector & accountant codes for own station
     match /codes/{code} {
       allow get: if isAdmin() || isValidCode(code);
       allow list: if isAdmin();
@@ -516,22 +533,54 @@ service cloud.firestore {
         && incoming().code == code
         && (
           isAdmin() ||
-          (incoming().role == 'collector' && 'managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId))
+          (incoming().role in ['collector', 'accountant'] && 'managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId))
         );
-      allow update: if isAdmin() && isValidCode(code) && isValidAccessCodeDoc(incoming())
-        && incoming().code == code;
+      allow update: if isValidCode(code) && isValidAccessCodeDoc(incoming())
+        && incoming().code == code
+        && (
+          isAdmin() ||
+          (
+            existing().role in ['collector', 'accountant']
+            && incoming().role == existing().role
+            && incoming().stationId == existing().stationId
+            && 'managerCode' in incoming()
+            && isActiveManagerCodeForStation(incoming().managerCode, existing().stationId)
+          )
+        );
       allow delete: if isAdmin() && isValidCode(code);
+    }
+
+    // Global App Freeze configuration: Developer Admin writes only; all roles listen to appConfig/global
+    match /appConfig/{docId} {
+      allow get: if docId == 'global';
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && docId == 'global' && isValidAppConfig(incoming());
+      allow delete: if isAdmin() && docId == 'global';
     }
 
     // Hashed Accountant phone login lookup (get by SHA-256 phoneHash only; list forbidden)
     match /accountantLogins/{phoneHash} {
       allow get: if isValidId(phoneHash);
       allow list: if false;
-      allow create, update: if isValidId(phoneHash) && isValidAccountantLoginIndex(incoming())
+      allow create: if isValidId(phoneHash) && isValidAccountantLoginIndex(incoming())
         && (
           isAdmin() ||
           isStationOwner(incoming().stationId) ||
-          ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId))
+          ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId)) ||
+          (incoming().active == true && isActiveAccountantForStation(incoming().stationId, incoming().accountantId))
+        );
+      allow update: if isValidId(phoneHash) && isValidAccountantLoginIndex(incoming())
+        && (
+          isAdmin() ||
+          isStationOwner(incoming().stationId) ||
+          ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId)) ||
+          (
+            incoming().stationId == existing().stationId
+            && incoming().accountantId == existing().accountantId
+            && existing().active == true
+            && isActiveAccountantForStation(existing().stationId, existing().accountantId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['salt', 'passwordVerifier', 'updatedAt'])
+          )
         );
       allow delete: if isAdmin();
     }
@@ -719,7 +768,7 @@ service cloud.firestore {
       match /accountants/{accountantId} {
         allow get: if isValidId(accountantId) && isValidId(stationId) && isStationActive(stationId);
         allow list: if isValidId(stationId) && isStationActive(stationId);
-        allow create, update: if isValidId(accountantId) && isValidId(stationId) && isValidAccountantProfile(incoming())
+        allow create: if isValidId(accountantId) && isValidId(stationId) && isValidAccountantProfile(incoming())
           && incoming().stationId == stationId
           && incoming().id == accountantId
           && (
@@ -727,17 +776,32 @@ service cloud.firestore {
             (isStationOwner(stationId) && isStationActive(stationId)) ||
             ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))
           );
+        allow update: if isValidId(accountantId) && isValidId(stationId) && isValidAccountantProfile(incoming())
+          && incoming().stationId == stationId
+          && incoming().id == accountantId
+          && (
+            isAdmin() ||
+            (isStationOwner(stationId) && isStationActive(stationId)) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            (
+              isActiveAccountantForStation(stationId, accountantId)
+              && incoming().active == existing().active
+              && incoming().name == existing().name
+              && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'updatedAt'])
+            )
+          );
         allow delete: if isValidId(accountantId) && isAdmin();
       }
 
       match /subscribers/{subscriberId} {
-        allow get: if isValidId(subscriberId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string));
-        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string);
+        allow get: if isValidId(subscriberId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId)));
+        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId));
         allow create: if isValidId(subscriberId) && isStationActive(stationId) && isValidSubscriber(incoming())
           && (
             isAdmin() ||
             isStationOwner(stationId) ||
-            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId))
           );
         allow update: if isValidId(subscriberId) && isStationActive(stationId) && isValidSubscriber(incoming())
           && (
@@ -801,8 +865,8 @@ service cloud.firestore {
       }
 
       match /readings/{readingId} {
-        allow get: if isValidId(readingId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string));
-        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string);
+        allow get: if isValidId(readingId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId)));
+        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId));
         allow create: if isValidId(readingId) && isValidId(stationId) && isValidReading(incoming())
           && incoming().createdAt == request.time
           && (
@@ -818,8 +882,8 @@ service cloud.firestore {
       }
 
       match /receipts/{receiptId} {
-        allow get: if isValidId(receiptId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string));
-        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string);
+        allow get: if isValidId(receiptId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId)));
+        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId));
         allow create: if isValidId(receiptId) && isValidId(stationId) && isValidReceipt(incoming())
           && incoming().createdAt == request.time
           && (
@@ -835,8 +899,8 @@ service cloud.firestore {
       }
 
       match /alerts/{alertId} {
-        allow get: if isValidId(alertId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string));
-        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.meterNumber is string);
+        allow get: if isValidId(alertId) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId)));
+        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId));
         allow create: if isValidId(alertId) && isValidId(stationId) && isValidManagerAlert(incoming())
           && incoming().stationId == stationId
           && incoming().createdAt == request.time
@@ -868,8 +932,8 @@ service cloud.firestore {
       }
 
       match /collectorLocations/{collectorCode} {
-        allow get: if isValidId(collectorCode) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.collectorCode is string));
-        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && resource.data.collectorCode is string);
+        allow get: if isValidId(collectorCode) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId)));
+        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId));
         allow create, update: if isValidId(collectorCode) && isValidId(stationId) && isValidCollectorLocation(incoming())
           && incoming().collectorCode == collectorCode
           && (
@@ -879,13 +943,21 @@ service cloud.firestore {
           );
         allow delete: if isValidId(collectorCode) && isAdmin();
       }
-    }
 
-    match /subscriberPortals/{lookupHash} {
-      allow get: if isAdmin() || isValidId(lookupHash);
-      allow list: if isAdmin();
-      allow create, update: if isAdmin() && isValidId(lookupHash) && isValidPortalRecord(incoming());
-      allow delete: if isAdmin() && isValidId(lookupHash);
+      match /meterMatches/{matchId} {
+        allow get, list: if isValidId(stationId) && isStationActive(stationId);
+        allow create, update: if isValidId(matchId) && isValidId(stationId) && isStationActive(stationId)
+          && isValidMeterMatch(incoming())
+          && incoming().id == matchId
+          && incoming().stationId == stationId
+          && (
+            isAdmin() ||
+            isStationStaff(stationId) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            isActiveCodeForStation(incoming().collectorCode, stationId)
+          );
+        allow delete: if isValidId(matchId) && isAdmin();
+      }
     }
   }
 }

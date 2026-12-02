@@ -1,11 +1,9 @@
 import collectorImg from '../assets/images/collector_meter_capture_1795621741764.jpg';
 import managerImg from '../assets/images/manager_station_desk_1795621741063.jpg';
-import subscriberImg from '../assets/images/subscriber_bill_receipt_1795621740847.jpg';
 
 export const BROCHURE_IMAGES = {
   collector: collectorImg,
   manager: managerImg,
-  subscriber: subscriberImg,
 };
 
 async function imageUrlToDataUri(url: string): Promise<string> {
@@ -26,10 +24,9 @@ async function imageUrlToDataUri(url: string): Promise<string> {
 }
 
 export async function buildStationBrochureHtml(): Promise<string> {
-  const [collectorSrc, managerSrc, subscriberSrc] = await Promise.all([
+  const [collectorSrc, managerSrc] = await Promise.all([
     imageUrlToDataUri(collectorImg),
     imageUrlToDataUri(managerImg),
-    imageUrlToDataUri(subscriberImg),
   ]);
 
   return `<!doctype html>
@@ -331,21 +328,6 @@ export async function buildStationBrochureHtml(): Promise<string> {
     </div>
   </div>
 
-  <!-- Section 3: Subscriber Portal -->
-  <div class="section-block">
-    <div class="section-head">
-      <h2>ثالثاً: بوابة شفافية المشترك وتقليل الخلافات</h2>
-      <span class="section-tag">بوابة المشترك</span>
-    </div>
-    <div class="media-split">
-      <ol class="steps">
-        <li><strong>استعلام مباشر بالاسم والهاتف:</strong> يدخل المشترك اسمه الكامل ورقم هاتفه المسجل في كشف المحطة دون الحاجة لكلمات مرور معقدة.</li>
-        <li><strong>اعتماد القراءات الموثقة فقط:</strong> يعرض النظام القراءة السابقة والحالية المعتمدة من المدير فقط، كمية الاستهلاك (أو «استهلاك صفر - بيت مغلق»)، مبلغ الفاتورة، والرصيد المتبقي.</li>
-        <li><strong>سجل سندات القبض الكامل:</strong> يطّلع المشترك على تاريخ كل سداد وقيمته واسم المحصّل، مما يمنع الجدل ويرفع نسبة الالتزام بالسداد.</li>
-      </ol>
-      <img class="photo" src="${subscriberSrc}" alt="المشترك يراجع الفاتورة وسندات القبض" />
-    </div>
-  </div>
 
   <div class="footer-note">
     نظام إدارة الكهرباء التجارية · نظام اتمتة موحدة للكهرباء · الدليل الكامل لمميزات المحصّل ولوحة مدير المحطة

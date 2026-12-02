@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LogOut, Zap } from 'lucide-react';
+import { LogOut, ShieldAlert, Zap } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AdminLicensingPanel } from './components/AdminLicensingPanel';
 import { ActivationGate } from './components/ActivationGate';
 import { ManagerDashboard } from './components/ManagerDashboard';
 import { CollectorApp } from './components/CollectorApp';
 import { AccountantPanel } from './components/AccountantPanel';
-import { SubscriberPortal } from './components/SubscriberPortal';
 import { FlutterCodeExplorer } from './components/FlutterCodeExplorer';
 import { PWAInstallPrompt } from './components/PWAInstallPrompt';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -30,6 +29,12 @@ import {
   subscribeRoleRealtimeSync,
 } from './lib/firestoreBackup';
 import {
+  GLOBAL_APP_FREEZE_MESSAGE,
+  SUSPENDED_STAFF_MESSAGE,
+  subscribeGlobalAppFreeze,
+} from './lib/appFreeze';
+import { processPendingMatchQueue } from './lib/silentMatchQueue';
+import {
   applyTariffSettingsToState,
   clearSilentSyncRetryTimer,
   fetchCloudAutoBackup,
@@ -47,7 +52,7 @@ import type {
   AccessCodeRecord,
   AccountantProfile,
   AppRoleTab,
-  SubscriberLookupResult,
+  GlobalAppFreezeState,
 } from './types/station';
 
 function StationWorkspace() {
@@ -57,17 +62,22 @@ function StationWorkspace() {
   const [accessRecord, setAccessRecord] = useState<AccessCodeRecord | null>(
     null,
   );
+  const [accountantProfile, setAccountantProfile] =
+    useState<AccountantProfile | null>(null);
   const [stationState, setStationState] = useState<StationLocalState | null>(
     null,
   );
-  const [subscriberResult, setSubscriberResult] =
-    useState<SubscriberLookupResult | null>(null);
   const [authInitialized, setAuthInitialized] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
   const [cloudSyncTick, setCloudSyncTick] = useState(0);
   const [suspensionNotice, setSuspensionNotice] = useState<string | null>(null);
+  const [globalFreeze, setGlobalFreeze] = useState<GlobalAppFreezeState>({
+    appFrozen: false,
+    message: GLOBAL_APP_FREEZE_MESSAGE,
+    updatedAt: '',
+  });
 
   const autoSyncLockRef = useRef(false);
   const staffTokenRef = useRef(staffToken);
@@ -86,6 +96,10 @@ function StationWorkspace() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
+  }, []);
+
+  useEffect(() => {
+    return subscribeGlobalAppFreeze(setGlobalFreeze);
   }, []);
 
   const runSilentGlobalCloudSync = useCallback(async () => {
@@ -178,7 +192,13 @@ function StationWorkspace() {
         setStationState(updated);
       },
     });
-  }, []);
+    if (!globalFreeze.appFrozen) {
+      void processPendingMatchQueue({
+        stationId: st.station.stationId,
+        staffToken: token,
+      });
+    }
+  }, [globalFreeze.appFrozen]);
 
   // Re-run silent queue sync automatically when connection returns or app regains focus
   useEffect(() => {
@@ -238,6 +258,10 @@ function StationWorkspace() {
       role: accessRecord.role,
       stationId,
       collectorCode: accessRecord.code,
+      accountantId:
+        accountantProfile?.id ||
+        accessRecord.accountantId ||
+        (accessRecord.role === 'accountant' ? accessRecord.code : undefined),
       onTariffUpdate: (tariff) => {
         setStationState((prev) => {
           if (!prev) return prev;
@@ -292,9 +316,19 @@ function StationWorkspace() {
         void clearDeviceBinding();
         setStaffToken(null);
         setAccessRecord(null);
+        setAccountantProfile(null);
         setStationState(null);
-        setSubscriberResult(null);
-        setSuspensionNotice(reason || 'تم إيقافك من مدير المحطة');
+        setSuspensionNotice(reason || SUSPENDED_STAFF_MESSAGE);
+        setActiveTab('activation');
+      },
+      onAccountantSuspended: (reason) => {
+        clearSilentSyncRetryTimer();
+        void clearDeviceBinding();
+        setStaffToken(null);
+        setAccessRecord(null);
+        setAccountantProfile(null);
+        setStationState(null);
+        setSuspensionNotice(reason || SUSPENDED_STAFF_MESSAGE);
         setActiveTab('activation');
       },
     });
@@ -308,12 +342,13 @@ function StationWorkspace() {
     staffToken,
     accessRecord?.role,
     accessRecord?.code,
+    accountantProfile?.id,
     stationState?.station?.stationId,
     runSilentGlobalCloudSync,
   ]);
 
   const isLoggedIn = Boolean(
-    adminToken || (staffToken && accessRecord) || subscriberResult,
+    adminToken || (staffToken && accessRecord),
   );
 
   const handleUpdateState = (next: StationLocalState) => {
@@ -329,9 +364,19 @@ function StationWorkspace() {
       setActiveTab('admin');
       return;
     }
+    if (result.kind === 'accountant') {
+      setStaffToken(result.token);
+      setAccessRecord(result.access);
+      setAccountantProfile(result.accountant);
+      stationStateRef.current = result.state;
+      setStationState(result.state);
+      setActiveTab('accountant');
+      return;
+    }
     if (result.kind === 'staff') {
       setStaffToken(result.token);
       setAccessRecord(result.access);
+      setAccountantProfile(null);
       stationStateRef.current = result.state;
       setStationState(result.state);
       setActiveTab(
@@ -343,8 +388,6 @@ function StationWorkspace() {
       );
       return;
     }
-    setSubscriberResult(result.result);
-    setActiveTab('subscriber');
   };
 
   const handleLogout = async () => {
@@ -359,8 +402,8 @@ function StationWorkspace() {
     setAdminToken(null);
     setStaffToken(null);
     setAccessRecord(null);
+    setAccountantProfile(null);
     setStationState(null);
-    setSubscriberResult(null);
     setActiveTab('activation');
   };
 
@@ -375,9 +418,6 @@ function StationWorkspace() {
           : []),
         ...(accessRecord?.role === 'accountant' && stationState
           ? [{ id: 'accountant' as const, label: 'لوحة المحاسب' }]
-          : []),
-        ...(subscriberResult
-          ? [{ id: 'subscriber' as const, label: 'تفاصيل الفاتورة' }]
           : []),
         ...(adminToken
           ? [{ id: 'flutter' as const, label: 'الكود والتحميل' }]
@@ -394,13 +434,16 @@ function StationWorkspace() {
 
   const activeAccountant: AccountantProfile | undefined =
     accessRecord?.role === 'accountant' && stationState
-      ? {
-          id: accessRecord.code,
+      ? accountantProfile ?? {
+          id: accessRecord.accountantId || accessRecord.code,
           stationId: accessRecord.stationId,
           stationName: accessRecord.stationName || stationState.station.stationName,
           name: accessRecord.name,
           phone: accessRecord.phone,
           active: accessRecord.active,
+          ...(accessRecord.code.startsWith('ACC-')
+            ? { activationCode: accessRecord.code }
+            : {}),
           createdBy: accessRecord.createdBy,
           createdAt: accessRecord.createdAt,
           updatedAt: accessRecord.updatedAt,
@@ -431,9 +474,39 @@ function StationWorkspace() {
         <ActivationGate
           onAuthenticated={handleUnifiedAuth}
           forcedNotice={suspensionNotice}
+          globalFreeze={globalFreeze}
         />
         <OfflineIndicator />
       </>
+    );
+  }
+
+  if (globalFreeze.appFrozen && !adminToken) {
+    return (
+      <div
+        dir="rtl"
+        className="min-h-[100dvh] w-full bg-gradient-to-br from-[#041224] via-[#062738] to-[#053328] flex flex-col items-center justify-center px-4 py-8 text-white"
+      >
+        <div className="w-full max-w-md bg-white text-slate-900 rounded-3xl shadow-2xl p-6 sm:p-8 text-center space-y-5">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-100 text-rose-700 inline-flex items-center justify-center">
+            <ShieldAlert className="w-7 h-7" />
+          </div>
+          <h2 className="text-lg sm:text-xl font-extrabold text-rose-900">
+            تم تجميد التطبيق كلياً
+          </h2>
+          <p className="text-sm font-bold text-slate-800 bg-rose-50 border border-rose-200 rounded-xl p-4 leading-relaxed">
+            {globalFreeze.message || GLOBAL_APP_FREEZE_MESSAGE}
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="w-full min-h-[48px] py-2.5 px-5 bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            العودة لشاشة الدخول
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -452,7 +525,6 @@ function StationWorkspace() {
                 setActiveTab('collector');
               else if (accessRecord?.role === 'accountant')
                 setActiveTab('accountant');
-              else if (subscriberResult) setActiveTab('subscriber');
               else setActiveTab('activation');
             }}
             className="inline-flex items-center gap-2 sm:gap-2.5 text-sm sm:text-xl font-extrabold tracking-tight text-slate-900 min-w-0"
@@ -521,12 +593,7 @@ function StationWorkspace() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-5">
         <PWAInstallPrompt variant="banner" />
 
-        {activeTab === 'subscriber' && subscriberResult ? (
-          <SubscriberPortal
-            state={stationState}
-            initialResult={subscriberResult}
-          />
-        ) : activeTab === 'flutter' && adminToken ? (
+        {activeTab === 'flutter' && adminToken ? (
           <FlutterCodeExplorer />
         ) : activeTab === 'manager' &&
           accessRecord?.role === 'manager' &&
@@ -578,6 +645,7 @@ function StationWorkspace() {
           <ActivationGate
             onAuthenticated={handleUnifiedAuth}
             forcedNotice={suspensionNotice}
+            globalFreeze={globalFreeze}
           />
         )}
       </main>

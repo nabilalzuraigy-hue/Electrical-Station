@@ -4,7 +4,6 @@ export type AppRoleTab =
   | 'manager'
   | 'collector'
   | 'accountant'
-  | 'subscriber'
   | 'flutter';
 
 export type SyncStatus = 'synced' | 'pending';
@@ -116,6 +115,8 @@ export interface AccessCodeRecord {
   permissions: CollectorPermissions;
   permissionMode?: CollectorPermissionMode;
   active: boolean;
+  accountantId?: string;
+  managerCode?: string;
   createdBy?: string;
   pinResetAt?: string | null;
   createdAt: string;
@@ -344,13 +345,6 @@ export interface PaymentReceipt {
   firestoreSynced?: boolean;
 }
 
-export interface SubscriberLookupResult {
-  stationName: string;
-  subscriber: Subscriber;
-  readings: MeterReading[];
-  receipts: PaymentReceipt[];
-}
-
 export interface SyncProgress {
   completed: number;
   total: number;
@@ -382,6 +376,7 @@ export interface AccountantProfile {
   name: string;
   phone: string;
   active: boolean;
+  activationCode?: string;
   createdBy?: string;
   createdAt: string;
   updatedAt?: string;
@@ -461,4 +456,55 @@ export interface DailyReconciliationSummary {
   totalTodayYer: number;
   byMethod: Record<PaymentMethod, number>;
   entriesCount: number;
+}
+
+export interface MeterMatchRecord {
+  id: string;
+  stationId: string;
+  readingId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  collectorCode: string;
+  collectorName: string;
+  claimedReading: number;
+  detectedReading: number | null;
+  matched: boolean;
+  unreadable?: boolean;
+  confidence: number;
+  reason?: string;
+  delayedFromQueue?: boolean;
+  capturedAt: string;
+  matchedAt: string;
+  reviewed?: boolean;
+  reviewedAt?: string;
+  reviewedBy?: string;
+}
+
+export interface PendingMatchQueueItem {
+  id: string;
+  stationId: string;
+  readingId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  collectorCode: string;
+  collectorName: string;
+  claimedReading: number;
+  photoDataUrl: string;
+  capturedAt: string;
+  capturedDate: string;
+  retryAfterDate?: string;
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+}
+
+export interface GlobalAppFreezeState {
+  appFrozen: boolean;
+  message: string;
+  updatedAt: string;
+  updatedBy?: string;
 }

@@ -20,7 +20,7 @@ export type CollectorPermissionMode =
 
 interface AccessCodeRecord {
   code: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   name: string;
   phone: string;
   stationId: string;
@@ -29,6 +29,8 @@ interface AccessCodeRecord {
   permissions: CollectorPermissions;
   permissionMode?: CollectorPermissionMode;
   active: boolean;
+  accountantId?: string;
+  managerCode?: string;
   createdBy?: string;
   pinResetAt?: string | null;
   createdAt: string;
@@ -205,9 +207,34 @@ interface AccountantServerRecord {
   phone: string;
   passwordHash: string;
   active: boolean;
+  activationCode?: string;
   createdBy?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+interface MeterMatchServerRecord {
+  id: string;
+  stationId: string;
+  readingId: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  collectorCode: string;
+  collectorName: string;
+  claimedReading: number;
+  detectedReading: number | null;
+  matched: boolean;
+  unreadable?: boolean;
+  confidence: number;
+  reason?: string;
+  delayedFromQueue?: boolean;
+  capturedAt: string;
+  matchedAt: string;
+  reviewed?: boolean;
+  reviewedAt?: string;
+  reviewedBy?: string;
 }
 
 interface StationPaymentServerRecord {
@@ -265,11 +292,16 @@ interface StationDataBucket {
   payments?: Record<string, StationPaymentServerRecord>;
   ledger?: Record<string, LedgerEntryServerRecord>;
   testSubscribers?: Record<string, SubscriberRecord>;
+  meterMatches?: Record<string, MeterMatchServerRecord>;
 }
 
 interface PersistentStore {
   adminPasscodeHash: string | null;
   sessionSecret?: string;
+  appFrozen?: boolean;
+  appFrozenMessage?: string;
+  appFrozenUpdatedAt?: string;
+  appFrozenUpdatedBy?: string;
   stations: Record<string, StationRecord>;
   codes: Record<string, AccessCodeRecord>;
   stationData: Record<string, StationDataBucket>;
@@ -289,10 +321,14 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'station_store.json');
 const BACKUP_STORE_FILE = path.join(DATA_DIR, 'station_store.backup.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
-const geminiAi = GEMINI_API_KEY
+const GLOBAL_APP_FREEZE_MSG =
+  'التطبيق مجمد مؤقتاً من قبل الأدمن المطور، تواصل مع المطور';
+const SUSPENDED_STAFF_MSG =
+  'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة';
+const GEMINI_STATION_KEY = process.env.GEMINI_STATION_KEY?.trim();
+const geminiAi = GEMINI_STATION_KEY
   ? new GoogleGenAI({
-      apiKey: GEMINI_API_KEY,
+      apiKey: GEMINI_STATION_KEY,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -300,6 +336,7 @@ const geminiAi = GEMINI_API_KEY
       },
     })
   : null;
+const geminiMatchAi = geminiAi;
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -316,6 +353,18 @@ function tryReadStoreFile(filePath: string): PersistentStore | null {
       adminPasscodeHash: parsed.adminPasscodeHash ?? null,
       ...(typeof parsed.sessionSecret === 'string' && parsed.sessionSecret
         ? { sessionSecret: parsed.sessionSecret }
+        : {}),
+      ...(typeof parsed.appFrozen === 'boolean'
+        ? { appFrozen: parsed.appFrozen }
+        : {}),
+      ...(typeof parsed.appFrozenMessage === 'string'
+        ? { appFrozenMessage: parsed.appFrozenMessage }
+        : {}),
+      ...(typeof parsed.appFrozenUpdatedAt === 'string'
+        ? { appFrozenUpdatedAt: parsed.appFrozenUpdatedAt }
+        : {}),
+      ...(typeof parsed.appFrozenUpdatedBy === 'string'
+        ? { appFrozenUpdatedBy: parsed.appFrozenUpdatedBy }
         : {}),
       stations: parsed.stations ?? {},
       codes: parsed.codes ?? {},
@@ -409,6 +458,9 @@ function getBucket(stationId: string): StationDataBucket {
     }
     if (!store.stationData[stationId].collectorLocations) {
       store.stationData[stationId].collectorLocations = {};
+    }
+    if (!store.stationData[stationId].meterMatches) {
+      store.stationData[stationId].meterMatches = {};
     }
   }
   return store.stationData[stationId];
@@ -696,6 +748,13 @@ async function requireStaff(
       res.status(403).json({ error: 'غير مصرح بالوصول إلى بيانات محطة أخرى.' });
       return;
     }
+    if (session.role !== 'admin' && store.appFrozen) {
+      res.status(423).json({
+        error: store.appFrozenMessage || GLOBAL_APP_FREEZE_MSG,
+        appFrozen: true,
+      });
+      return;
+    }
     if (session.role !== 'admin') {
       const missingStation = !store.stations[stationId];
       const missingCode = Boolean(session.code && !store.codes[session.code]);
@@ -706,7 +765,7 @@ async function requireStaff(
         const bucket = getBucket(stationId);
         const accRec = bucket.accountants?.[session.accountantId];
         if (!accRec || !accRec.active) {
-          res.status(403).json({ error: 'حساب المحاسب موقوف حالياً.' });
+          res.status(403).json({ error: SUSPENDED_STAFF_MSG });
           return;
         }
       } else if (session.code) {
@@ -714,8 +773,8 @@ async function requireStaff(
         if (!codeRec || !codeRec.active) {
           res.status(403).json({
             error:
-              session.role === 'collector'
-                ? 'تم إيقافك من مدير المحطة'
+              session.role === 'collector' || session.role === 'accountant'
+                ? SUSPENDED_STAFF_MSG
                 : 'تم إيقاف هذا الكود من قِبل الإدارة.',
           });
           return;
@@ -744,8 +803,11 @@ function normalizeId(raw: unknown): string {
   return clean || `id_${Date.now()}`;
 }
 
-function generateAccessCode(role: 'manager' | 'collector'): string {
-  const prefix = role === 'manager' ? 'MGR' : 'COL';
+function generateAccessCode(
+  role: 'manager' | 'collector' | 'accountant',
+): string {
+  const prefix =
+    role === 'manager' ? 'MGR' : role === 'accountant' ? 'ACC' : 'COL';
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const block = () =>
     Array.from({ length: 4 }, () => chars[crypto.randomInt(chars.length)]).join(
@@ -1446,80 +1508,109 @@ async function tryHydrateStaffCodeFromFirestore(
     saveStore(store);
     return true;
   } catch {
-    return false;
+    // Fallback: hydrate directly from public `codes/{code}` + `stations/{stationId}` REST documents
   }
-}
 
-async function tryLookupSubscriberPortalFromFirestore(
-  rawIdentifier: string,
-  rawPhone: string,
-): Promise<{
-  stationName: string;
-  subscriber: SubscriberRecord;
-  readings: MeterReadingRecord[];
-  receipts: PaymentReceiptRecord[];
-} | null> {
   try {
-    const normPhone = normalizePhone(
-      rawPhone.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))),
-    );
-    const normName = normalizeArabicName(rawIdentifier);
-    if (!normPhone || !normName) return null;
-
-    const hashes = [
-      sha256Hex(`sub_name:${normName}:${normPhone}`),
-      sha256Hex(`sub_meter:${rawIdentifier.trim().toLowerCase()}:${normPhone}`),
-    ];
-
-    for (const h of hashes) {
-      const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/subscriberPortals/${h}`;
-      const resp = await fetch(url);
-      if (!resp.ok) continue;
-      const docData = (await resp.json()) as {
-        fields?: Record<string, FirestoreRestValue>;
-      };
-      const f = docData.fields;
-      if (!f?.meterNumber?.stringValue || !f?.subscriberName?.stringValue) {
-        continue;
-      }
-
-      const numVal = (v?: FirestoreRestValue): number =>
-        v?.doubleValue !== undefined
-          ? Number(v.doubleValue)
-          : v?.integerValue !== undefined
-            ? Number(v.integerValue)
-            : 0;
-
-      const meterNumber = f.meterNumber.stringValue;
-      const subscriberName = f.subscriberName.stringValue;
-      const stationName = f.stationName?.stringValue || 'المحطة';
-      const updatedAt = f.updatedAt?.timestampValue || new Date().toISOString();
-
-      const readings: MeterReadingRecord[] = f.readingsJson?.stringValue
-        ? (JSON.parse(f.readingsJson.stringValue) as MeterReadingRecord[])
-        : [];
-      const receipts: PaymentReceiptRecord[] = f.receiptsJson?.stringValue
-        ? (JSON.parse(f.receiptsJson.stringValue) as PaymentReceiptRecord[])
-        : [];
-
-      const subscriber: SubscriberRecord = {
-        id: `sub_${meterNumber}`,
-        meterNumber,
-        subscriberName,
-        phone: rawPhone,
-        previousReading: numVal(f.previousReading),
-        currentReading: numVal(f.currentReading),
-        previousDebtYer: numVal(f.previousDebtYer),
-        zoneStreet: f.zoneStreet?.stringValue || 'عام',
-        sequenceOrder: 1,
-        updatedAt,
-      };
-
-      return { stationName, subscriber, readings, receipts };
+    const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/codes/${encodeURIComponent(normalized)}`;
+    const codeResp = await fetch(codeUrl);
+    if (!codeResp.ok) return false;
+    const codeDoc = (await codeResp.json()) as {
+      fields?: Record<string, FirestoreRestValue>;
+    };
+    const cf = codeDoc.fields;
+    const stationId = cf?.stationId?.stringValue;
+    const roleRaw = cf?.role?.stringValue;
+    if (
+      !stationId ||
+      (roleRaw !== 'manager' &&
+        roleRaw !== 'collector' &&
+        roleRaw !== 'accountant')
+    ) {
+      return false;
     }
-    return null;
+
+    if (!store.stations[stationId]) {
+      const stUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}`;
+      const stResp = await fetch(stUrl);
+      if (stResp.ok) {
+        const stDoc = (await stResp.json()) as {
+          fields?: Record<string, FirestoreRestValue>;
+        };
+        const sf = stDoc.fields;
+        if (sf) {
+          store.stations[stationId] = {
+            stationId,
+            stationName: sf.stationName?.stringValue || cf?.stationName?.stringValue || 'محطة كهرباء',
+            kwhPriceYer: Number(sf.kwhPriceYer?.doubleValue ?? sf.kwhPriceYer?.integerValue ?? 450),
+            minimumFeeYer: Number(sf.minimumFeeYer?.doubleValue ?? sf.minimumFeeYer?.integerValue ?? 0),
+            mainGeneratorKwh: Number(sf.mainGeneratorKwh?.doubleValue ?? sf.mainGeneratorKwh?.integerValue ?? 0),
+            licenseStatus: sf.licenseStatus?.stringValue === 'suspended' ? 'suspended' : 'active',
+            maxCollectors: Number(sf.maxCollectors?.integerValue ?? sf.maxCollectors?.doubleValue ?? 25),
+            maxSubscribers: Number(sf.maxSubscribers?.integerValue ?? sf.maxSubscribers?.doubleValue ?? 10000),
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: AccessCodeRecord = {
+      code: normalized,
+      role: roleRaw,
+      name: cf?.name?.stringValue || 'موظف',
+      phone: cf?.phone?.stringValue || '',
+      stationId,
+      stationName:
+        cf?.stationName?.stringValue ||
+        store.stations[stationId]?.stationName ||
+        'محطة كهرباء',
+      assignedZones: [],
+      permissions: {
+        canRecordReadings: roleRaw !== 'accountant',
+        canCollectCash: true,
+        canSendInvoices: true,
+        canViewDebts: true,
+      },
+      active: cf?.active?.booleanValue !== false,
+      ...(cf?.accountantId?.stringValue
+        ? { accountantId: cf.accountantId.stringValue }
+        : {}),
+      ...(cf?.managerCode?.stringValue
+        ? { managerCode: cf.managerCode.stringValue }
+        : {}),
+      createdBy: cf?.createdBy?.stringValue || 'manager',
+      createdAt: cf?.createdAt?.stringValue || nowIso,
+      updatedAt: cf?.updatedAt?.stringValue || nowIso,
+    };
+    store.codes[normalized] = record;
+
+    if (roleRaw === 'accountant' && record.accountantId) {
+      const bucket = getBucket(stationId);
+      if (!bucket.accountants) bucket.accountants = {};
+      if (!bucket.accountants[record.accountantId]) {
+        bucket.accountants[record.accountantId] = {
+          id: record.accountantId,
+          stationId,
+          stationName: record.stationName,
+          name: record.name,
+          phone: record.phone,
+          passwordHash: '',
+          active: record.active,
+          activationCode: normalized,
+          createdBy: record.createdBy,
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+        };
+      }
+    }
+
+    await hydrateStationActivityFromFirestore(stationId);
+    saveStore(store);
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -1534,6 +1625,37 @@ async function startServer() {
   app.get('/api/admin/status', (_req, res) => {
     res.json({ configured: true });
   });
+
+  app.get('/api/app-status', (_req, res) => {
+    res.json({
+      appFrozen: Boolean(store.appFrozen),
+      message: store.appFrozenMessage || GLOBAL_APP_FREEZE_MSG,
+      updatedAt: store.appFrozenUpdatedAt || '',
+      updatedBy: store.appFrozenUpdatedBy,
+    });
+  });
+
+  app.post(
+    '/api/admin/app-freeze',
+    requireAdminOrFirebaseAdmin,
+    (req, res) => {
+      const session = (req as Request & { adminSession: SessionPayload })
+        .adminSession;
+      const appFrozen = Boolean(req.body?.appFrozen);
+      const nowIso = new Date().toISOString();
+      store.appFrozen = appFrozen;
+      store.appFrozenMessage = GLOBAL_APP_FREEZE_MSG;
+      store.appFrozenUpdatedAt = nowIso;
+      store.appFrozenUpdatedBy = session.name || 'الأدمن المطور';
+      saveStore(store);
+      res.json({
+        appFrozen: store.appFrozen,
+        message: store.appFrozenMessage,
+        updatedAt: store.appFrozenUpdatedAt,
+        updatedBy: store.appFrozenUpdatedBy,
+      });
+    },
+  );
 
   app.get('/api/maps/config', (_req, res) => {
     const apiKey =
@@ -1856,6 +1978,26 @@ async function startServer() {
     res.json({ deleted: true, code: codeKey });
   });
 
+  function parseServerRealSubscriberNumber(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+    const cleaned = String(raw ?? '')
+      .trim()
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+    if (!cleaned) {
+      return { ok: false, error: 'رقم المشترك مطلوب ولا يمكن أن يكون فارغاً.' };
+    }
+    if (!/^\d+$/.test(cleaned)) {
+      return { ok: false, error: `رقم المشترك غير صالح (${cleaned}). يجب أن يكون رقماً صحيحاً بين 1 و 8999.` };
+    }
+    const n = Number(cleaned);
+    if (n >= 9001 && n <= 9020) {
+      return { ok: false, error: `الرقم ${n} مخصص لوضع التجربة فقط (9001–9020).` };
+    }
+    if (!Number.isInteger(n) || n < 1 || n > 8999) {
+      return { ok: false, error: `رقم المشترك (${n}) خارج النطاق المسموح (1 إلى 8999).` };
+    }
+    return { ok: true, value: String(n) };
+  }
+
   app.post(
     '/api/admin/stations/:stationId/subscribers/upload-chunk',
     requireAdmin,
@@ -1876,24 +2018,31 @@ async function startServer() {
       let importedCount = 0;
 
       for (const row of rows) {
-        const meterNumber = String(row?.meterNumber ?? '').trim();
         const subscriberName = String(row?.subscriberName ?? '').trim();
-        if (!meterNumber || !subscriberName) continue;
+        const subNumRes = parseServerRealSubscriberNumber(
+          row?.subscriberNumber || String(row?.id ?? '').replace(/^sub_/, ''),
+        );
+        if (!subNumRes.ok || !subscriberName) continue;
 
-        const id = normalizeId(row?.id || `sub_${meterNumber}`);
+        const subNum = subNumRes.value;
+        const meterNumber = String(row?.meterNumber ?? '').trim().slice(0, 40);
+        const id = normalizeId(`sub_${subNum}`);
         const prev = Math.max(0, Number(row?.previousReading) || 0);
         const cur = Math.max(prev, Number(row?.currentReading) || prev);
 
         bucket.subscribers[id] = {
           id,
+          subscriberNumber: subNum,
           meterNumber,
-          subscriberName,
-          phone: String(row?.phone ?? '').trim() || '770000000',
+          needsMeterNumberCompletion: !meterNumber,
+          needsMeterReview: false,
+          subscriberName: subscriberName.slice(0, 120),
+          phone: String(row?.phone ?? '').trim(),
           previousReading: prev,
           currentReading: cur,
           previousDebtYer: Math.max(0, Number(row?.previousDebtYer) || 0),
           zoneStreet: String(row?.zoneStreet ?? '').trim() || 'شارع عام',
-          sequenceOrder: Math.max(1, Math.round(Number(row?.sequenceOrder) || 1)),
+          sequenceOrder: Math.max(1, Math.round(Number(row?.sequenceOrder) || (Object.keys(bucket.subscribers).length + 1))),
           updatedAt: now,
         };
         importedCount++;
@@ -1917,9 +2066,7 @@ async function startServer() {
         return;
       }
       const bucket = getBucket(station.stationId);
-      const subscribers = Object.values(bucket.subscribers).sort(
-        (a, b) => a.sequenceOrder - b.sequenceOrder,
-      );
+      const subscribers = Object.values(bucket.subscribers);
       res.json({ subscribers });
     },
   );
@@ -1934,9 +2081,15 @@ async function startServer() {
         return;
       }
 
+      const subNumRes = parseServerRealSubscriberNumber(req.body?.subscriberNumber);
+      if (!subNumRes.ok) {
+        res.status(400).json({ error: subNumRes.error });
+        return;
+      }
+      const subNum = subNumRes.value;
       const subscriberName = String(req.body?.subscriberName ?? '').trim();
-      const meterNumber = String(req.body?.meterNumber ?? '').trim();
-      const phone = String(req.body?.phone ?? '').trim() || '770000000';
+      const meterNumber = String(req.body?.meterNumber ?? '').trim().slice(0, 40);
+      const phone = String(req.body?.phone ?? '').trim();
       const zoneStreet = String(req.body?.zoneStreet ?? '').trim() || 'شارع عام';
 
       if (subscriberName.length < 2) {
@@ -1945,22 +2098,18 @@ async function startServer() {
           .json({ error: 'يرجى إدخال اسم المشترك الكامل (حرفان على الأقل).' });
         return;
       }
-      if (!meterNumber) {
-        res.status(400).json({ error: 'يرجى إدخال رقم العداد.' });
-        return;
-      }
 
       const bucket = getBucket(station.stationId);
-      const id = normalizeId(`sub_${meterNumber}`);
-      const duplicateMeter = Object.values(bucket.subscribers).some(
+      const id = normalizeId(`sub_${subNum}`);
+      const duplicateSub = Object.values(bucket.subscribers).some(
         (s) =>
           s.id === id ||
-          s.meterNumber.trim().toLowerCase() === meterNumber.toLowerCase(),
+          String(s.subscriberNumber || s.id.replace(/^sub_/, '')).trim() === subNum,
       );
-      if (duplicateMeter) {
+      if (duplicateSub) {
         res
           .status(409)
-          .json({ error: 'رقم العداد مسجل مسبقاً في هذه المحطة.' });
+          .json({ error: `رقم المشترك (${subNum}) مسجل مسبقاً في هذه المحطة.` });
         return;
       }
 
@@ -1971,15 +2120,11 @@ async function startServer() {
       const previousDebtYer =
         Number.isFinite(rawDebt) && rawDebt >= 0 ? rawDebt : 0;
 
-      const maxSeq = Object.values(bucket.subscribers).reduce(
-        (max, s) => Math.max(max, s.sequenceOrder || 0),
-        0,
-      );
       const rawSeq = Number(req.body?.sequenceOrder ?? 0);
       const sequenceOrder =
         Number.isFinite(rawSeq) && rawSeq >= 1
           ? Math.round(rawSeq)
-          : maxSeq + 1;
+          : Object.keys(bucket.subscribers).length + 1;
 
       const rawAvg = req.body?.last3MonthsAvgKwh;
       const avgNum =
@@ -1993,8 +2138,11 @@ async function startServer() {
 
       const subscriber: SubscriberRecord = {
         id,
+        subscriberNumber: subNum,
         meterNumber,
-        subscriberName,
+        needsMeterNumberCompletion: !meterNumber,
+        needsMeterReview: false,
+        subscriberName: subscriberName.slice(0, 120),
         phone,
         previousReading,
         currentReading: previousReading,
@@ -2002,6 +2150,82 @@ async function startServer() {
         ...(last3MonthsAvgKwh !== undefined ? { last3MonthsAvgKwh } : {}),
         zoneStreet,
         sequenceOrder,
+        updatedAt: new Date().toISOString(),
+      };
+
+      bucket.subscribers[id] = subscriber;
+      saveStore(store);
+      res.status(201).json({
+        subscriber,
+        totalSubscribers: Object.keys(bucket.subscribers).length,
+      });
+    },
+  );
+
+  app.post(
+    '/api/stations/:stationId/subscribers',
+    requireStaff,
+    (req, res) => {
+      const session = (req as Request & { session: SessionPayload }).session;
+      if (
+        session.role !== 'accountant' &&
+        session.role !== 'manager' &&
+        session.role !== 'admin'
+      ) {
+        res.status(403).json({ error: 'إضافة المشتركين متاحة للمحاسب ومدير المحطة فقط.' });
+        return;
+      }
+      const station = store.stations[req.params.stationId];
+      if (!station) {
+        res.status(404).json({ error: 'المحطة غير موجودة.' });
+        return;
+      }
+
+      const subNumRes = parseServerRealSubscriberNumber(req.body?.subscriberNumber);
+      if (!subNumRes.ok) {
+        res.status(400).json({ error: subNumRes.error });
+        return;
+      }
+      const subNum = subNumRes.value;
+      const subscriberName = String(req.body?.subscriberName ?? '').trim();
+      if (subscriberName.length < 2) {
+        res.status(400).json({ error: 'يرجى إدخال اسم المشترك الكامل (حرفان على الأقل).' });
+        return;
+      }
+
+      const bucket = getBucket(station.stationId);
+      const id = normalizeId(`sub_${subNum}`);
+      const duplicateSub = Object.values(bucket.subscribers).some(
+        (s) =>
+          s.id === id ||
+          String(s.subscriberNumber || s.id.replace(/^sub_/, '')).trim() === subNum,
+      );
+      if (duplicateSub) {
+        res.status(409).json({ error: `رقم المشترك (${subNum}) مسجل مسبقاً في هذه المحطة.` });
+        return;
+      }
+
+      const meterNumber = String(req.body?.meterNumber ?? '').trim().slice(0, 40);
+      const phone = String(req.body?.phone ?? '').trim();
+      const zoneStreet = String(req.body?.zoneStreet ?? '').trim() || 'شارع عام';
+      const rawPrev = Number(req.body?.previousReading ?? 0);
+      const previousReading = Number.isFinite(rawPrev) && rawPrev >= 0 ? rawPrev : 0;
+      const rawDebt = Number(req.body?.previousDebtYer ?? 0);
+      const previousDebtYer = Number.isFinite(rawDebt) && rawDebt >= 0 ? rawDebt : 0;
+
+      const subscriber: SubscriberRecord = {
+        id,
+        subscriberNumber: subNum,
+        meterNumber,
+        needsMeterNumberCompletion: !meterNumber,
+        needsMeterReview: false,
+        subscriberName: subscriberName.slice(0, 120),
+        phone,
+        previousReading,
+        currentReading: previousReading,
+        previousDebtYer,
+        zoneStreet,
+        sequenceOrder: Object.keys(bucket.subscribers).length + 1,
         updatedAt: new Date().toISOString(),
       };
 
@@ -2366,16 +2590,28 @@ async function startServer() {
       return;
     }
 
-    // 2. Check Manager / Collector Code (with automatic Firestore staffVault hydration if missing)
+    // 2. Check Manager / Collector / Accountant Code (with automatic Firestore hydration if missing)
     for (const cand of candidates) {
       const normalizedCode = normalizeCode(cand);
       if (normalizedCode.length >= 4 && !store.codes[normalizedCode]) {
         await tryHydrateStaffCodeFromFirestore(normalizedCode);
       }
       if (normalizedCode.length >= 4 && store.codes[normalizedCode]) {
+        if (store.appFrozen) {
+          res.status(423).json({
+            error: store.appFrozenMessage || GLOBAL_APP_FREEZE_MSG,
+            appFrozen: true,
+          });
+          return;
+        }
         const rec = store.codes[normalizedCode];
         if (!rec.active) {
-          res.status(403).json({ error: 'هذا الكود موقوف حالياً من الإدارة.' });
+          res.status(403).json({
+            error:
+              rec.role === 'collector' || rec.role === 'accountant'
+                ? SUSPENDED_STAFF_MSG
+                : 'هذا الكود موقوف حالياً من الإدارة.',
+          });
           return;
         }
         const station = store.stations[rec.stationId];
@@ -2390,12 +2626,61 @@ async function startServer() {
           return;
         }
 
+        if (rec.role === 'accountant') {
+          const bucket = getBucket(rec.stationId);
+          const accId = rec.accountantId || `acc_code_${normalizedCode}`;
+          const acc = bucket.accountants?.[accId] ?? {
+            id: accId,
+            stationId: station.stationId,
+            stationName: station.stationName,
+            name: rec.name,
+            phone: rec.phone || '',
+            passwordHash: '',
+            active: rec.active,
+            activationCode: rec.code,
+            createdBy: rec.createdBy,
+            createdAt: rec.createdAt,
+            updatedAt: rec.updatedAt,
+          };
+          if (!acc.active) {
+            res.status(403).json({ error: SUSPENDED_STAFF_MSG });
+            return;
+          }
+          const token = signSessionToken({
+            role: 'accountant',
+            name: acc.name,
+            code: rec.code,
+            accountantId: acc.id,
+            stationId: rec.stationId,
+            exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+          });
+          res.json({
+            kind: 'accountant',
+            token,
+            access: rec,
+            accountant: {
+              id: acc.id,
+              stationId: station.stationId,
+              stationName: station.stationName,
+              name: acc.name,
+              phone: acc.phone,
+              active: acc.active,
+              activationCode: rec.code,
+              createdBy: acc.createdBy,
+              createdAt: acc.createdAt,
+              updatedAt: acc.updatedAt,
+            },
+            state: buildStationStatePayload(rec.stationId, 'accountant', rec.code),
+          });
+          return;
+        }
+
         const token = signSessionToken({
           role: rec.role,
           name: rec.name,
           code: rec.code,
           stationId: rec.stationId,
-          exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+          exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
         });
 
         res.json({
@@ -2408,92 +2693,6 @@ async function startServer() {
       }
     }
 
-    // 3. Check Subscriber Name + Phone (either separate username+password or combined credential)
-    let subTargetName = '';
-    let subTargetPhone = '';
-    let subRawNamePart = '';
-
-    if (rawUsername && rawPassword) {
-      const normalizedPass = rawPassword.replace(/[٠-٩]/g, (d) =>
-        String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)),
-      );
-      const pDigits = normalizePhone(normalizedPass);
-      if (pDigits.length >= 7) {
-        subTargetPhone = pDigits;
-        subRawNamePart = rawUsername;
-        subTargetName = normalizeArabicName(rawUsername);
-      }
-    }
-
-    if (!subTargetPhone) {
-      const normalizedDigitsCredential = rawCredential.replace(/[٠-٩]/g, (d) =>
-        String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)),
-      );
-      const phoneMatch = normalizedDigitsCredential.match(
-        /(?:\+?967|00967)?\s*\d[\d\s-]{6,14}\d/,
-      );
-      if (phoneMatch) {
-        subTargetPhone = normalizePhone(phoneMatch[0]);
-        subRawNamePart = normalizedDigitsCredential
-          .replace(phoneMatch[0], ' ')
-          .replace(/[-/|،,]+/g, ' ')
-          .trim();
-        subTargetName = normalizeArabicName(subRawNamePart);
-      }
-    }
-
-    if (subTargetPhone.length >= 7 && subTargetName.length >= 2) {
-      for (const station of Object.values(store.stations)) {
-        const bucket = getBucket(station.stationId);
-        const matchedSub = Object.values(bucket.subscribers).find((sub) => {
-          if (normalizePhone(sub.phone) !== subTargetPhone) return false;
-          return (
-            normalizeArabicName(sub.subscriberName) === subTargetName ||
-            sub.meterNumber.trim().toLowerCase() ===
-              subRawNamePart.toLowerCase()
-          );
-        });
-
-        if (matchedSub) {
-          const readings = Object.values(bucket.readings)
-            .filter(
-              (r) =>
-                r.subscriberId === matchedSub.id ||
-                r.meterNumber === matchedSub.meterNumber,
-            )
-            .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-
-          const receipts = Object.values(bucket.receipts)
-            .filter(
-              (rc) =>
-                rc.subscriberId === matchedSub.id ||
-                rc.meterNumber === matchedSub.meterNumber,
-            )
-            .sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-
-          res.json({
-            kind: 'subscriber',
-            result: {
-              stationName: station.stationName,
-              subscriber: matchedSub,
-              readings,
-              receipts,
-            },
-          });
-          return;
-        }
-      }
-
-      const cloudPortal = await tryLookupSubscriberPortalFromFirestore(
-        subRawNamePart || rawUsername,
-        subTargetPhone,
-      );
-      if (cloudPortal) {
-        res.json({ kind: 'subscriber', result: cloudPortal });
-        return;
-      }
-    }
-
     res.status(401).json({ error: 'بيانات الدخول غير صحيحة.' });
   });
 
@@ -2502,6 +2701,13 @@ async function startServer() {
   // ============================================================
 
   app.post('/api/auth/code', async (req, res) => {
+    if (store.appFrozen) {
+      res.status(423).json({
+        error: store.appFrozenMessage || GLOBAL_APP_FREEZE_MSG,
+        appFrozen: true,
+      });
+      return;
+    }
     const code = normalizeCode(req.body?.code);
     if (!code || code.length < 4) {
       res.status(400).json({ error: 'يرجى إدخال كود الدخول الصحيح.' });
@@ -2515,12 +2721,17 @@ async function startServer() {
     const rec = store.codes[code];
     if (!rec) {
       res.status(404).json({
-        error: 'الكود غير موجود. تأكد من الكود الصادر من الأدمن المطور.',
+        error: 'الكود غير موجود. تأكد من الكود الصادر من الإدارة أو مدير المحطة.',
       });
       return;
     }
     if (!rec.active) {
-      res.status(403).json({ error: 'هذا الكود موقوف حالياً من الإدارة.' });
+      res.status(403).json({
+        error:
+          rec.role === 'collector' || rec.role === 'accountant'
+            ? SUSPENDED_STAFF_MSG
+            : 'هذا الكود موقوف حالياً من الإدارة.',
+      });
       return;
     }
 
@@ -2536,12 +2747,61 @@ async function startServer() {
       return;
     }
 
+    if (rec.role === 'accountant') {
+      const bucket = getBucket(rec.stationId);
+      const accId = rec.accountantId || `acc_code_${code}`;
+      const acc = bucket.accountants?.[accId] ?? {
+        id: accId,
+        stationId: station.stationId,
+        stationName: station.stationName,
+        name: rec.name,
+        phone: rec.phone || '',
+        passwordHash: '',
+        active: rec.active,
+        activationCode: rec.code,
+        createdBy: rec.createdBy,
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
+      };
+      if (!acc.active) {
+        res.status(403).json({ error: SUSPENDED_STAFF_MSG });
+        return;
+      }
+      const token = signSessionToken({
+        role: 'accountant',
+        name: acc.name,
+        code: rec.code,
+        accountantId: acc.id,
+        stationId: rec.stationId,
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      });
+      const state = buildStationStatePayload(rec.stationId, 'accountant', rec.code);
+      res.json({
+        token,
+        access: rec,
+        accountant: {
+          id: acc.id,
+          stationId: station.stationId,
+          stationName: station.stationName,
+          name: acc.name,
+          phone: acc.phone,
+          active: acc.active,
+          activationCode: rec.code,
+          createdBy: acc.createdBy,
+          createdAt: acc.createdAt,
+          updatedAt: acc.updatedAt,
+        },
+        state,
+      });
+      return;
+    }
+
     const token = signSessionToken({
       role: rec.role,
       name: rec.name,
       code: rec.code,
       stationId: rec.stationId,
-      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
     });
 
     const state = buildStationStatePayload(rec.stationId, rec.role, rec.code);
@@ -2891,7 +3151,7 @@ async function startServer() {
       ) => {
         const { mimeType, data } = parseDataUrl(imageInput);
         const response = await geminiAi.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.0-flash',
           contents: {
             parts: [
               {
@@ -3054,7 +3314,7 @@ If no clear electric meter reading is visible in the image, set isClearMeter to 
 
       try {
         const response = await geminiAi.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.0-flash',
           contents: {
             parts: [
               {
@@ -3220,6 +3480,235 @@ Inspect the attached electric meter photo carefully:
               : 'تعذر إتمام مطابقة صورة العداد عبر Gemini Vision-AI.',
         });
       }
+    },
+  );
+
+  // ============================================================
+  // Secret Daily Gemini Meter Match (Manager Report ONLY)
+  // ============================================================
+  app.post(
+    '/api/stations/:stationId/silent-meter-match',
+    async (req, res) => {
+      if (store.appFrozen) {
+        res.status(423).json({
+          error: store.appFrozenMessage || GLOBAL_APP_FREEZE_MSG,
+          appFrozen: true,
+        });
+        return;
+      }
+
+      const stationId = normalizeId(req.params.stationId);
+      const session = extractBearer(req);
+      const fallbackCollectorCode = normalizeCode(req.body?.collectorCode);
+
+      if (session) {
+        if (session.role !== 'admin' && session.stationId !== stationId) {
+          res.status(403).json({ error: 'غير مصرح.' });
+          return;
+        }
+      } else if (fallbackCollectorCode) {
+        if (!store.codes[fallbackCollectorCode]) {
+          await tryHydrateStaffCodeFromFirestore(fallbackCollectorCode);
+        }
+        const codeRec = store.codes[fallbackCollectorCode];
+        if (!codeRec || !codeRec.active || codeRec.stationId !== stationId) {
+          res.status(401).json({ error: 'جلسة الدخول غير صالحة.' });
+          return;
+        }
+      } else {
+        res.status(401).json({ error: 'مطلوب تفويض المحطة.' });
+        return;
+      }
+
+      const subscriberNumber = String(req.body?.subscriberNumber ?? '').replace(/\D/g, '');
+      const subscriberId = normalizeId(req.body?.subscriberId);
+      const subNumInt = Number(subscriberNumber);
+      if (
+        subscriberId.startsWith('test_') ||
+        (Number.isInteger(subNumInt) && subNumInt >= 9001 && subNumInt <= 9020)
+      ) {
+        res.status(400).json({ error: 'مشتركو التجربة مستبعدون من المطابقة الرسمية.' });
+        return;
+      }
+
+      if (!geminiMatchAi) {
+        res.status(503).json({ error: 'GEMINI_STATION_KEY not configured' });
+        return;
+      }
+
+      const rawImage = String(req.body?.photoDataUrl ?? req.body?.imageBase64 ?? '').trim();
+      const claimedReading = Number(req.body?.claimedReading);
+      if (!rawImage || rawImage.length > 600000 || !Number.isFinite(claimedReading) || claimedReading < 0) {
+        res.status(400).json({ error: 'بيانات الصورة أو القراءة غير صالحة.' });
+        return;
+      }
+
+      const m = rawImage.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      const mimeType = m?.[1] || 'image/jpeg';
+      const data = m?.[2] || rawImage;
+
+      try {
+        const response = await geminiMatchAi.models.generateContent({
+          model: 'gemini-2.0-flash',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data,
+                },
+              },
+              {
+                text: `Extract ONLY the numeric kilowatt-hour (kWh) meter register reading shown in this electric meter photo.
+Collector manually entered: ${claimedReading}.
+Return JSON with:
+- meterVisible: boolean (true only if electric meter digits are legible)
+- detectedReading: number (exact numeric reading on display, or -1 if unreadable)
+- confidence: number (0 to 100)`,
+              },
+            ],
+          },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                meterVisible: { type: Type.BOOLEAN },
+                detectedReading: { type: Type.NUMBER },
+                confidence: { type: Type.NUMBER },
+              },
+              required: ['meterVisible', 'detectedReading', 'confidence'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+          meterVisible?: boolean;
+          detectedReading?: number;
+          confidence?: number;
+        };
+
+        const detectedReading =
+          Boolean(parsed.meterVisible) &&
+          typeof parsed.detectedReading === 'number' &&
+          Number.isFinite(parsed.detectedReading) &&
+          parsed.detectedReading >= 0
+            ? Math.round(parsed.detectedReading * 100) / 100
+            : null;
+        const rawConf = Math.max(0, Math.min(100, Number(parsed.confidence) || 0));
+        const confidence = Math.round((rawConf / 100) * 100) / 100;
+        const unreadable = detectedReading === null;
+        const matched =
+          detectedReading !== null && Math.abs(detectedReading - claimedReading) <= 0.1;
+
+        const nowIso = new Date().toISOString();
+        const matchId = normalizeId(
+          req.body?.id || `match_${req.body?.readingId || Date.now()}`,
+        );
+        const displayNum = subscriberNumber || subscriberId.replace(/^sub_/, '');
+        const matchRecord: MeterMatchServerRecord = {
+          id: matchId,
+          stationId,
+          readingId: normalizeId(req.body?.readingId || `rd_${Date.now()}`),
+          subscriberId,
+          subscriberNumber: displayNum.slice(0, 40),
+          meterNumber: String(req.body?.meterNumber ?? '').slice(0, 40),
+          subscriberName: String(req.body?.subscriberName ?? 'مشترك').slice(0, 120),
+          collectorCode: String(
+            session?.code || fallbackCollectorCode || 'COLLECTOR',
+          ).slice(0, 60),
+          collectorName: String(
+            req.body?.collectorName ?? session?.name ?? 'محصل',
+          ).slice(0, 120),
+          claimedReading,
+          detectedReading,
+          matched,
+          unreadable,
+          confidence,
+          reason: matched
+            ? 'مطابقة صحيحة'
+            : unreadable
+              ? `تعذر قراءة أرقام العداد بوضوح (المدخل: ${claimedReading})`
+              : `المشترك رقم ${displayNum}، الرقم المدخل يختلف عن الصورة، راجعها`,
+          delayedFromQueue: Boolean(req.body?.delayedFromQueue),
+          capturedAt: String(req.body?.capturedAt || nowIso).slice(0, 60),
+          matchedAt: nowIso,
+          reviewed: false,
+        };
+
+        const bucket = getBucket(stationId);
+        if (!bucket.meterMatches) bucket.meterMatches = {};
+        bucket.meterMatches[matchId] = matchRecord;
+        saveStore(store);
+
+        res.json({ ok: true, match: matchRecord });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        const lower = msg.toLowerCase();
+        const statusCode =
+          typeof err === 'object' && err !== null && 'status' in err
+            ? Number((err as { status?: unknown }).status)
+            : 0;
+        if (
+          statusCode === 429 ||
+          lower.includes('429') ||
+          lower.includes('resource_exhausted') ||
+          lower.includes('quota')
+        ) {
+          res.status(429).json({
+            quotaExhausted: true,
+            error: 'quota_exhausted',
+          });
+          return;
+        }
+        res.status(502).json({ error: msg || 'gemini_match_error' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/stations/:stationId/meter-matches',
+    requireStaff,
+    (req, res) => {
+      const session = (req as Request & { session: SessionPayload }).session;
+      if (session.role !== 'manager' && session.role !== 'admin') {
+        res.status(403).json({ error: 'تقرير مطابقة القراءات متاح للمدير فقط.' });
+        return;
+      }
+      const bucket = getBucket(req.params.stationId);
+      const matches = Object.values(bucket.meterMatches ?? {})
+        .filter((m) => {
+          const num = Number(String(m.subscriberNumber || '').replace(/\D/g, ''));
+          return !(Number.isInteger(num) && num >= 9001 && num <= 9020) &&
+            !String(m.subscriberId || '').startsWith('test_');
+        })
+        .sort((a, b) =>
+          (b.matchedAt || b.capturedAt).localeCompare(a.matchedAt || a.capturedAt),
+        );
+      res.json({ matches });
+    },
+  );
+
+  app.post(
+    '/api/stations/:stationId/meter-matches/:matchId/review',
+    requireStaff,
+    (req, res) => {
+      const session = (req as Request & { session: SessionPayload }).session;
+      if (session.role !== 'manager' && session.role !== 'admin') {
+        res.status(403).json({ error: 'متاح للمدير فقط.' });
+        return;
+      }
+      const bucket = getBucket(req.params.stationId);
+      const rec = bucket.meterMatches?.[req.params.matchId];
+      if (!rec) {
+        res.status(404).json({ error: 'السجل غير موجود.' });
+        return;
+      }
+      rec.reviewed = true;
+      rec.reviewedAt = new Date().toISOString();
+      rec.reviewedBy = String(req.body?.reviewedBy || session.name).slice(0, 120);
+      saveStore(store);
+      res.json({ ok: true, match: rec });
     },
   );
 
@@ -3805,6 +4294,13 @@ Inspect the attached electric meter photo carefully:
   // ============================================================
 
   app.post('/api/auth/accountant', (req, res) => {
+    if (store.appFrozen) {
+      res.status(423).json({
+        error: store.appFrozenMessage || GLOBAL_APP_FREEZE_MSG,
+        appFrozen: true,
+      });
+      return;
+    }
     const cleanPhone = normalizePhone(String(req.body?.phone ?? ''));
     const password = String(req.body?.password ?? '');
     if (cleanPhone.length !== 9 || !password) {
@@ -3818,12 +4314,12 @@ Inspect the attached electric meter photo carefully:
         (a) => normalizePhone(a.phone) === cleanPhone,
       );
       if (found) {
-        if (!verifyScryptHash(password, found.passwordHash)) {
+        if (!found.passwordHash || !verifyScryptHash(password, found.passwordHash)) {
           res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
           return;
         }
         if (!found.active) {
-          res.status(403).json({ error: 'حساب المحاسب موقوف من مدير المحطة.' });
+          res.status(403).json({ error: SUSPENDED_STAFF_MSG });
           return;
         }
         if (station.licenseStatus !== 'active') {
@@ -3834,8 +4330,9 @@ Inspect the attached electric meter photo carefully:
           role: 'accountant',
           name: found.name,
           accountantId: found.id,
+          ...(found.activationCode ? { code: found.activationCode } : {}),
           stationId: station.stationId,
-          exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+          exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
         });
         res.json({
           token,
@@ -3846,6 +4343,7 @@ Inspect the attached electric meter photo carefully:
             name: found.name,
             phone: found.phone,
             active: found.active,
+            ...(found.activationCode ? { activationCode: found.activationCode } : {}),
             createdBy: found.createdBy,
             createdAt: found.createdAt,
             updatedAt: found.updatedAt,
@@ -3867,6 +4365,7 @@ Inspect the attached electric meter photo carefully:
       name: a.name,
       phone: a.phone,
       active: a.active,
+      ...(a.activationCode ? { activationCode: a.activationCode } : {}),
       createdBy: a.createdBy,
       createdAt: a.createdAt,
       updatedAt: a.updatedAt,
@@ -3907,7 +4406,10 @@ Inspect the attached electric meter photo carefully:
 
     const bucket = getBucket(station.stationId);
     if (!bucket.accountants) bucket.accountants = {};
-    const id = `acc_${cleanPhone}`;
+    const existingByPhone = Object.values(bucket.accountants).find(
+      (a) => normalizePhone(a.phone) === cleanPhone,
+    );
+    const id = existingByPhone?.id || `acc_${cleanPhone}`;
     const nowIso = new Date().toISOString();
     const record: AccountantServerRecord = {
       id,
@@ -3917,6 +4419,9 @@ Inspect the attached electric meter photo carefully:
       phone: cleanPhone,
       passwordHash: hashPasscode(password),
       active: req.body?.active !== false,
+      ...(existingByPhone?.activationCode
+        ? { activationCode: existingByPhone.activationCode }
+        : {}),
       createdBy: session.name,
       createdAt: bucket.accountants[id]?.createdAt || nowIso,
       updatedAt: nowIso,
@@ -3932,9 +4437,186 @@ Inspect the attached electric meter photo carefully:
         name: record.name,
         phone: record.phone,
         active: record.active,
+        ...(record.activationCode ? { activationCode: record.activationCode } : {}),
         createdBy: record.createdBy,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
+      },
+    });
+  });
+
+  app.post('/api/stations/:stationId/accountants/issue-code', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'توليد كود المحاسب متاح لمدير المحطة فقط.' });
+      return;
+    }
+    const station = store.stations[req.params.stationId];
+    if (!station) {
+      res.status(404).json({ error: 'المحطة غير موجودة.' });
+      return;
+    }
+    const cleanName = String(req.body?.name ?? '').trim();
+    const cleanPhone = normalizePhone(String(req.body?.phone ?? ''));
+    const requestedPassword = String(req.body?.password ?? '').trim();
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'يرجى إدخال اسم المحاسب.' });
+      return;
+    }
+    if (cleanPhone) {
+      for (const [stId, stBucket] of Object.entries(store.stationData)) {
+        if (stId === station.stationId) continue;
+        const conflict = Object.values(stBucket.accountants ?? {}).find(
+          (a) => normalizePhone(a.phone) === cleanPhone,
+        );
+        if (conflict) {
+          res.status(409).json({ error: 'رقم الهاتف مرتبط بمحطة أخرى بالفعل.' });
+          return;
+        }
+      }
+    }
+
+    const bucket = getBucket(station.stationId);
+    if (!bucket.accountants) bucket.accountants = {};
+    const existingById =
+      req.body?.accountantId && bucket.accountants[String(req.body.accountantId)]
+        ? bucket.accountants[String(req.body.accountantId)]
+        : cleanPhone
+          ? Object.values(bucket.accountants).find(
+              (a) => normalizePhone(a.phone) === cleanPhone,
+            )
+          : undefined;
+
+    const nowIso = new Date().toISOString();
+    const code =
+      existingById?.activationCode && store.codes[existingById.activationCode]
+        ? existingById.activationCode
+        : generateAccessCode('accountant');
+    const id = existingById?.id || (cleanPhone ? `acc_${cleanPhone}` : `acc_${Date.now().toString(36)}`);
+
+    const accRecord: AccountantServerRecord = {
+      id,
+      stationId: station.stationId,
+      stationName: station.stationName,
+      name: cleanName.slice(0, 120),
+      phone: cleanPhone || existingById?.phone || '',
+      passwordHash:
+        requestedPassword.length >= 4
+          ? hashPasscode(requestedPassword)
+          : existingById?.passwordHash || '',
+      active: existingById ? existingById.active : true,
+      activationCode: code,
+      createdBy: session.code || session.name,
+      createdAt: existingById?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    bucket.accountants[id] = accRecord;
+
+    const codeRecord: AccessCodeRecord = {
+      code,
+      role: 'accountant',
+      name: accRecord.name,
+      phone: accRecord.phone,
+      stationId: station.stationId,
+      stationName: station.stationName,
+      assignedZones: [],
+      permissions: {
+        canRecordReadings: false,
+        canCollectCash: true,
+        canSendInvoices: true,
+        canViewDebts: true,
+      },
+      active: accRecord.active,
+      accountantId: id,
+      managerCode: session.code,
+      createdBy: session.code || session.name,
+      pinResetAt: null,
+      createdAt: store.codes[code]?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    store.codes[code] = codeRecord;
+    saveStore(store);
+
+    res.json({
+      accountant: {
+        id: accRecord.id,
+        stationId: accRecord.stationId,
+        stationName: accRecord.stationName,
+        name: accRecord.name,
+        phone: accRecord.phone,
+        active: accRecord.active,
+        activationCode: accRecord.activationCode,
+        createdBy: accRecord.createdBy,
+        createdAt: accRecord.createdAt,
+        updatedAt: accRecord.updatedAt,
+      },
+      codeRecord,
+    });
+  });
+
+  app.post('/api/stations/:stationId/accountants/:accountantId/password', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    const targetId = req.params.accountantId;
+    if (
+      session.role !== 'manager' &&
+      session.role !== 'admin' &&
+      !(session.role === 'accountant' && session.accountantId === targetId)
+    ) {
+      res.status(403).json({ error: 'غير مصرح بتغيير كلمة المرور لهذا الحساب.' });
+      return;
+    }
+
+    const bucket = getBucket(req.params.stationId);
+    const target = bucket.accountants?.[targetId];
+    if (!target) {
+      res.status(404).json({ error: 'حساب المحاسب غير موجود.' });
+      return;
+    }
+    const cleanPhone = normalizePhone(String(req.body?.phone ?? target.phone ?? ''));
+    const password = String(req.body?.password ?? '');
+    if (cleanPhone.length !== 9) {
+      res.status(400).json({ error: 'يرجى إدخال رقم هاتف يمني صحيح من 9 أرقام.' });
+      return;
+    }
+    if (password.length < 4) {
+      res.status(400).json({ error: 'كلمة المرور يجب أن تكون 4 أحرف/أرقام على الأقل.' });
+      return;
+    }
+
+    for (const [stId, stBucket] of Object.entries(store.stationData)) {
+      if (stId === req.params.stationId) continue;
+      const conflict = Object.values(stBucket.accountants ?? {}).find(
+        (a) => normalizePhone(a.phone) === cleanPhone,
+      );
+      if (conflict) {
+        res.status(409).json({ error: 'رقم الهاتف مرتبط بمحطة أخرى بالفعل.' });
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    target.phone = cleanPhone;
+    target.passwordHash = hashPasscode(password);
+    target.updatedAt = nowIso;
+    if (target.activationCode && store.codes[target.activationCode]) {
+      store.codes[target.activationCode].phone = cleanPhone;
+      store.codes[target.activationCode].updatedAt = nowIso;
+    }
+    saveStore(store);
+
+    res.json({
+      ok: true,
+      accountant: {
+        id: target.id,
+        stationId: target.stationId,
+        stationName: target.stationName,
+        name: target.name,
+        phone: target.phone,
+        active: target.active,
+        ...(target.activationCode ? { activationCode: target.activationCode } : {}),
+        createdBy: target.createdBy,
+        createdAt: target.createdAt,
+        updatedAt: target.updatedAt,
       },
     });
   });
@@ -3951,8 +4633,14 @@ Inspect the attached electric meter photo carefully:
       res.status(404).json({ error: 'المحاسب غير موجود.' });
       return;
     }
-    target.active = req.body?.active !== false;
-    target.updatedAt = new Date().toISOString();
+    const nextActive = req.body?.active !== false;
+    const nowIso = new Date().toISOString();
+    target.active = nextActive;
+    target.updatedAt = nowIso;
+    if (target.activationCode && store.codes[target.activationCode]) {
+      store.codes[target.activationCode].active = nextActive;
+      store.codes[target.activationCode].updatedAt = nowIso;
+    }
     saveStore(store);
     res.json({ ok: true, active: target.active });
   });
@@ -4218,78 +4906,6 @@ Inspect the attached electric meter photo carefully:
     }
     saveStore(store);
     res.json({ ok: true, count: list.length });
-  });
-
-  // ============================================================
-  // Public Subscriber Lookup (Name + Phone from uploaded Excel)
-  // ============================================================
-
-  app.post('/api/subscriber/lookup', async (req, res) => {
-    const rawIdentifier = String(
-      req.body?.subscriberName ?? req.body?.meterNumber ?? '',
-    ).trim();
-    const rawPhone = String(req.body?.phone ?? '').trim();
-
-    if (!rawIdentifier || !rawPhone) {
-      res.status(400).json({
-        error: 'يرجى إدخال اسم المشترك الكامل (أو رقم العداد) ورقم الهاتف المسجل.',
-      });
-      return;
-    }
-
-    const targetName = normalizeArabicName(rawIdentifier);
-    const targetPhone = normalizePhone(rawPhone);
-
-    for (const station of Object.values(store.stations)) {
-      const bucket = getBucket(station.stationId);
-      const matchedSub = Object.values(bucket.subscribers).find((sub) => {
-        const subPhone = normalizePhone(sub.phone);
-        if (subPhone !== targetPhone) return false;
-        const nameMatch = normalizeArabicName(sub.subscriberName) === targetName;
-        const meterMatch = sub.meterNumber.trim().toLowerCase() === rawIdentifier.toLowerCase();
-        return nameMatch || meterMatch;
-      });
-
-      if (matchedSub) {
-        const readings = Object.values(bucket.readings)
-          .filter(
-            (r) =>
-              r.subscriberId === matchedSub.id ||
-              r.meterNumber === matchedSub.meterNumber,
-          )
-          .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-
-        const receipts = Object.values(bucket.receipts)
-          .filter(
-            (rc) =>
-              rc.subscriberId === matchedSub.id ||
-              rc.meterNumber === matchedSub.meterNumber,
-          )
-          .sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-
-        res.json({
-          stationName: station.stationName,
-          subscriber: matchedSub,
-          readings,
-          receipts,
-        });
-        return;
-      }
-    }
-
-    const cloudPortal = await tryLookupSubscriberPortalFromFirestore(
-      rawIdentifier,
-      rawPhone,
-    );
-    if (cloudPortal) {
-      res.json(cloudPortal);
-      return;
-    }
-
-    res.status(404).json({
-      error:
-        'لم يتم العثور على مشترك مطابق للاسم ورقم الهاتف في كشوفات المحطة المرفوعة.',
-    });
   });
 
   // ============================================================
