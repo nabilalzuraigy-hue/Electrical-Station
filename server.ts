@@ -302,6 +302,7 @@ interface PersistentStore {
   appFrozenMessage?: string;
   appFrozenUpdatedAt?: string;
   appFrozenUpdatedBy?: string;
+  geminiDailyUsage?: { date: string; count: number };
   stations: Record<string, StationRecord>;
   codes: Record<string, AccessCodeRecord>;
   stationData: Record<string, StationDataBucket>;
@@ -325,6 +326,11 @@ const GLOBAL_APP_FREEZE_MSG =
   'التطبيق مجمد مؤقتاً من قبل الأدمن المطور، تواصل مع المطور';
 const SUSPENDED_STAFF_MSG =
   'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة';
+const GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const FREE_DAILY_GEMINI_LIMIT = 500;
+const GEMINI_PAID_PLAN_ACTIVE =
+  String(process.env.GEMINI_PAID_PLAN_ACTIVE ?? '').trim().toLowerCase() === 'true';
+
 const GEMINI_STATION_KEY = process.env.GEMINI_STATION_KEY?.trim();
 const geminiAi = GEMINI_STATION_KEY
   ? new GoogleGenAI({
@@ -337,6 +343,36 @@ const geminiAi = GEMINI_STATION_KEY
     })
   : null;
 const geminiMatchAi = geminiAi;
+
+function getGeminiUsageDateKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getTodayGeminiUsageCount(): number {
+  const today = getGeminiUsageDateKey();
+  if (!store.geminiDailyUsage || store.geminiDailyUsage.date !== today) {
+    return 0;
+  }
+  return Math.max(0, Number(store.geminiDailyUsage.count) || 0);
+}
+
+function canConsumeGeminiDailyQuota(requestedCalls = 1): boolean {
+  if (GEMINI_PAID_PLAN_ACTIVE) return true;
+  return getTodayGeminiUsageCount() + requestedCalls <= FREE_DAILY_GEMINI_LIMIT;
+}
+
+function recordGeminiUsage(calls = 1): void {
+  const today = getGeminiUsageDateKey();
+  const prevCount =
+    store.geminiDailyUsage && store.geminiDailyUsage.date === today
+      ? Math.max(0, Number(store.geminiDailyUsage.count) || 0)
+      : 0;
+  store.geminiDailyUsage = {
+    date: today,
+    count: prevCount + Math.max(1, calls),
+  };
+  saveStore(store);
+}
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -365,6 +401,16 @@ function tryReadStoreFile(filePath: string): PersistentStore | null {
         : {}),
       ...(typeof parsed.appFrozenUpdatedBy === 'string'
         ? { appFrozenUpdatedBy: parsed.appFrozenUpdatedBy }
+        : {}),
+      ...(parsed.geminiDailyUsage &&
+      typeof parsed.geminiDailyUsage.date === 'string' &&
+      typeof parsed.geminiDailyUsage.count === 'number'
+        ? {
+            geminiDailyUsage: {
+              date: parsed.geminiDailyUsage.date,
+              count: parsed.geminiDailyUsage.count,
+            },
+          }
         : {}),
       stations: parsed.stations ?? {},
       codes: parsed.codes ?? {},
@@ -3136,6 +3182,15 @@ async function startServer() {
         return;
       }
 
+      if (!canConsumeGeminiDailyQuota(rawZoomedBw ? 2 : 1)) {
+        res.status(429).json({
+          quotaExhausted: true,
+          error: 'daily_free_limit_reached',
+          limit: FREE_DAILY_GEMINI_LIMIT,
+        });
+        return;
+      }
+
       const parseDataUrl = (input: string) => {
         const m = input.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
         return {
@@ -3151,7 +3206,7 @@ async function startServer() {
       ) => {
         const { mimeType, data } = parseDataUrl(imageInput);
         const response = await geminiAi.models.generateContent({
-          model: 'gemini-2.0-flash',
+          model: GEMINI_MODEL,
           contents: {
             parts: [
               {
@@ -3246,6 +3301,7 @@ If no clear electric meter reading is visible in the image, set isClearMeter to 
           );
         }
         const passes = await Promise.all(tasks);
+        recordGeminiUsage(tasks.length);
         const primary = passes[0];
         res.json({
           passes,
@@ -3308,13 +3364,22 @@ If no clear electric meter reading is visible in the image, set isClearMeter to 
         return;
       }
 
+      if (!canConsumeGeminiDailyQuota(1)) {
+        res.status(429).json({
+          quotaExhausted: true,
+          error: 'daily_free_limit_reached',
+          limit: FREE_DAILY_GEMINI_LIMIT,
+        });
+        return;
+      }
+
       const m = rawImage.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       const mimeType = m?.[1] || 'image/jpeg';
       const data = m?.[2] || rawImage;
 
       try {
         const response = await geminiAi.models.generateContent({
-          model: 'gemini-2.0-flash',
+          model: GEMINI_MODEL,
           contents: {
             parts: [
               {
@@ -3357,6 +3422,7 @@ Inspect the attached electric meter photo carefully:
             },
           },
         });
+        recordGeminiUsage(1);
 
         const parsed = JSON.parse((response.text ?? '{}').trim()) as {
           meterVisible?: boolean;
@@ -3543,13 +3609,22 @@ Inspect the attached electric meter photo carefully:
         return;
       }
 
+      if (!canConsumeGeminiDailyQuota(1)) {
+        res.status(429).json({
+          quotaExhausted: true,
+          error: 'daily_free_limit_reached',
+          limit: FREE_DAILY_GEMINI_LIMIT,
+        });
+        return;
+      }
+
       const m = rawImage.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       const mimeType = m?.[1] || 'image/jpeg';
       const data = m?.[2] || rawImage;
 
       try {
         const response = await geminiMatchAi.models.generateContent({
-          model: 'gemini-2.0-flash',
+          model: GEMINI_MODEL,
           contents: {
             parts: [
               {
@@ -3581,6 +3656,7 @@ Return JSON with:
             },
           },
         });
+        recordGeminiUsage(1);
 
         const parsed = JSON.parse((response.text ?? '{}').trim()) as {
           meterVisible?: boolean;
