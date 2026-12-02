@@ -617,6 +617,7 @@ function StationWorkspace() {
             onUpdateState={handleUpdateState}
             isOnline={isOnline}
             managerName={accessRecord.name}
+            managerCode={accessRecord.code}
           />
         ) : activeTab === 'collector' &&
           accessRecord?.role === 'collector' &&

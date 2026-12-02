@@ -1424,7 +1424,12 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       }
     }
 
-    if (!isManualNoPhoto && effectivePhoto && !isManagerPreview) {
+    if (
+      !isManualNoPhoto &&
+      effectivePhoto &&
+      !isManagerPreview &&
+      nextLocalState.station.aiPhotoVerificationEnabled !== false
+    ) {
       void enqueueSilentMeterMatch({
         stationId: nextLocalState.station.stationId,
         readingId,

@@ -280,24 +280,29 @@ export async function processPendingMatchQueue(params: {
           break;
         }
 
-        if (resp.ok) {
+        const contentType = resp.headers.get('content-type') || '';
+        if (resp.ok && contentType.includes('application/json')) {
           const data = (await resp.json().catch(() => null)) as {
             match?: MeterMatchRecord;
           } | null;
           if (data?.match) {
             await persistMeterMatchSilently(data.match);
+            queue = queue.filter((q) => q.id !== item.id);
+            await savePendingMatchQueue(sid, queue);
+            continue;
           }
-          // Delete item from pending_match queue once processed
+        }
+
+        if (resp.status === 400) {
+          // Non-retryable payload issue (e.g. test subscriber 9001-9020 or malformed photo)
           queue = queue.filter((q) => q.id !== item.id);
           await savePendingMatchQueue(sid, queue);
           continue;
         }
 
-        if (resp.status >= 400 && resp.status < 500) {
-          // Non-retryable payload issue (e.g. test subscriber rejected or malformed photo)
-          queue = queue.filter((q) => q.id !== item.id);
-          await savePendingMatchQueue(sid, queue);
-          continue;
+        if (resp.ok || resp.status === 404 || resp.status === 401 || resp.status === 403 || resp.status === 503) {
+          // Backend route unavailable or Gemini key not yet active — keep silently queued in pending_match
+          break;
         }
 
         // Server 5xx — increment attempts and stop until next silent trigger

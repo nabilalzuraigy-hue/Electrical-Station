@@ -710,9 +710,9 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().licenseCode == existing().licenseCode
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'updatedAt'])) ||
-          ((isSignedIn() && existing().ownerUid == request.auth.uid && existing().licenseStatus == 'active') && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt'])) ||
-          (isActiveManagerCodeForStation(existing().licenseCode, stationId) && existing().licenseStatus == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt']))
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'updatedAt'])) ||
+          ((isSignedIn() && existing().ownerUid == request.auth.uid && existing().licenseStatus == 'active') && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'aiPhotoVerificationEnabled', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt'])) ||
+          ((isActiveManagerCodeForStation(existing().licenseCode, stationId) || ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))) && existing().licenseStatus == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'aiPhotoVerificationEnabled', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'testModeCleared', 'managerCode', 'updatedAt']))
         );
       allow delete: if isValidId(stationId) && isAdmin();
 
@@ -721,9 +721,9 @@ service cloud.firestore {
         allow list: if isAdmin() || isStationOwner(stationId);
         allow create, update: if isValidId(stationId)
           && settingId == 'tariff'
-          && !isAdmin()
           && isValidStationTariff(incoming())
           && (
+            isAdmin() ||
             (isStationOwner(stationId) && isStationActive(stationId)) ||
             ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))
           );

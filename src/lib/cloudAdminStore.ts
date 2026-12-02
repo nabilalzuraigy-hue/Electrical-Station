@@ -242,6 +242,7 @@ export async function cloudAdminCreateStation(params: {
     maxCollectors: Number(params.maxCollectors ?? 25) || 25,
     maxSubscribers: Number(params.maxSubscribers ?? 10000) || 10000,
     ownerUid: 'developer_admin',
+    aiPhotoVerificationEnabled: true,
     updatedAt: now,
   };
   vault.stations[stationId] = station;
@@ -320,6 +321,7 @@ export async function cloudAdminGenerateAccessCode(params: {
       maxCollectors: 25,
       maxSubscribers: 10000,
       ownerUid: 'developer_admin',
+      aiPhotoVerificationEnabled: true,
       updatedAt: now,
     };
     vault.stations[stationId] = station;

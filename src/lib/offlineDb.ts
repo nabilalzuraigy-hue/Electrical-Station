@@ -813,7 +813,13 @@ function mapServerState(raw: {
   });
 
   return {
-    station: raw.station,
+    station: {
+      ...raw.station,
+      aiPhotoVerificationEnabled:
+        typeof raw.station.aiPhotoVerificationEnabled === 'boolean'
+          ? raw.station.aiPhotoVerificationEnabled
+          : true,
+    },
     collectors,
     subscribers: (raw.subscribers ?? []).map((s) => ({
       ...s,
@@ -963,6 +969,66 @@ export function applyTariffSettingsToState(
   };
 }
 
+function mergeStationConfigSafely(
+  currentStation: StationConfig,
+  incomingStation: StationConfig,
+): StationConfig {
+  const curVer = Number(currentStation.tariffVersion ?? 0);
+  const incVer = Number(incomingStation.tariffVersion ?? 0);
+  const curAt = String(currentStation.updatedAt ?? '');
+  const incAt = String(incomingStation.updatedAt ?? '');
+  const keepCurrentTariff =
+    curVer > incVer || (curVer === incVer && Boolean(curAt) && curAt > incAt);
+
+  return {
+    ...currentStation,
+    ...incomingStation,
+    ...(keepCurrentTariff
+      ? {
+          stationName: currentStation.stationName,
+          kwhPriceYer: currentStation.kwhPriceYer,
+          minimumFeeYer: currentStation.minimumFeeYer,
+          mainGeneratorKwh: currentStation.mainGeneratorKwh,
+          ...(currentStation.zoneGeneratorKwh
+            ? { zoneGeneratorKwh: currentStation.zoneGeneratorKwh }
+            : {}),
+          ...(typeof currentStation.tariffVersion === 'number'
+            ? { tariffVersion: currentStation.tariffVersion }
+            : {}),
+          ...(currentStation.tariffUpdatedBy
+            ? { tariffUpdatedBy: currentStation.tariffUpdatedBy }
+            : {}),
+          ...(typeof currentStation.aiPhotoVerificationEnabled === 'boolean'
+            ? { aiPhotoVerificationEnabled: currentStation.aiPhotoVerificationEnabled }
+            : {}),
+          updatedAt: currentStation.updatedAt,
+        }
+      : {
+          aiPhotoVerificationEnabled:
+            typeof incomingStation.aiPhotoVerificationEnabled === 'boolean'
+              ? incomingStation.aiPhotoVerificationEnabled
+              : typeof currentStation.aiPhotoVerificationEnabled === 'boolean'
+                ? currentStation.aiPhotoVerificationEnabled
+                : true,
+        }),
+    officialModeStarted: Boolean(
+      currentStation.officialModeStarted || incomingStation.officialModeStarted,
+    ),
+    officialModeStartedAt:
+      incomingStation.officialModeStartedAt || currentStation.officialModeStartedAt,
+    foundationalExcelUploaded: Boolean(
+      currentStation.foundationalExcelUploaded ||
+        incomingStation.foundationalExcelUploaded,
+    ),
+    foundationalExcelUploadedAt:
+      incomingStation.foundationalExcelUploadedAt ||
+      currentStation.foundationalExcelUploadedAt,
+    testModeCleared: Boolean(
+      currentStation.testModeCleared || incomingStation.testModeCleared,
+    ),
+  };
+}
+
 export function mergeRealtimeActivityIntoState(
   local: StationLocalState,
   activity: {
@@ -977,25 +1043,7 @@ export function mergeRealtimeActivityIntoState(
 ): StationLocalState {
   let nextStation = local.station;
   if (activity.station && activity.station.stationId === local.station.stationId) {
-    nextStation = {
-      ...local.station,
-      ...activity.station,
-      officialModeStarted: Boolean(
-        local.station.officialModeStarted || activity.station.officialModeStarted,
-      ),
-      officialModeStartedAt:
-        activity.station.officialModeStartedAt || local.station.officialModeStartedAt,
-      foundationalExcelUploaded: Boolean(
-        local.station.foundationalExcelUploaded ||
-          activity.station.foundationalExcelUploaded,
-      ),
-      foundationalExcelUploadedAt:
-        activity.station.foundationalExcelUploadedAt ||
-        local.station.foundationalExcelUploadedAt,
-      testModeCleared: Boolean(
-        local.station.testModeCleared || activity.station.testModeCleared,
-      ),
-    };
+    nextStation = mergeStationConfigSafely(local.station, activity.station);
   }
 
   let baseSubscribers = local.subscribers;
@@ -1153,6 +1201,7 @@ function mergeLocalPendingWithCloud(
 
   return {
     ...cloud,
+    station: mergeStationConfigSafely(local.station, cloud.station),
     subscribers: reconciledSubscribers,
     readings: mergedReadings,
     receipts: mergedReceipts,
@@ -1409,9 +1458,13 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
 
     let cloudState = mapServerState(res.state);
     if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      const activity = await loadStationCloudActivityFromFirestore(
-        cloudState.station.stationId,
-      ).catch(() => null);
+      const [activity, tariffDoc] = await Promise.all([
+        loadStationCloudActivityFromFirestore(cloudState.station.stationId).catch(() => null),
+        loadStationTariffSettingsFromFirestore(cloudState.station.stationId).catch(() => null),
+      ]);
+      if (tariffDoc) {
+        cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
+      }
       if (activity) {
         cloudState = mergeCloudActivityIntoState(cloudState, activity);
       }
@@ -1450,9 +1503,20 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         expenses: staffVault.expenses,
         collectorLocations: staffVault.collectorLocations,
       });
-      const activity = await loadStationCloudActivityFromFirestore(
-        cloudState.station.stationId,
-      ).catch(() => null);
+      const [activity, tariffDoc, fsStation] = await Promise.all([
+        loadStationCloudActivityFromFirestore(cloudState.station.stationId).catch(() => null),
+        loadStationTariffSettingsFromFirestore(cloudState.station.stationId).catch(() => null),
+        loadStationDocFromFirestore(cloudState.station.stationId).catch(() => null),
+      ]);
+      if (fsStation) {
+        cloudState = {
+          ...cloudState,
+          station: mergeStationConfigSafely(cloudState.station, fsStation),
+        };
+      }
+      if (tariffDoc) {
+        cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
+      }
       if (activity) {
         cloudState = mergeCloudActivityIntoState(cloudState, activity);
       }
@@ -1551,8 +1615,9 @@ export async function refreshStationState(
 
   if (staffToken.startsWith('cloud_')) {
     if (staffToken.startsWith('cloud_acc_')) {
-      const [stationDoc, fsSubs, activity] = await Promise.all([
+      const [stationDoc, tariffDoc, fsSubs, activity] = await Promise.all([
         loadStationDocFromFirestore(stationId).catch(() => null),
+        loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
         loadStationSubscribersFromFirestore(stationId).catch(() => []),
         loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       ]);
@@ -1563,6 +1628,9 @@ export async function refreshStationState(
           ...(fsSubs.length > 0 ? { subscribers: fsSubs } : {}),
           ...(activity ?? {}),
         });
+        if (tariffDoc) {
+          next = applyTariffSettingsToState(next, tariffDoc);
+        }
         await saveStationLocalState(next);
         return next;
       }
@@ -1570,16 +1638,19 @@ export async function refreshStationState(
     }
 
     const code = normalizeActivationCode(staffToken.slice('cloud_'.length));
-    const [staffVault, activity, fsSubs, fsStation] = await Promise.all([
+    const [staffVault, activity, fsSubs, fsStation, tariffDoc] = await Promise.all([
       code ? loadStaffVaultFromFirestore(code) : Promise.resolve(null),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       loadStationSubscribersFromFirestore(stationId).catch(() => []),
       loadStationDocFromFirestore(stationId).catch(() => null),
+      loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
     ]);
 
     if (staffVault) {
       let cloudState = mapServerState({
-        station: fsStation ?? staffVault.station,
+        station: fsStation
+          ? mergeStationConfigSafely(staffVault.station, fsStation)
+          : staffVault.station,
         collectors: staffVault.collectors,
         subscribers: fsSubs.length > 0 ? fsSubs : staffVault.subscribers,
         readings: staffVault.readings,
@@ -1588,6 +1659,9 @@ export async function refreshStationState(
         expenses: staffVault.expenses,
         collectorLocations: staffVault.collectorLocations,
       });
+      if (tariffDoc) {
+        cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
+      }
       if (activity) {
         cloudState = mergeCloudActivityIntoState(cloudState, activity);
       }
@@ -1599,11 +1673,14 @@ export async function refreshStationState(
 
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     if (freshestLocal) {
-      const mergedLocal = mergeRealtimeActivityIntoState(freshestLocal, {
+      let mergedLocal = mergeRealtimeActivityIntoState(freshestLocal, {
         ...(fsStation ? { station: fsStation } : {}),
         ...(fsSubs.length > 0 ? { subscribers: fsSubs } : {}),
         ...(activity ?? {}),
       });
+      if (tariffDoc) {
+        mergedLocal = applyTariffSettingsToState(mergedLocal, tariffDoc);
+      }
       await saveStationLocalState(mergedLocal);
       return mergedLocal;
     }
@@ -1611,7 +1688,7 @@ export async function refreshStationState(
   }
 
   try {
-    const [res, activity] = await Promise.all([
+    const [res, activity, tariffDoc] = await Promise.all([
       apiRequest<{
         station: StationConfig;
         collectors?: AccessCodeRecord[];
@@ -1623,9 +1700,13 @@ export async function refreshStationState(
         collectorLocations?: CollectorLocationRecord[];
       }>(`/api/stations/${encodeURIComponent(stationId)}/state`, {}, staffToken),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+      loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
     ]);
 
     let cloudState = mapServerState(res);
+    if (tariffDoc) {
+      cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
+    }
     if (activity) {
       cloudState = mergeCloudActivityIntoState(cloudState, activity);
 
@@ -1672,12 +1753,16 @@ export async function refreshStationState(
   } catch (err) {
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     if (err instanceof StaticHostingNoBackendError && freshestLocal) {
-      const activity = await loadStationCloudActivityFromFirestore(stationId).catch(
-        () => null,
-      );
-      const mergedLocal = activity
+      const [activity, tariffDoc] = await Promise.all([
+        loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+        loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
+      ]);
+      let mergedLocal = activity
         ? mergeCloudActivityIntoState(freshestLocal, activity)
         : freshestLocal;
+      if (tariffDoc) {
+        mergedLocal = applyTariffSettingsToState(mergedLocal, tariffDoc);
+      }
       await saveStationLocalState(mergedLocal);
       return mergedLocal;
     }
@@ -1690,25 +1775,25 @@ export async function saveStationTariffInCloud(
   station: StationConfig,
   role: 'manager' | 'collector' | 'admin' | 'accountant' = 'manager',
   updatedBy = 'manager',
-): Promise<{ ok: boolean }> {
+  explicitManagerCode?: string,
+): Promise<{ ok: boolean; station?: StationConfig }> {
   if (role !== 'manager') {
     throw new Error('تعديل التعرفة مخصص لمدير المحطة فقط.');
   }
 
-  const managerCode = staffToken.startsWith('cloud_')
-    ? normalizeActivationCode(staffToken.slice('cloud_'.length))
-    : undefined;
-
-  const fsOk = await saveStationTariffSettingsToFirestore({
-    station,
-    updatedBy,
-    managerCode,
-  });
+  const resolvedManagerCode = normalizeActivationCode(
+    explicitManagerCode ||
+      (staffToken.startsWith('cloud_') ? staffToken.slice('cloud_'.length) : '') ||
+      station.licenseCode ||
+      '',
+  );
+  const managerCode = resolvedManagerCode || undefined;
 
   let apiOk = false;
+  let serverStation: StationConfig | undefined;
   if (staffToken && !staffToken.startsWith('cloud_')) {
     try {
-      await apiRequest(
+      const apiRes = await apiRequest<{ station?: StationConfig }>(
         `/api/stations/${encodeURIComponent(station.stationId)}/config`,
         {
           method: 'PATCH',
@@ -1719,6 +1804,9 @@ export async function saveStationTariffInCloud(
             mainGeneratorKwh: station.mainGeneratorKwh,
             tariffVersion: station.tariffVersion ?? 1,
             tariffUpdatedBy: updatedBy,
+            ...(typeof station.aiPhotoVerificationEnabled === 'boolean'
+              ? { aiPhotoVerificationEnabled: station.aiPhotoVerificationEnabled }
+              : {}),
             ...(station.zoneGeneratorKwh
               ? { zoneGeneratorKwh: station.zoneGeneratorKwh }
               : {}),
@@ -1727,6 +1815,7 @@ export async function saveStationTariffInCloud(
         staffToken,
       );
       apiOk = true;
+      serverStation = apiRes?.station;
     } catch (err) {
       if (!(err instanceof StaticHostingNoBackendError)) {
         apiOk = false;
@@ -1734,13 +1823,19 @@ export async function saveStationTariffInCloud(
     }
   }
 
+  const fsOk = await saveStationTariffSettingsToFirestore({
+    station: serverStation ?? station,
+    updatedBy,
+    managerCode,
+  });
+
   const ok = fsOk || apiOk;
   if (!ok) {
     await markStationTariffPending(station.stationId, true);
   } else {
     await markStationTariffPending(station.stationId, false);
   }
-  return { ok };
+  return { ok, ...(serverStation ? { station: serverStation } : {}) };
 }
 
 export async function addDieselExpenseInCloud(params: {
@@ -2028,7 +2123,7 @@ export async function loadAccountantStationState(
 
   if (token && !token.startsWith('cloud_acc_')) {
     try {
-      const [res, activity, fsSubs, fsStation] = await Promise.all([
+      const [res, activity, fsSubs, fsStation, tariffDoc] = await Promise.all([
         apiRequest<{
           station: StationConfig;
           collectors?: AccessCodeRecord[];
@@ -2042,15 +2137,21 @@ export async function loadAccountantStationState(
         loadStationCloudActivityFromFirestore(stationId).catch(() => null),
         loadStationSubscribersFromFirestore(stationId).catch(() => []),
         loadStationDocFromFirestore(stationId).catch(() => null),
+        loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
       ]);
       let cloudState = mapServerState({
         ...res,
-        station: fsStation ?? res.station,
+        station: fsStation
+          ? mergeStationConfigSafely(res.station, fsStation)
+          : res.station,
         subscribers:
           fsSubs.length > (res.subscribers?.length ?? 0)
             ? fsSubs
             : res.subscribers,
       });
+      if (tariffDoc) {
+        cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
+      }
       if (activity) {
         cloudState = mergeCloudActivityIntoState(cloudState, activity);
       }
@@ -2515,56 +2616,8 @@ export async function syncStationPendingBatches(params: {
 
   for (const batch of readingBatches) {
     currentBatch++;
-    const verifiedBatch: MeterReading[] = [];
-    for (const r of batch) {
-      if (
-        working.station.aiPhotoVerificationEnabled &&
-        r.aiVerificationStatus === 'pending_offline' &&
-        r.photoUrl &&
-        !isCloudOnly
-      ) {
-        try {
-          const aiRes = await verifyMeterPhotoWithGemini({
-            staffToken: params.staffToken,
-            stationId,
-            imageBase64: r.photoUrl,
-            claimedReading: r.currentReading,
-            previousReading: r.previousReading,
-            subscriberId: r.subscriberId,
-            subscriberName: r.subscriberName,
-            meterNumber: r.meterNumber,
-            readingId: r.id,
-            collectorName: r.collectorName,
-          });
-          const updatedRd: MeterReading = {
-            ...r,
-            aiVerificationStatus: aiRes.matched ? 'matched' : 'mismatch',
-            ...(aiRes.detectedReading !== null
-              ? { aiDetectedReading: aiRes.detectedReading }
-              : {}),
-            aiConfidence: aiRes.confidence,
-            ...(aiRes.discrepancyReason
-              ? { aiVerificationReason: aiRes.discrepancyReason }
-              : {}),
-            ...(aiRes.matched ? {} : { approvalStatus: 'pending_manager' as const }),
-          };
-          verifiedBatch.push(updatedRd);
-          if (!aiRes.matched && aiRes.alert) {
-            working = {
-              ...working,
-              alerts: [
-                { ...aiRes.alert, syncStatus: 'synced' as const },
-                ...(working.alerts ?? []),
-              ],
-            };
-          }
-          continue;
-        } catch {
-          // Keep pending_offline if AI verification endpoint temporarily fails
-        }
-      }
-      verifiedBatch.push(r);
-    }
+    // Photos stay strictly local; secret Gemini matching runs asynchronously via silentMatchQueue
+    const verifiedBatch: MeterReading[] = batch;
 
     const payloadReadings = verifiedBatch.map((r) => ({
       ...r,

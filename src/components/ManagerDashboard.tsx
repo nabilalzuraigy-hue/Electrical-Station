@@ -8,7 +8,6 @@ import {
   Download,
   Flame,
   HardDrive,
-  Lock,
   MapPin,
   Search,
   ShieldAlert,
@@ -78,6 +77,23 @@ interface ManagerDashboardProps {
   onUpdateState: (next: StationLocalState) => void;
   isOnline?: boolean;
   managerName?: string;
+  managerCode?: string;
+}
+
+function normalizeArabicDigits(raw: string): string {
+  return raw
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٫,]/g, '.')
+    .trim();
+}
+
+function parseTariffInput(raw: string): number | null {
+  const normalized = normalizeArabicDigits(raw);
+  if (!normalized) return null;
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(num * 100) / 100;
 }
 
 export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
@@ -86,6 +102,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   onUpdateState,
   isOnline = true,
   managerName = 'مدير المحطة',
+  managerCode,
 }) => {
   const [activeTab, setActiveTab] = useState<ManagerTab>('overview_loss');
   const [searchQuery, setSearchQuery] = useState('');
@@ -105,7 +122,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     null,
   );
   const [alertFilter, setAlertFilter] = useState<'pending' | 'all'>('pending');
-  const [tariffSaved, setTariffSaved] = useState(false);
+  const [tariffSaved, setTariffSaved] = useState<string | null>(null);
+  const [tariffError, setTariffError] = useState<string | null>(null);
+  const [savingTariff, setSavingTariff] = useState(false);
+  const [togglingAiMatch, setTogglingAiMatch] = useState(false);
+  const [aiToggleNotice, setAiToggleNotice] = useState<string | null>(null);
   const [collectorError, setCollectorError] = useState<string | null>(null);
   const [alertError, setAlertError] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
@@ -611,18 +632,26 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
-  const handleSaveTariff = (e: React.FormEvent) => {
+  const handleSaveTariff = async (e: React.FormEvent) => {
     e.preventDefault();
-    const nextPrice = Math.max(0, Number(kwhPrice) || 0);
-    const nextMin = Math.max(0, Number(minFee) || 0);
-    const nextGen = Math.max(0, Number(mainGenKwh) || 0);
+    setTariffError(null);
+    setTariffSaved(null);
+    const parsedPrice = parseTariffInput(kwhPrice);
+    const parsedMin = parseTariffInput(minFee);
+    const parsedGen = parseTariffInput(mainGenKwh);
+    if (parsedPrice === null || parsedMin === null || parsedGen === null) {
+      setTariffError('يرجى إدخال أرقام صحيحة للتعرفة والحد الأدنى وتوليد المولد.');
+      return;
+    }
+
+    setSavingTariff(true);
     const nextVersion = Math.max(1, (state.station.tariffVersion ?? 0) + 1);
     const nextStation = {
       ...state.station,
       stationName: stationName.trim() || state.station.stationName,
-      kwhPriceYer: nextPrice,
-      minimumFeeYer: nextMin,
-      mainGeneratorKwh: nextGen,
+      kwhPriceYer: parsedPrice,
+      minimumFeeYer: parsedMin,
+      mainGeneratorKwh: parsedGen,
       tariffVersion: nextVersion,
       tariffUpdatedBy: managerName,
       updatedAt: new Date().toISOString(),
@@ -632,10 +661,102 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       station: nextStation,
     };
     onUpdateState(nextState);
-    void saveStationLocalState(nextState);
-    void saveStationTariffInCloud(staffToken, nextStation, 'manager', managerName);
-    setTariffSaved(true);
-    setTimeout(() => setTariffSaved(false), 2000);
+    await saveStationLocalState(nextState);
+
+    try {
+      const cloudRes = await saveStationTariffInCloud(
+        staffToken,
+        nextStation,
+        'manager',
+        managerName,
+        managerCode,
+      );
+      if (cloudRes.station) {
+        const syncedState: StationLocalState = {
+          ...nextState,
+          station: {
+            ...nextStation,
+            ...cloudRes.station,
+            kwhPriceYer: cloudRes.station.kwhPriceYer ?? parsedPrice,
+            minimumFeeYer: cloudRes.station.minimumFeeYer ?? parsedMin,
+            mainGeneratorKwh: cloudRes.station.mainGeneratorKwh ?? parsedGen,
+            tariffVersion: Math.max(
+              nextVersion,
+              cloudRes.station.tariffVersion ?? nextVersion,
+            ),
+          },
+        };
+        onUpdateState(syncedState);
+        await saveStationLocalState(syncedState);
+      }
+      setTariffSaved(
+        cloudRes.ok
+          ? 'تم الحفظ في المحطة والسحابة'
+          : 'تم الحفظ محلياً (سيُزامن تلقائياً)',
+      );
+    } catch {
+      setTariffSaved('تم الحفظ محلياً (سيُزامن تلقائياً)');
+    } finally {
+      setSavingTariff(false);
+      setTimeout(() => setTariffSaved(null), 3000);
+    }
+  };
+
+  const handleToggleAiVerification = async () => {
+    const currentEnabled = state.station.aiPhotoVerificationEnabled !== false;
+    const nextEnabled = !currentEnabled;
+    setTogglingAiMatch(true);
+    setAiToggleNotice(null);
+    const nextVersion = Math.max(1, (state.station.tariffVersion ?? 0) + 1);
+    const nextStation = {
+      ...state.station,
+      aiPhotoVerificationEnabled: nextEnabled,
+      tariffVersion: nextVersion,
+      tariffUpdatedBy: managerName,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextState: StationLocalState = {
+      ...state,
+      station: nextStation,
+    };
+    onUpdateState(nextState);
+    await saveStationLocalState(nextState);
+    try {
+      const cloudRes = await saveStationTariffInCloud(
+        staffToken,
+        nextStation,
+        'manager',
+        managerName,
+        managerCode,
+      );
+      if (cloudRes.station) {
+        const syncedState: StationLocalState = {
+          ...nextState,
+          station: {
+            ...nextStation,
+            ...cloudRes.station,
+            aiPhotoVerificationEnabled:
+              cloudRes.station.aiPhotoVerificationEnabled ?? nextEnabled,
+          },
+        };
+        onUpdateState(syncedState);
+        await saveStationLocalState(syncedState);
+      }
+      if (nextEnabled && isOnline) {
+        void processPendingMatchQueue({
+          stationId: state.station.stationId,
+          staffToken,
+        });
+      }
+      setAiToggleNotice(
+        nextEnabled ? 'تم تفعيل مطابقة الصور مع القراءات' : 'تم إيقاف المطابقة مؤقتاً',
+      );
+    } catch {
+      setAiToggleNotice('تم التحديث محلياً');
+    } finally {
+      setTogglingAiMatch(false);
+      setTimeout(() => setAiToggleNotice(null), 2500);
+    }
   };
 
   const handleSaveZoneShares = async () => {
@@ -644,8 +765,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     const nextMap: Record<string, number> = {};
     Object.entries(zoneShareDrafts).forEach(([zoneName, rawVal]) => {
       if (rawVal.trim() !== '') {
-        const parsed = Number(rawVal);
-        if (Number.isFinite(parsed) && parsed >= 0) {
+        const parsed = parseTariffInput(rawVal);
+        if (parsed !== null) {
           nextMap[zoneName] = parsed;
         }
       }
@@ -665,7 +786,13 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     onUpdateState(nextState);
     await saveStationLocalState(nextState);
     try {
-      await saveStationTariffInCloud(staffToken, nextStation, 'manager', managerName);
+      await saveStationTariffInCloud(
+        staffToken,
+        nextStation,
+        'manager',
+        managerName,
+        managerCode,
+      );
       setZoneShareSavedNotice('تم حفظ حصص المولد لكل حارة.');
     } catch {
       setZoneShareSavedNotice('تم حفظ حصص المولد محلياً.');
@@ -709,7 +836,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
-  const aiEnabled = Boolean(state.station.aiPhotoVerificationEnabled);
+  const aiEnabled = state.station.aiPhotoVerificationEnabled !== false;
 
   return (
     <div className="space-y-5">
@@ -736,8 +863,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           <p className="text-xs text-slate-600 mt-1">
             {state.station.licenseStatus === 'active'
               ? 'النسخة نشطة ومستقلة'
-              : 'النسخة موقوفة من الأدمن المطور'}{' '}
-            · صور العدادات محفوظة محلياً في هواتف المحصّلين
+              : 'النسخة موقوفة من الأدمن المطور'}
           </p>
         </div>
 
@@ -1153,9 +1279,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             </div>
           </section>
 
-          {/* Adjacent Right Panel: Tariff Settings + Admin-Encrypted AI Verification Field */}
+          {/* Adjacent Right Panel: Tariff Settings + Manager-Controlled AI Photo Verification */}
           <div className="xl:col-span-4 space-y-5">
-            {/* Admin-Only Cryptographically Sealed Gemini Vision-AI Field */}
+            {/* Secret Manager-Only Gemini Vision-AI Photo Matching Card */}
             <section
               className={`rounded-xl border p-5 space-y-3 ${
                 aiEnabled
@@ -1166,12 +1292,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               <div className="flex items-start justify-between gap-2">
                 <div className="space-y-1">
                   <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
-                    <Lock className="w-4 h-4 text-teal-700 shrink-0" />
-                    <span>مطابقة صورة العداد مع رقم القراءة المحصل</span>
+                    <Sparkles className="w-4 h-4 text-teal-700 shrink-0" />
+                    <span>مطابقة صورة العداد مع رقم القراءة</span>
                   </div>
-                  <div className="text-[11px] text-slate-600 flex items-center gap-1">
-                    <Sparkles className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                    <span>التحقق الآلي من الصورة · حقل مشفر للأدمن فقط</span>
+                  <div className="text-[11px] text-slate-600">
+                    التحقق الآلي السري لمدير المحطة فقط
                   </div>
                 </div>
                 <span
@@ -1181,24 +1306,47 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       : 'bg-white text-slate-600 border-slate-300'
                   }`}
                 >
-                  {aiEnabled ? 'مفعّل ومشفّر' : 'مقفل (معطّل)'}
+                  {aiEnabled ? 'مفعّل تلقائياً' : 'معطّل مؤقتاً'}
                 </span>
               </div>
 
               <p className="text-xs text-slate-700 leading-relaxed">
                 {aiEnabled
-                  ? 'يتم التحقق آلياً من مطابقة صورة العداد مع الرقم المدخل لمنع أي خطأ يدوي أو تلاعب، مع إطلاق تنبيه أحمر فوري هنا وعند المحصّل فور أي اختلاف.'
-                  : 'هذا الحقل مشفر ولا يملك مدير المحطة أو المحصّل صلاحية تعديله؛ يُفعّل حصراً من لوحة الأدمن المطور.'}
+                  ? 'تُقرأ صور العدادات بالذكاء الاصطناعي في الخلفية وتُطابق بصمت مع القراءة المدخلة، وتظهر الاختلافات هنا للمدير فقط دون تنبيه المحصّل أو إيقاف عمله.'
+                  : 'المطابقة الآلية لصور العدادات متوقفة حالياً. يمكنك إعادة تفعيلها في أي وقت.'}
               </p>
 
-              {aiEnabled && state.station.aiPhotoVerificationSealed && (
-                <div
-                  dir="ltr"
-                  className="text-[10px] font-mono-nums text-emerald-800 bg-white/80 border border-emerald-200 rounded-lg px-2.5 py-1.5 truncate"
-                >
-                  {state.station.aiPhotoVerificationSealed}
+              {aiToggleNotice && (
+                <div className="text-[11px] font-bold text-teal-800 bg-white/90 border border-teal-200 rounded-lg px-2.5 py-1.5">
+                  {aiToggleNotice}
                 </div>
               )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={togglingAiMatch}
+                  onClick={() => void handleToggleAiVerification()}
+                  className={`px-3 py-2 rounded-lg text-xs font-bold border transition-colors cursor-pointer disabled:opacity-60 ${
+                    aiEnabled
+                      ? 'bg-white hover:bg-slate-100 text-slate-800 border-slate-300'
+                      : 'bg-teal-700 hover:bg-teal-800 text-white border-teal-700'
+                  }`}
+                >
+                  {togglingAiMatch
+                    ? 'جاري الحفظ...'
+                    : aiEnabled
+                      ? 'إيقاف مؤقت'
+                      : 'تفعيل المطابقة'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('alerts')}
+                  className="px-3 py-2 rounded-lg text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white cursor-pointer"
+                >
+                  عرض تقرير المطابقة ({meterMatches.length})
+                </button>
+              </div>
             </section>
 
             {/* Tariff & Generator Form */}
@@ -1207,7 +1355,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 <Zap className="w-5 h-5 text-teal-700" />
                 إعدادات التعرفة والمولد الرئيسي
               </h2>
-              <form onSubmit={handleSaveTariff} className="space-y-4">
+              <form onSubmit={(e) => void handleSaveTariff(e)} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     اسم المحطة التجارية
@@ -1225,8 +1373,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       سعر الكيلووات (ر.ي)
                     </label>
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="decimal"
+                      dir="ltr"
                       value={kwhPrice}
                       onChange={(e) => setKwhPrice(e.target.value)}
                       className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
@@ -1237,8 +1386,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       الحد الأدنى (ر.ي)
                     </label>
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="decimal"
+                      dir="ltr"
                       value={minFee}
                       onChange={(e) => setMinFee(e.target.value)}
                       className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
@@ -1250,24 +1400,31 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     إجمالي توليد المولد الرئيسي لهذا الشهر (ك.و.س)
                   </label>
                   <input
-                    type="number"
-                    min={0}
+                    type="text"
+                    inputMode="decimal"
+                    dir="ltr"
                     value={mainGenKwh}
                     onChange={(e) => setMainGenKwh(e.target.value)}
                     className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
                   />
                 </div>
-                <div className="flex items-center gap-3">
+                {tariffError && (
+                  <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                    {tariffError}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="submit"
-                    className="flex-1 py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                    disabled={savingTariff}
+                    className="flex-1 min-w-[140px] py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
                   >
-                    حفظ التعرفة
+                    {savingTariff ? 'جاري الحفظ...' : 'حفظ التعرفة'}
                   </button>
                   {tariffSaved && (
                     <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 shrink-0">
                       <Check className="w-3.5 h-3.5" />
-                      تم الحفظ
+                      {tariffSaved}
                     </span>
                   )}
                 </div>
@@ -1757,7 +1914,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             </div>
           </section>
 
-          {/* Adjacent Side Column: Admin-Locked AI Verification Status & Storage Policy */}
+          {/* Adjacent Side Column: Manager-Controlled AI Verification Status */}
           <aside className="xl:col-span-3 space-y-4">
             <div
               className={`rounded-xl border p-5 space-y-3 ${
@@ -1767,8 +1924,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               }`}
             >
               <div className="flex items-center gap-2 text-xs font-extrabold text-slate-900">
-                <Lock className="w-4 h-4 text-teal-700 shrink-0" />
-                <span>مطابقة صورة العداد مع رقم القراءة المحصل</span>
+                <Sparkles className="w-4 h-4 text-teal-700 shrink-0" />
+                <span>مطابقة صورة العداد مع رقم القراءة</span>
               </div>
               <div
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold ${
@@ -1779,22 +1936,28 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {aiEnabled
-                  ? 'مفعّل ومشفّر للمطابقة التلقائية'
-                  : 'معطّل (يُفعّل من الأدمن فقط)'}
+                  ? 'مفعّل للمطابقة السرية التلقائية'
+                  : 'معطّل مؤقتاً'}
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                لا تتاح صلاحية تعديل هذا الحقل لمدير المحطة. عند التفعيل، تُطابق كل صورة عداد مع الرقم المدخل لحظياً مع إظهار تنبيه أحمر فوري عند الاختلاف.
+                عند التفعيل، تُطابق صور العدادات مع القراءات المدخلة في الخلفية بصمت، وتظهر أي فروقات في هذا التقرير لمدير المحطة فقط.
               </p>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
-              <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                <HardDrive className="w-4 h-4 text-teal-700" />
-                سياسة حفظ الصور والاستعادة
-              </div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                صور العدادات محفوظة في ذاكرة هاتف المحصّل محلياً ولا تُرفع إلى السحابة تلقائياً. تُحفظ النصوص والأرقام والمتأخرات وسندات القبض في السحابة للاستعادة اللحظية.
-              </p>
+              <button
+                type="button"
+                disabled={togglingAiMatch}
+                onClick={() => void handleToggleAiVerification()}
+                className={`w-full px-3 py-2 rounded-lg text-xs font-bold border transition-colors cursor-pointer disabled:opacity-60 ${
+                  aiEnabled
+                    ? 'bg-white hover:bg-slate-100 text-slate-800 border-slate-300'
+                    : 'bg-teal-700 hover:bg-teal-800 text-white border-teal-700'
+                }`}
+              >
+                {togglingAiMatch
+                  ? 'جاري الحفظ...'
+                  : aiEnabled
+                    ? 'إيقاف المطابقة مؤقتاً'
+                    : 'تفعيل المطابقة الآن'}
+              </button>
             </div>
           </aside>
         </div>

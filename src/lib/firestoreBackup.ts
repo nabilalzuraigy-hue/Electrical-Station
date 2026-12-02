@@ -10,6 +10,7 @@ import {
   onSnapshot,
   serverTimestamp,
   setDoc,
+  updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -782,6 +783,7 @@ export async function loadStaffVaultFromFirestore(
           maxCollectors: 25,
           maxSubscribers: 10000,
           ownerUid: 'developer_admin',
+          aiPhotoVerificationEnabled: true,
           updatedAt: codeDoc.updatedAt,
         },
         collectors: codeDoc.role === 'collector' ? [codeDoc] : [],
@@ -813,7 +815,14 @@ export async function loadStaffVaultFromFirestore(
         }
       : vaultAccess;
 
-    const station = JSON.parse(data.stationJson) as StationConfig;
+    const parsedStation = JSON.parse(data.stationJson) as StationConfig;
+    const station: StationConfig = {
+      ...parsedStation,
+      aiPhotoVerificationEnabled:
+        typeof parsedStation.aiPhotoVerificationEnabled === 'boolean'
+          ? parsedStation.aiPhotoVerificationEnabled
+          : true,
+    };
     const collectors = JSON.parse(
       data.collectorsJson || '[]',
     ) as AccessCodeRecord[];
@@ -1599,6 +1608,19 @@ export async function saveStationTariffSettingsToFirestore(params: {
     await setDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff'), payload, {
       merge: true,
     });
+    const stationPatch: Record<string, unknown> = {
+      stationName: payload.stationName,
+      kwhPriceYer: payload.pricePerKwh,
+      minimumFeeYer: payload.minCharge,
+      mainGeneratorKwh: payload.mainGeneratorKwh,
+      ...(Object.keys(cleanZoneGen).length > 0 ? { zoneGeneratorKwh: cleanZoneGen } : {}),
+      ...(typeof params.station.aiPhotoVerificationEnabled === 'boolean'
+        ? { aiPhotoVerificationEnabled: params.station.aiPhotoVerificationEnabled }
+        : {}),
+      ...(params.managerCode ? { managerCode: normalizeCodeForHash(params.managerCode) } : {}),
+      updatedAt: serverTimestamp(),
+    };
+    await updateDoc(doc(db, 'stations', safeStationId), stationPatch).catch(() => {});
     return true;
   } catch {
     return false;
@@ -1691,9 +1713,10 @@ export function mapSnapshotStationDoc(
     maxCollectors: Number(x.maxCollectors ?? 25),
     maxSubscribers: Number(x.maxSubscribers ?? 10000),
     ownerUid: String(x.ownerUid ?? 'developer_admin'),
-    ...(typeof x.aiPhotoVerificationEnabled === 'boolean'
-      ? { aiPhotoVerificationEnabled: x.aiPhotoVerificationEnabled }
-      : {}),
+    aiPhotoVerificationEnabled:
+      typeof x.aiPhotoVerificationEnabled === 'boolean'
+        ? x.aiPhotoVerificationEnabled
+        : true,
     ...(typeof x.officialModeStarted === 'boolean'
       ? { officialModeStarted: x.officialModeStarted }
       : {}),

@@ -43,6 +43,7 @@ interface StationRecord {
   kwhPriceYer: number;
   minimumFeeYer: number;
   mainGeneratorKwh: number;
+  licenseCode?: string;
   licenseStatus: 'active' | 'suspended';
   maxCollectors: number;
   maxSubscribers: number;
@@ -593,6 +594,27 @@ function sealAiPhotoVerification(
     .update(`ai_verify:${stationId}:${enabled ? '1' : '0'}:${sealedAt}`)
     .digest('hex');
   return `AES-HMAC-v1:${sig.slice(0, 32)}`;
+}
+
+// Default photo-reading match feature to enabled on existing stations unless explicitly disabled
+{
+  let migratedAiFlag = false;
+  const nowSeal = new Date().toISOString();
+  for (const st of Object.values(store.stations)) {
+    if (typeof st.aiPhotoVerificationEnabled !== 'boolean') {
+      st.aiPhotoVerificationEnabled = true;
+      st.aiPhotoVerificationSealedAt = nowSeal;
+      st.aiPhotoVerificationSealed = sealAiPhotoVerification(
+        st.stationId,
+        true,
+        nowSeal,
+      );
+      migratedAiFlag = true;
+    }
+  }
+  if (migratedAiFlag) {
+    saveStore(store);
+  }
 }
 
 function verifyAiPhotoSeal(station: StationRecord): boolean {
@@ -1501,6 +1523,50 @@ async function tryHydrateStaffCodeFromFirestore(
     if (!store.stations[station.stationId]) {
       store.stations[station.stationId] = station;
     }
+    if (typeof store.stations[station.stationId].aiPhotoVerificationEnabled !== 'boolean') {
+      const sealAt = new Date().toISOString();
+      store.stations[station.stationId].aiPhotoVerificationEnabled = true;
+      store.stations[station.stationId].aiPhotoVerificationSealedAt = sealAt;
+      store.stations[station.stationId].aiPhotoVerificationSealed = sealAiPhotoVerification(
+        station.stationId,
+        true,
+        sealAt,
+      );
+    }
+    try {
+      const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(station.stationId)}/settings/tariff`;
+      const tariffResp = await fetch(tariffUrl);
+      if (tariffResp.ok) {
+        const tariffDoc = (await tariffResp.json()) as {
+          fields?: Record<string, FirestoreRestValue>;
+        };
+        const tf = tariffDoc.fields;
+        if (tf) {
+          const incomingVer = Number(tf.version?.integerValue ?? tf.version?.doubleValue ?? 1);
+          const localVer = Number(store.stations[station.stationId].tariffVersion ?? 0);
+          if (incomingVer >= localVer) {
+            store.stations[station.stationId].kwhPriceYer = Math.max(
+              0,
+              Number(tf.pricePerKwh?.doubleValue ?? tf.pricePerKwh?.integerValue ?? store.stations[station.stationId].kwhPriceYer),
+            );
+            store.stations[station.stationId].minimumFeeYer = Math.max(
+              0,
+              Number(tf.minCharge?.doubleValue ?? tf.minCharge?.integerValue ?? store.stations[station.stationId].minimumFeeYer),
+            );
+            store.stations[station.stationId].mainGeneratorKwh = Math.max(
+              0,
+              Number(tf.mainGeneratorKwh?.doubleValue ?? tf.mainGeneratorKwh?.integerValue ?? store.stations[station.stationId].mainGeneratorKwh),
+            );
+            if (tf.stationName?.stringValue) {
+              store.stations[station.stationId].stationName = tf.stationName.stringValue;
+            }
+            store.stations[station.stationId].tariffVersion = incomingVer;
+          }
+        }
+      }
+    } catch {
+      // Non-blocking tariff hydration
+    }
 
     // Check top-level `codes/{normalized}` document for freshest `active` and `pinResetAt`
     try {
@@ -1578,22 +1644,90 @@ async function tryHydrateStaffCodeFromFirestore(
 
     if (!store.stations[stationId]) {
       const stUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}`;
-      const stResp = await fetch(stUrl);
+      const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}/settings/tariff`;
+      const [stResp, tariffResp] = await Promise.all([
+        fetch(stUrl),
+        fetch(tariffUrl).catch(() => null),
+      ]);
       if (stResp.ok) {
         const stDoc = (await stResp.json()) as {
           fields?: Record<string, FirestoreRestValue>;
         };
         const sf = stDoc.fields;
+        const tariffJson =
+          tariffResp && tariffResp.ok
+            ? ((await tariffResp.json().catch(() => null)) as {
+                fields?: Record<string, FirestoreRestValue>;
+              } | null)
+            : null;
+        const tf = tariffJson?.fields;
+        const sealAt = new Date().toISOString();
+        const aiEnabled =
+          typeof sf?.aiPhotoVerificationEnabled?.booleanValue === 'boolean'
+            ? sf.aiPhotoVerificationEnabled.booleanValue
+            : true;
         if (sf) {
           store.stations[stationId] = {
             stationId,
-            stationName: sf.stationName?.stringValue || cf?.stationName?.stringValue || 'محطة كهرباء',
-            kwhPriceYer: Number(sf.kwhPriceYer?.doubleValue ?? sf.kwhPriceYer?.integerValue ?? 450),
-            minimumFeeYer: Number(sf.minimumFeeYer?.doubleValue ?? sf.minimumFeeYer?.integerValue ?? 0),
-            mainGeneratorKwh: Number(sf.mainGeneratorKwh?.doubleValue ?? sf.mainGeneratorKwh?.integerValue ?? 0),
+            stationName:
+              tf?.stationName?.stringValue ||
+              sf.stationName?.stringValue ||
+              cf?.stationName?.stringValue ||
+              'محطة كهرباء',
+            kwhPriceYer: Math.max(
+              0,
+              Number(
+                tf?.pricePerKwh?.doubleValue ??
+                  tf?.pricePerKwh?.integerValue ??
+                  sf.kwhPriceYer?.doubleValue ??
+                  sf.kwhPriceYer?.integerValue ??
+                  450,
+              ),
+            ),
+            minimumFeeYer: Math.max(
+              0,
+              Number(
+                tf?.minCharge?.doubleValue ??
+                  tf?.minCharge?.integerValue ??
+                  sf.minimumFeeYer?.doubleValue ??
+                  sf.minimumFeeYer?.integerValue ??
+                  0,
+              ),
+            ),
+            mainGeneratorKwh: Math.max(
+              0,
+              Number(
+                tf?.mainGeneratorKwh?.doubleValue ??
+                  tf?.mainGeneratorKwh?.integerValue ??
+                  sf.mainGeneratorKwh?.doubleValue ??
+                  sf.mainGeneratorKwh?.integerValue ??
+                  0,
+              ),
+            ),
+            ...(tf?.version
+              ? {
+                  tariffVersion: Number(
+                    tf.version.integerValue ?? tf.version.doubleValue ?? 1,
+                  ),
+                }
+              : {}),
+            ...(sf.licenseCode?.stringValue
+              ? { licenseCode: sf.licenseCode.stringValue }
+              : {}),
             licenseStatus: sf.licenseStatus?.stringValue === 'suspended' ? 'suspended' : 'active',
             maxCollectors: Number(sf.maxCollectors?.integerValue ?? sf.maxCollectors?.doubleValue ?? 25),
             maxSubscribers: Number(sf.maxSubscribers?.integerValue ?? sf.maxSubscribers?.doubleValue ?? 10000),
+            aiPhotoVerificationEnabled: aiEnabled,
+            ...(aiEnabled
+              ? {
+                  aiPhotoVerificationSealedAt: sealAt,
+                  aiPhotoVerificationSealed: sealAiPhotoVerification(
+                    stationId,
+                    true,
+                    sealAt,
+                  ),
+                }
+              : {}),
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           };
@@ -1830,6 +1964,9 @@ async function startServer() {
       licenseStatus: 'active',
       maxCollectors,
       maxSubscribers,
+      aiPhotoVerificationEnabled: true,
+      aiPhotoVerificationSealedAt: now,
+      aiPhotoVerificationSealed: sealAiPhotoVerification(stationId, true, now),
       createdAt: now,
       updatedAt: now,
     };
@@ -1908,6 +2045,9 @@ async function startServer() {
         licenseStatus: 'active',
         maxCollectors: 10,
         maxSubscribers: 5000,
+        aiPhotoVerificationEnabled: true,
+        aiPhotoVerificationSealedAt: now,
+        aiPhotoVerificationSealed: sealAiPhotoVerification(stationId, true, now),
         createdAt: now,
         updatedAt: now,
       };
@@ -1945,6 +2085,10 @@ async function startServer() {
       customCode && customCode.length >= 4 && !store.codes[customCode]
         ? customCode
         : generateAccessCode(role);
+
+    if (role === 'manager' && !station.licenseCode) {
+      station.licenseCode = code;
+    }
 
     const record: AccessCodeRecord = {
       code,
@@ -2883,32 +3027,32 @@ async function startServer() {
       res.status(403).json({ error: 'تعديل التعرفة مخصص لمدير المحطة فقط.' });
       return;
     }
-    if (
-      'aiPhotoVerificationEnabled' in (req.body ?? {}) ||
-      'aiPhotoVerificationSealed' in (req.body ?? {}) ||
-      'aiPhotoVerificationSealedAt' in (req.body ?? {})
-    ) {
-      res.status(403).json({
-        error: 'حقل مطابقة صورة العداد مقتصر التعديل على الأدمن المطور فقط.',
-      });
-      return;
-    }
     const station = store.stations[req.params.stationId];
     if (!station) {
       res.status(404).json({ error: 'المحطة غير موجودة.' });
       return;
     }
+    const nowIso = new Date().toISOString();
     if (typeof req.body?.stationName === 'string' && req.body.stationName.trim().length >= 2) {
       station.stationName = req.body.stationName.trim();
     }
-    if (typeof req.body?.kwhPriceYer === 'number') {
+    if (typeof req.body?.kwhPriceYer === 'number' && Number.isFinite(req.body.kwhPriceYer)) {
       station.kwhPriceYer = Math.max(0, req.body.kwhPriceYer);
     }
-    if (typeof req.body?.minimumFeeYer === 'number') {
+    if (typeof req.body?.minimumFeeYer === 'number' && Number.isFinite(req.body.minimumFeeYer)) {
       station.minimumFeeYer = Math.max(0, req.body.minimumFeeYer);
     }
-    if (typeof req.body?.mainGeneratorKwh === 'number') {
+    if (typeof req.body?.mainGeneratorKwh === 'number' && Number.isFinite(req.body.mainGeneratorKwh)) {
       station.mainGeneratorKwh = Math.max(0, req.body.mainGeneratorKwh);
+    }
+    if (typeof req.body?.aiPhotoVerificationEnabled === 'boolean') {
+      station.aiPhotoVerificationEnabled = req.body.aiPhotoVerificationEnabled;
+      station.aiPhotoVerificationSealedAt = nowIso;
+      station.aiPhotoVerificationSealed = sealAiPhotoVerification(
+        station.stationId,
+        req.body.aiPhotoVerificationEnabled,
+        nowIso,
+      );
     }
     if (
       req.body?.zoneGeneratorKwh &&
@@ -2925,12 +3069,15 @@ async function startServer() {
       }
       station.zoneGeneratorKwh = sanitized;
     }
+    if (!station.licenseCode && session.code) {
+      station.licenseCode = session.code;
+    }
     station.tariffVersion = Math.max(
       (station.tariffVersion ?? 0) + 1,
       Number(req.body?.tariffVersion ?? 0) || 1,
     );
     station.tariffUpdatedBy = session.name || session.code || 'manager';
-    station.updatedAt = new Date().toISOString();
+    station.updatedAt = nowIso;
     saveStore(store);
     res.json({ station });
   });
