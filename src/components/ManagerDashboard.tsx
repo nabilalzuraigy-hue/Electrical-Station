@@ -690,12 +690,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         await saveStationLocalState(syncedState);
       }
       setTariffSaved(
-        cloudRes.ok
-          ? 'تم الحفظ في المحطة والسحابة'
-          : 'تم الحفظ محلياً (سيُزامن تلقائياً)',
+        cloudRes.ok ? 'تم الحفظ بنجاح' : 'تم الحفظ (سيُزامن تلقائياً)',
       );
     } catch {
-      setTariffSaved('تم الحفظ محلياً (سيُزامن تلقائياً)');
+      setTariffSaved('تم الحفظ (سيُزامن تلقائياً)');
     } finally {
       setSavingTariff(false);
       setTimeout(() => setTariffSaved(null), 3000);
@@ -1312,7 +1310,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
               <p className="text-xs text-slate-700 leading-relaxed">
                 {aiEnabled
-                  ? 'تُقرأ صور العدادات بالذكاء الاصطناعي في الخلفية وتُطابق بصمت مع القراءة المدخلة، وتظهر الاختلافات هنا للمدير فقط دون تنبيه المحصّل أو إيقاف عمله.'
+                  ? 'تُقرأ صور العدادات تلقائياً في الخلفية وتُطابق بصمت مع القراءة المدخلة، وتظهر الاختلافات هنا للمدير فقط دون تنبيه المحصّل أو إيقاف عمله.'
                   : 'المطابقة الآلية لصور العدادات متوقفة حالياً. يمكنك إعادة تفعيلها في أي وقت.'}
               </p>
 
