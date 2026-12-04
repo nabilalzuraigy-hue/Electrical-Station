@@ -19,6 +19,7 @@ import {
   saveCollectorReadingTextToFirestore,
   saveCollectorReceiptTextToFirestore,
   saveStationTariffSettingsToFirestore,
+  syncStaffCachesToFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
 import {
@@ -261,6 +262,9 @@ export async function refreshOverviewFromFirestoreAdmin(
 
   if (isCloudAdminToken(adminToken)) {
     const overview = await cloudAdminOverview(true);
+    void cloudAdminFetchBackup()
+      .then((backup) => syncStaffCachesToFirestore(backup))
+      .catch(() => {});
     const subscriberCount = overview.stations.reduce(
       (sum, st) => sum + (st.subscriberCount ?? 0),
       0,
@@ -279,6 +283,7 @@ export async function refreshOverviewFromFirestoreAdmin(
       () => snap.backup,
     );
     await restoreAdminBackup(adminToken, enrichedBackup, 'merge');
+    void syncStaffCachesToFirestore(enrichedBackup).catch(() => {});
   }
   const overview = await fetchAdminOverview(adminToken);
   const subscriberCount = overview.stations.reduce(
@@ -1052,8 +1057,11 @@ export function mergeRealtimeActivityIntoState(
     local.subscribers.forEach((s) => subMap.set(s.id, s));
     activity.subscribers.forEach((inc) => {
       const existing = subMap.get(inc.id);
+      const incHasName = Boolean(String(inc.subscriberName ?? '').trim());
       if (!existing) {
-        subMap.set(inc.id, inc);
+        if (incHasName) {
+          subMap.set(inc.id, inc);
+        }
       } else if (existing.syncStatus === 'pending') {
         subMap.set(inc.id, mergeSubscriberRecords(inc, existing));
       } else {
@@ -1061,11 +1069,21 @@ export function mergeRealtimeActivityIntoState(
           !existing.updatedAt ||
           !inc.updatedAt ||
           String(inc.updatedAt).localeCompare(String(existing.updatedAt)) >= 0;
+        const merged = incNewer
+          ? mergeSubscriberRecords(existing, inc)
+          : mergeSubscriberRecords(inc, existing);
         subMap.set(
           inc.id,
-          incNewer
-            ? { ...mergeSubscriberRecords(existing, inc), meterNumber: inc.meterNumber, needsMeterNumberCompletion: inc.needsMeterNumberCompletion, needsMeterReview: inc.needsMeterReview, previousDebtYer: inc.previousDebtYer, creditBalanceYer: inc.creditBalanceYer }
-            : mergeSubscriberRecords(inc, existing),
+          incNewer && incHasName
+            ? {
+                ...merged,
+                meterNumber: inc.meterNumber,
+                needsMeterNumberCompletion: inc.needsMeterNumberCompletion,
+                needsMeterReview: inc.needsMeterReview,
+                previousDebtYer: inc.previousDebtYer,
+                creditBalanceYer: inc.creditBalanceYer,
+              }
+            : merged,
         );
       }
     });
@@ -2110,8 +2128,8 @@ export async function loadAccountantStationState(
   const fallbackStation: StationConfig = {
     stationId,
     stationName: accountant.stationName || 'المحطة',
-    kwhPriceYer: 450,
-    minimumFeeYer: 1000,
+    kwhPriceYer: 0,
+    minimumFeeYer: 0,
     mainGeneratorKwh: 0,
     licenseCode: '',
     licenseStatus: 'active',
@@ -3136,7 +3154,10 @@ export async function syncTariffIfAvailable(stationId: string, state: StationLoc
 // ============================================================
 
 function normalizeArabicDigits(raw: string): string {
-  return raw.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  return raw
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
 }
 
 function normalizeExcelHeader(raw: unknown): string {
@@ -3313,8 +3334,11 @@ export async function parseSubscribersExcelFile(
   for (let r = headerRowIndex + 1; r < matrix.length; r++) {
     const row = matrix[r] ?? [];
     const excelRowNum = r + 1;
-    const rawSubNum = normalizeArabicDigits(String(row[idxSubNum] ?? '')).trim();
+    const rawSubNum = normalizeArabicDigits(String(row[idxSubNum] ?? ''))
+      .replace(/\.0+$/, '')
+      .trim();
     const subscriberName = String(row[idxName] ?? '')
+      .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
 

@@ -231,8 +231,8 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       station: {
         stationId: access.stationId,
         stationName: access.stationName || 'المحطة',
-        kwhPriceYer: 450,
-        minimumFeeYer: 1000,
+        kwhPriceYer: 0,
+        minimumFeeYer: 0,
         mainGeneratorKwh: 0,
         licenseCode: access.code,
         licenseStatus: 'active',

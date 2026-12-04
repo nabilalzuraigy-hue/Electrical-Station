@@ -454,13 +454,165 @@ export async function deleteAccessCodeFromFirestore(
   }
 }
 
-async function syncStaffCachesToFirestore(
+export async function syncStaffCachesToFirestore(
   backup: AdminStoreBackupPayload,
-  adminEmail: string,
+  adminEmailOverride?: string,
 ): Promise<void> {
+  const adminEmail = adminEmailOverride || getAuthenticatedAdminEmail();
   const stations = backup.stations ?? {};
   const codes = Object.values(backup.codes ?? {});
   const stationData = backup.stationData ?? {};
+
+  // Sync `stations/{stationId}` and `stations/{stationId}/subscribers/{subId}`
+  for (const [stationId, station] of Object.entries(stations)) {
+    const safeStationId = sanitizeVaultDocId(stationId);
+    const mgrCode =
+      codes.find((c) => c.stationId === stationId && c.role === 'manager')?.code || '';
+    const validLicenseCode = normalizeCodeForHash(
+      station.licenseCode || mgrCode || 'STN-0000',
+    );
+    const stRef = doc(db, 'stations', safeStationId);
+    try {
+      const [stSnap, tariffSnap] = await Promise.all([
+        getDoc(stRef).catch(() => null),
+        getDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff')).catch(
+          () => null,
+        ),
+      ]);
+      const tariffData =
+        tariffSnap && tariffSnap.exists()
+          ? (tariffSnap.data() as Record<string, unknown>)
+          : null;
+      const effectiveKwhPrice =
+        tariffData && typeof tariffData.pricePerKwh === 'number'
+          ? Math.max(0, Number(tariffData.pricePerKwh))
+          : Math.max(0, Number(station.kwhPriceYer ?? 0));
+      const effectiveMinFee =
+        tariffData && typeof tariffData.minCharge === 'number'
+          ? Math.max(0, Number(tariffData.minCharge))
+          : Math.max(0, Number(station.minimumFeeYer ?? 0));
+      const effectiveGenKwh =
+        tariffData && typeof tariffData.mainGeneratorKwh === 'number'
+          ? Math.max(0, Number(tariffData.mainGeneratorKwh))
+          : Math.max(0, Number(station.mainGeneratorKwh ?? 0));
+
+      if (stSnap && stSnap.exists()) {
+        const updatePatch: Record<string, unknown> = {
+          stationName: (station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
+          kwhPriceYer: effectiveKwhPrice,
+          minimumFeeYer: effectiveMinFee,
+          mainGeneratorKwh: effectiveGenKwh,
+          licenseStatus: station.licenseStatus === 'suspended' ? 'suspended' : 'active',
+          maxCollectors: Math.max(1, Math.min(500, Number(station.maxCollectors ?? 25) || 25)),
+          maxSubscribers: Math.max(1, Math.min(100000, Number(station.maxSubscribers ?? 10000) || 10000)),
+          ...(typeof station.aiPhotoVerificationEnabled === 'boolean'
+            ? { aiPhotoVerificationEnabled: station.aiPhotoVerificationEnabled }
+            : {}),
+          updatedAt: serverTimestamp(),
+        };
+        await updateDoc(stRef, updatePatch);
+      } else {
+        await setDoc(stRef, {
+          stationName: (station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
+          kwhPriceYer: effectiveKwhPrice,
+          minimumFeeYer: effectiveMinFee,
+          mainGeneratorKwh: effectiveGenKwh,
+          licenseCode: validLicenseCode.length >= 4 ? validLicenseCode : 'STN-0000',
+          licenseStatus: station.licenseStatus === 'suspended' ? 'suspended' : 'active',
+          maxCollectors: Math.max(1, Math.min(500, Number(station.maxCollectors ?? 25) || 25)),
+          maxSubscribers: Math.max(1, Math.min(100000, Number(station.maxSubscribers ?? 10000) || 10000)),
+          ownerUid: 'developer_admin',
+          aiPhotoVerificationEnabled:
+            typeof station.aiPhotoVerificationEnabled === 'boolean'
+              ? station.aiPhotoVerificationEnabled
+              : true,
+          ...(mgrCode ? { managerCode: normalizeCodeForHash(mgrCode) } : {}),
+          ...(typeof station.officialModeStarted === 'boolean'
+            ? { officialModeStarted: station.officialModeStarted }
+            : {}),
+          ...(typeof station.officialModeStartedAt === 'string'
+            ? { officialModeStartedAt: station.officialModeStartedAt }
+            : {}),
+          ...(typeof station.foundationalExcelUploaded === 'boolean'
+            ? { foundationalExcelUploaded: station.foundationalExcelUploaded }
+            : {}),
+          ...(typeof station.foundationalExcelUploadedAt === 'string'
+            ? { foundationalExcelUploadedAt: station.foundationalExcelUploadedAt }
+            : {}),
+          ...(typeof station.testModeCleared === 'boolean'
+            ? { testModeCleared: station.testModeCleared }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-blocking
+    }
+
+    // Sync subscribers from backup to `stations/{stationId}/subscribers` if missing or partial
+    try {
+      const rawBucket = stationData[stationId] as RawStationBucket | undefined;
+      const bucketSubs = Object.values(rawBucket?.subscribers ?? {});
+      if (bucketSubs.length > 0) {
+        const existingSubsSnap = await getDocs(
+          collection(db, 'stations', safeStationId, 'subscribers'),
+        ).catch(() => null);
+        const existingMap = new Map<string, Record<string, unknown>>();
+        existingSubsSnap?.forEach((d) => {
+          existingMap.set(d.id, d.data() as Record<string, unknown>);
+        });
+
+        const CHUNK = 30;
+        for (let i = 0; i < bucketSubs.length; i += CHUNK) {
+          const slice = bucketSubs.slice(i, i + CHUNK);
+          await Promise.all(
+            slice.map(async (sub) => {
+              const cleanName = String(sub.subscriberName ?? '').trim().slice(0, 120);
+              if (cleanName.length < 2) return;
+              const safeSubId = sanitizeVaultDocId(sub.id);
+              const curFs = existingMap.get(safeSubId);
+              const curHasName = Boolean(curFs && String(curFs.subscriberName ?? '').trim().length >= 2);
+              if (curHasName) return;
+
+              const subNum = String(sub.subscriberNumber || sub.id.replace(/^sub_/, '')).trim().slice(0, 40);
+              const prevRd = Math.max(0, Number(sub.previousReading) || 0);
+              const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
+              const debt =
+                curFs && typeof curFs.previousDebtYer === 'number'
+                  ? Math.max(0, Number(curFs.previousDebtYer))
+                  : Math.max(0, Number(sub.previousDebtYer) || 0);
+              const credit =
+                curFs && typeof curFs.creditBalanceYer === 'number'
+                  ? Math.max(0, Number(curFs.creditBalanceYer))
+                  : Math.max(0, Number(sub.creditBalanceYer) || 0);
+
+              await setDoc(doc(db, 'stations', safeStationId, 'subscribers', safeSubId), {
+                ...(subNum ? { subscriberNumber: subNum } : {}),
+                meterNumber: String(sub.meterNumber ?? '').trim().slice(0, 40),
+                needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion ?? !sub.meterNumber?.trim()),
+                needsMeterReview: Boolean(sub.needsMeterReview),
+                ...(typeof sub.previousReadingDate === 'string' && sub.previousReadingDate
+                  ? { previousReadingDate: sub.previousReadingDate.slice(0, 40) }
+                  : {}),
+                subscriberName: cleanName,
+                phone: String(sub.phone ?? '').trim().slice(0, 25),
+                previousReading: prevRd,
+                currentReading: curRd,
+                previousDebtYer: debt,
+                creditBalanceYer: credit,
+                zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
+                sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
+                ...(mgrCode ? { managerCode: normalizeCodeForHash(mgrCode) } : {}),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }),
+          );
+        }
+      }
+    } catch {
+      // Non-blocking
+    }
+  }
 
   // Sync per-code `codes/{code}` and `staffVault/{accessHash}` docs
   for (const codeRec of codes) {
@@ -775,8 +927,8 @@ export async function loadStaffVaultFromFirestore(
         station: stationDoc ?? {
           stationId: codeDoc.stationId,
           stationName: codeDoc.stationName || 'المحطة',
-          kwhPriceYer: 450,
-          minimumFeeYer: 1000,
+          kwhPriceYer: 0,
+          minimumFeeYer: 0,
           mainGeneratorKwh: 0,
           licenseCode: codeDoc.code,
           licenseStatus: 'active',
@@ -1608,19 +1760,44 @@ export async function saveStationTariffSettingsToFirestore(params: {
     await setDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff'), payload, {
       merge: true,
     });
-    const stationPatch: Record<string, unknown> = {
-      stationName: payload.stationName,
-      kwhPriceYer: payload.pricePerKwh,
-      minimumFeeYer: payload.minCharge,
-      mainGeneratorKwh: payload.mainGeneratorKwh,
-      ...(Object.keys(cleanZoneGen).length > 0 ? { zoneGeneratorKwh: cleanZoneGen } : {}),
-      ...(typeof params.station.aiPhotoVerificationEnabled === 'boolean'
-        ? { aiPhotoVerificationEnabled: params.station.aiPhotoVerificationEnabled }
-        : {}),
-      ...(params.managerCode ? { managerCode: normalizeCodeForHash(params.managerCode) } : {}),
-      updatedAt: serverTimestamp(),
-    };
-    await updateDoc(doc(db, 'stations', safeStationId), stationPatch).catch(() => {});
+    const stationRef = doc(db, 'stations', safeStationId);
+    const stationSnap = await getDoc(stationRef).catch(() => null);
+    if (stationSnap && stationSnap.exists()) {
+      const stationPatch: Record<string, unknown> = {
+        stationName: payload.stationName,
+        kwhPriceYer: payload.pricePerKwh,
+        minimumFeeYer: payload.minCharge,
+        mainGeneratorKwh: payload.mainGeneratorKwh,
+        ...(Object.keys(cleanZoneGen).length > 0 ? { zoneGeneratorKwh: cleanZoneGen } : {}),
+        ...(typeof params.station.aiPhotoVerificationEnabled === 'boolean'
+          ? { aiPhotoVerificationEnabled: params.station.aiPhotoVerificationEnabled }
+          : {}),
+        ...(params.managerCode ? { managerCode: normalizeCodeForHash(params.managerCode) } : {}),
+        updatedAt: serverTimestamp(),
+      };
+      await updateDoc(stationRef, stationPatch).catch(() => {});
+    } else {
+      const licCode = normalizeCodeForHash(
+        params.station.licenseCode || params.managerCode || 'STN-0000',
+      );
+      await setDoc(stationRef, {
+        stationName: payload.stationName,
+        kwhPriceYer: payload.pricePerKwh,
+        minimumFeeYer: payload.minCharge,
+        mainGeneratorKwh: payload.mainGeneratorKwh,
+        ...(Object.keys(cleanZoneGen).length > 0 ? { zoneGeneratorKwh: cleanZoneGen } : {}),
+        licenseCode: licCode.length >= 4 ? licCode : 'STN-0000',
+        licenseStatus: params.station.licenseStatus === 'suspended' ? 'suspended' : 'active',
+        maxCollectors: Math.max(1, Math.min(500, Number(params.station.maxCollectors ?? 25) || 25)),
+        maxSubscribers: Math.max(1, Math.min(100000, Number(params.station.maxSubscribers ?? 10000) || 10000)),
+        ownerUid: params.station.ownerUid || 'developer_admin',
+        ...(typeof params.station.aiPhotoVerificationEnabled === 'boolean'
+          ? { aiPhotoVerificationEnabled: params.station.aiPhotoVerificationEnabled }
+          : {}),
+        ...(params.managerCode ? { managerCode: normalizeCodeForHash(params.managerCode) } : {}),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
     return true;
   } catch {
     return false;
@@ -1702,8 +1879,8 @@ export function mapSnapshotStationDoc(
   return {
     stationId,
     stationName: String(x.stationName ?? 'المحطة'),
-    kwhPriceYer: Math.max(0, Number(x.kwhPriceYer ?? 450)),
-    minimumFeeYer: Math.max(0, Number(x.minimumFeeYer ?? 1000)),
+    kwhPriceYer: Math.max(0, Number(x.kwhPriceYer ?? 0)),
+    minimumFeeYer: Math.max(0, Number(x.minimumFeeYer ?? 0)),
     mainGeneratorKwh: Math.max(0, Number(x.mainGeneratorKwh ?? 0)),
     ...(x.zoneGeneratorKwh && typeof x.zoneGeneratorKwh === 'object'
       ? { zoneGeneratorKwh: x.zoneGeneratorKwh as Record<string, number> }
@@ -1794,9 +1971,12 @@ export async function loadStationSubscribersFromFirestore(
       throw err;
     });
     const list: Subscriber[] = [];
-    snap.forEach((d) =>
-      list.push(mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>)),
-    );
+    snap.forEach((d) => {
+      const mapped = mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>);
+      if (mapped.subscriberName.trim()) {
+        list.push(mapped);
+      }
+    });
     return list;
   } catch {
     return [];
@@ -2039,11 +2219,12 @@ export function subscribeRoleRealtimeSync(
       collection(db, 'stations', safeStationId, 'subscribers'),
       (snap) => {
         const subscribers: Subscriber[] = [];
-        snap.forEach((d) =>
-          subscribers.push(
-            mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>),
-          ),
-        );
+        snap.forEach((d) => {
+          const mapped = mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>);
+          if (mapped.subscriberName.trim()) {
+            subscribers.push(mapped);
+          }
+        });
         if (subscribers.length > 0) {
           runGuarded(() => {
             params.onActivityUpdate?.({ subscribers });

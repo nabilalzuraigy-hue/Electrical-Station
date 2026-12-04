@@ -39,9 +39,37 @@ export function mergeSubscriberRecords(
   const base = incomingIsNewer ? incoming : existing;
   const other = incomingIsNewer ? existing : incoming;
 
+  const baseName = String(base.subscriberName ?? '').trim();
+  const otherName = String(other.subscriberName ?? '').trim();
+  const mergedName = baseName || otherName;
+
+  const baseSubNum = String(base.subscriberNumber ?? '').trim();
+  const otherSubNum = String(other.subscriberNumber ?? '').trim();
+  const mergedSubNum = baseSubNum || otherSubNum;
+
+  const basePhone = String(base.phone ?? '').trim();
+  const otherPhone = String(other.phone ?? '').trim();
+  const mergedPhone = basePhone || otherPhone;
+
+  const baseZone = String(base.zoneStreet ?? '').trim();
+  const otherZone = String(other.zoneStreet ?? '').trim();
+  const mergedZone =
+    baseZone && !(baseZone === 'شارع عام' && !baseName && otherZone)
+      ? baseZone
+      : otherZone || 'شارع عام';
+
+  const baseMeter = String(base.meterNumber ?? '').trim();
+  const otherMeter = String(other.meterNumber ?? '').trim();
+  const mergedMeter = baseName ? base.meterNumber ?? '' : baseMeter || otherMeter;
+
   return {
     ...other,
     ...base,
+    subscriberName: mergedName,
+    subscriberNumber: mergedSubNum,
+    phone: mergedPhone,
+    zoneStreet: mergedZone,
+    meterNumber: mergedMeter,
     ...(mergedAppliedRd.length > 0 ? { appliedReadingIds: mergedAppliedRd } : {}),
     ...(mergedAppliedRc.length > 0 ? { appliedReceiptIds: mergedAppliedRc } : {}),
     updatedAt: inTs >= exTs ? inTs : exTs,

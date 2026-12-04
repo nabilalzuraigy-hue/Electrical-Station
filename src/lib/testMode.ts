@@ -43,7 +43,9 @@ const IDB_TEST_LEDGER_PREFIX = 'test_ledger_v1_';
 
 export function normalizeDigits(raw: unknown): string {
   return String(raw ?? '')
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
     .trim();
 }
 
@@ -853,8 +855,13 @@ export async function parseFoundationalSubscribersExcelFile(
   for (let r = headerRowIndex + 1; r < matrix.length; r++) {
     const row = matrix[r] ?? [];
     const excelRowNum = r + 1;
-    const rawSubCell = normalizeDigits(row[idxSubNum]).trim();
-    const rawNameCell = String(row[idxName] ?? '').replace(/\s+/g, ' ').trim();
+    const rawSubCell = normalizeDigits(row[idxSubNum])
+      .replace(/\.0+$/, '')
+      .trim();
+    const rawNameCell = String(row[idxName] ?? '')
+      .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
 
     if (!rawSubCell && !rawNameCell) continue;
 
@@ -953,7 +960,7 @@ export async function parseFoundationalSubscribersExcelFile(
 export function downloadFoundationalExcelTemplate(): void {
   const rows = [
     {
-      'رقم المشترك': 1,
+      'رقم المشترك': 1123,
       'رقم العداد': '50101',
       'اسم المشترك': 'محمد علي صالح الحداد',
       'رقم الهاتف': '771112233',
@@ -964,15 +971,57 @@ export function downloadFoundationalExcelTemplate(): void {
       'تاريخ آخر قراءة': '2026-11-30',
     },
     {
-      'رقم المشترك': 2,
+      'رقم المشترك': 45,
       'رقم العداد': '',
-      'اسم المشترك': 'عبدالله أحمد قاسم (بدون عداد)',
+      'اسم المشترك': 'عبدالله أحمد قاسم',
       'رقم الهاتف': '773334455',
       'القراءة السابقة': 840,
       'المتأخرات': 3500,
       'الحارة/الشارع': 'الحارة الشرقية',
       'ترتيب البيت': 2,
       'تاريخ آخر قراءة': '2026-11-30',
+    },
+  ];
+  const guideRows = [
+    {
+      'اسم العمود': 'رقم المشترك',
+      'الحالة': 'إلزامي (1 إلى 8999)',
+      'التوضيح': 'الرقم المرجعي الثابت الذي يحدده المحاسب (مثال: 1123 أو 45 — ليس تسلسلاً ويُحفظ كما هو بدون تغيير أو إعادة ترقيم)',
+    },
+    {
+      'اسم العمود': 'اسم المشترك',
+      'الحالة': 'إلزامي',
+      'التوضيح': 'الاسم الكامل للمشترك للبحث في المحصّل والمدير والمحاسب',
+    },
+    {
+      'اسم العمود': 'رقم العداد',
+      'الحالة': 'اختياري (ثانوي)',
+      'التوضيح': 'يمكن تركه فارغاً لمن لا يملك رقم عداد الآن وتعديله لاحقاً',
+    },
+    {
+      'اسم العمود': 'رقم الهاتف',
+      'الحالة': 'اختياري',
+      'التوضيح': 'رقم الهاتف من 9 أرقام (مثال: 771112233)',
+    },
+    {
+      'اسم العمود': 'القراءة السابقة',
+      'الحالة': 'اختياري (الافتراضي 0)',
+      'التوضيح': 'آخر قراءة معتمدة للعداد بالكيلوواط ساعة',
+    },
+    {
+      'اسم العمود': 'المتأخرات',
+      'الحالة': 'اختياري (الافتراضي 0)',
+      'التوضيح': 'المتأخرات السابقة بالريال اليمني',
+    },
+    {
+      'اسم العمود': 'الحارة/الشارع',
+      'الحالة': 'اختياري',
+      'التوضيح': 'اسم الحارة أو الشارع لخط سير المحصّلين',
+    },
+    {
+      'اسم العمود': 'ترتيب البيت',
+      'الحالة': 'اختياري',
+      'التوضيح': 'ترتيب ميداني في خط السير فقط ولا يغير رقم المشترك',
     },
   ];
   const sheet = XLSX.utils.json_to_sheet(rows);
@@ -987,8 +1036,11 @@ export function downloadFoundationalExcelTemplate(): void {
     { wch: 14 },
     { wch: 18 },
   ];
+  const guideSheet = XLSX.utils.json_to_sheet(guideRows);
+  guideSheet['!cols'] = [{ wch: 18 }, { wch: 22 }, { wch: 70 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, sheet, 'التأسيس_الأساسي');
+  XLSX.utils.book_append_sheet(wb, guideSheet, 'تعليمات_الأعمدة');
   XLSX.writeFile(wb, 'نموذج_التأسيس_الأساسي_1_8999.xlsx');
 }
 

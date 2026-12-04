@@ -3,16 +3,18 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   serverTimestamp,
   setDoc,
+  updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
   db,
-  handleFirestoreError,
-  OperationType,
+  formatFirestoreUserMessage,
+  normalizeCodeForHash,
 } from './firebase';
 import { idbGet, idbSet } from './indexedDbCache';
 import {
@@ -39,6 +41,123 @@ const IDB_ACCOUNTANTS_PREFIX = 'station_accountants_v1_';
 
 function getSafeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || `id_${Date.now()}`;
+}
+
+async function ensureStationExistsForManagerInFirestore(params: {
+  stationId: string;
+  stationName: string;
+  managerCode?: string;
+}): Promise<void> {
+  const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
+  if (!mgrCode) return;
+  const safeStationId = getSafeId(params.stationId);
+  try {
+    const stRef = doc(db, 'stations', safeStationId);
+    const snap = await getDocFromServer(stRef).catch(() => getDoc(stRef)).catch(() => null);
+    if (snap && snap.exists()) return;
+    await setDoc(stRef, {
+      stationName: (params.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
+      kwhPriceYer: 0,
+      minimumFeeYer: 0,
+      mainGeneratorKwh: 0,
+      licenseCode: mgrCode,
+      licenseStatus: 'active',
+      maxCollectors: 25,
+      maxSubscribers: 10000,
+      ownerUid: 'developer_admin',
+      aiPhotoVerificationEnabled: true,
+      managerCode: mgrCode,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking fallback
+  }
+}
+
+async function syncSubscriberAccountingDocToFirestore(params: {
+  stationId: string;
+  subscriber: Subscriber | TestSubscriberRecord;
+  isTest?: boolean;
+  updateFields: Record<string, unknown>;
+  fullOverrides?: Record<string, unknown>;
+  managerCode?: string;
+  accountantId?: string;
+}): Promise<void> {
+  const safeStationId = getSafeId(params.stationId);
+  const subNum = getSubscriberNumber(params.subscriber);
+  const targetColl = params.isTest ? 'test_subscribers' : 'subscribers';
+  const subRef = doc(db, 'stations', safeStationId, targetColl, params.subscriber.id);
+  const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
+  const nowIso = new Date().toISOString();
+
+  if (params.isTest) {
+    const fullTestPayload: Record<string, unknown> = {
+      id: params.subscriber.id,
+      subscriberNumber: subNum,
+      meterNumber: String(params.subscriber.meterNumber ?? '').trim().slice(0, 40),
+      subscriberName:
+        String(params.subscriber.subscriberName ?? '').trim().slice(0, 120) ||
+        `تجربة ${subNum}`,
+      phone: String(params.subscriber.phone ?? '').trim().slice(0, 25),
+      previousReading: Math.max(0, Number(params.subscriber.previousReading) || 0),
+      currentReading: Math.max(0, Number(params.subscriber.currentReading) || 0),
+      previousDebtYer: Math.max(0, Number(params.subscriber.previousDebtYer) || 0),
+      creditBalanceYer: Math.max(0, Number(params.subscriber.creditBalanceYer) || 0),
+      zoneStreet: String(params.subscriber.zoneStreet ?? '').trim().slice(0, 120) || 'حارة التجربة',
+      sequenceOrder: Math.max(1, Math.round(Number(params.subscriber.sequenceOrder) || 1)),
+      updatedAt: nowIso,
+      ...params.updateFields,
+      ...(params.fullOverrides ?? {}),
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+      ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+    };
+    await setDoc(subRef, fullTestPayload, { merge: true });
+    return;
+  }
+
+  const snap = await getDocFromServer(subRef).catch(() => getDoc(subRef)).catch(() => null);
+  const existingData = snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+  const hasValidExisting = Boolean(
+    existingData && String(existingData.subscriberName ?? '').trim().length >= 2,
+  );
+
+  if (hasValidExisting) {
+    await updateDoc(subRef, {
+      ...params.updateFields,
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+      ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  const prevRd = Math.max(0, Number(params.subscriber.previousReading) || 0);
+  const curRd = Math.max(prevRd, Number(params.subscriber.currentReading) || prevRd);
+  const cleanName =
+    String(params.subscriber.subscriberName ?? '').trim().slice(0, 120) ||
+    `مشترك ${subNum}`;
+  const cleanMeter = String(params.subscriber.meterNumber ?? '').trim().slice(0, 40);
+
+  const fullRealPayload: Record<string, unknown> = {
+    subscriberNumber: subNum,
+    meterNumber: cleanMeter,
+    needsMeterNumberCompletion: Boolean(!cleanMeter),
+    needsMeterReview: Boolean(params.subscriber.needsMeterReview),
+    subscriberName: cleanName.length >= 2 ? cleanName : `مشترك ${subNum}`,
+    phone: String(params.subscriber.phone ?? '').trim().slice(0, 25),
+    previousReading: prevRd,
+    currentReading: curRd,
+    previousDebtYer: Math.max(0, Number(params.subscriber.previousDebtYer) || 0),
+    creditBalanceYer: Math.max(0, Number(params.subscriber.creditBalanceYer) || 0),
+    zoneStreet: String(params.subscriber.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
+    sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(params.subscriber.sequenceOrder) || 1))),
+    ...params.updateFields,
+    ...(params.fullOverrides ?? {}),
+    ...(mgrCode ? { managerCode: mgrCode } : {}),
+    ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+    updatedAt: serverTimestamp(),
+  };
+  await setDoc(subRef, fullRealPayload);
 }
 
 async function sha256Hex(raw: string): Promise<string> {
@@ -203,6 +322,7 @@ export async function recordManualPayment(params: {
   ledgerEntry: LedgerEntry;
   updatedDebtYer: number;
   updatedCreditBalanceYer: number;
+  cloudWarning?: string;
 }> {
   const amount = Math.round(Number(params.amountPaidYer) || 0);
   if (!(amount > 0)) {
@@ -295,20 +415,54 @@ export async function recordManualPayment(params: {
     });
   }
 
-  // Persist to Firestore + Backend
+  const fsSubName =
+    String(params.subscriber.subscriberName ?? '').trim().slice(0, 120) ||
+    `مشترك #${subNumber}`;
+
+  // Persist to Backend API first (never blocked by Firestore permissions)
+  let serverSaved = false;
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    try {
+      const resp = await fetch(`/api/stations/${encodeURIComponent(safeStationId)}/payments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          payment,
+          ledgerEntry,
+          updatedDebtYer: debtAfter,
+          updatedCreditBalanceYer: creditAfter,
+        }),
+      });
+      if (resp.ok) {
+        serverSaved = true;
+      } else if (resp.status === 409) {
+        const d = (await resp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(d.error || 'هذا السند مستخدم من قبل');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('مستخدم من قبل')) {
+        throw err;
+      }
+    }
+  }
+
+  // Persist to Firestore
   const fsPayment: Record<string, unknown> = {
     id: payment.id,
     stationId: safeStationId,
     subscriberId: payment.subscriberId,
     subscriberNumber: payment.subscriberNumber,
     meterNumber: payment.meterNumber,
-    subscriberName: payment.subscriberName,
+    subscriberName: fsSubName,
     amountPaidYer: payment.amountPaidYer,
     method: payment.method,
     transactionRef: payment.transactionRef,
     ...(payment.notes ? { notes: payment.notes } : {}),
     recordedByRole: payment.recordedByRole,
-    recordedByName: payment.recordedByName,
+    recordedByName: payment.recordedByName || 'المحاسب',
     paidAt: payment.paidAt,
     balanceBeforeYer: payment.balanceBeforeYer,
     balanceAfterYer: payment.balanceAfterYer,
@@ -322,7 +476,7 @@ export async function recordManualPayment(params: {
     subscriberId: ledgerEntry.subscriberId,
     subscriberNumber: ledgerEntry.subscriberNumber,
     meterNumber: ledgerEntry.meterNumber,
-    subscriberName: ledgerEntry.subscriberName,
+    subscriberName: fsSubName,
     entryType: ledgerEntry.entryType,
     date: ledgerEntry.date,
     description: ledgerEntry.description,
@@ -333,13 +487,13 @@ export async function recordManualPayment(params: {
     refId: ledgerEntry.refId,
     method: ledgerEntry.method,
     ...(ledgerEntry.transactionRef ? { transactionRef: ledgerEntry.transactionRef } : {}),
-    createdBy: ledgerEntry.createdBy,
+    createdBy: ledgerEntry.createdBy || 'المحاسب',
     createdAt: ledgerEntry.createdAt,
     ...(params.isTest ? { isTest: true } : {}),
   };
 
   if (params.managerCode) {
-    const code = params.managerCode.trim().toUpperCase();
+    const code = normalizeCodeForHash(params.managerCode);
     fsPayment.managerCode = code;
     fsLedger.managerCode = code;
   }
@@ -348,46 +502,41 @@ export async function recordManualPayment(params: {
     fsLedger.accountantId = params.accountantId;
   }
 
+  let cloudWarning: string | undefined;
   try {
-    const targetSubColl = params.isTest ? 'test_subscribers' : 'subscribers';
-    const subUpdate: Record<string, unknown> = {
-      previousDebtYer: debtAfter,
-      creditBalanceYer: creditAfter,
-      updatedAt: params.isTest ? nowIso : serverTimestamp(),
-    };
-    if (params.managerCode) subUpdate.managerCode = params.managerCode.trim().toUpperCase();
-    if (params.accountantId) subUpdate.accountantId = params.accountantId;
-
     await Promise.all([
       setDoc(doc(db, 'stations', safeStationId, 'payments', payment.id), fsPayment),
       setDoc(doc(db, 'stations', safeStationId, 'ledger', ledgerEntry.id), fsLedger),
-      setDoc(doc(db, 'stations', safeStationId, targetSubColl, params.subscriber.id), subUpdate, {
-        merge: true,
+      syncSubscriberAccountingDocToFirestore({
+        stationId: safeStationId,
+        subscriber: params.subscriber,
+        isTest: params.isTest,
+        updateFields: {
+          previousDebtYer: debtAfter,
+          creditBalanceYer: creditAfter,
+        },
+        managerCode: params.managerCode,
+        accountantId: params.accountantId,
       }),
     ]);
 
     payment.syncStatus = 'synced';
     ledgerEntry.syncStatus = 'synced';
-  } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}/payments`);
+    if (!params.isTest) {
+      await saveStationAccountingLocal(safeStationId, {
+        payments: [payment, ...params.existingPayments],
+        ledger: [ledgerEntry, ...params.existingLedger],
+      });
     }
-  }
-
-  if (params.staffToken) {
-    void fetch(`/api/stations/${encodeURIComponent(safeStationId)}/payments`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.staffToken}`,
-      },
-      body: JSON.stringify({
-        payment,
-        ledgerEntry,
-        updatedDebtYer: debtAfter,
-        updatedCreditBalanceYer: creditAfter,
-      }),
-    }).catch(() => {});
+  } catch (err) {
+    console.warn('Firestore payment sync deferred:', err);
+    if (serverSaved) {
+      payment.syncStatus = 'synced';
+      ledgerEntry.syncStatus = 'synced';
+    } else if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      cloudWarning =
+        'تم تسجيل السداد محلياً، ولم تكتمل المزامنة السحابية بعد — يُرجى من مدير المحطة أو الأدمن فتح المحطة لمزامنتها.';
+    }
   }
 
   return {
@@ -395,6 +544,7 @@ export async function recordManualPayment(params: {
     ledgerEntry,
     updatedDebtYer: debtAfter,
     updatedCreditBalanceYer: creditAfter,
+    ...(cloudWarning ? { cloudWarning } : {}),
   };
 }
 
@@ -541,31 +691,8 @@ export async function createReversingPaymentEntry(params: {
     fsLedger.accountantId = params.accountantId;
   }
 
-  try {
-    const targetColl = params.originalPayment.isTest ? 'test_subscribers' : 'subscribers';
-    const subUpdate: Record<string, unknown> = {
-      previousDebtYer: debtAfter,
-      creditBalanceYer: Math.round(creditBal),
-      updatedAt: params.originalPayment.isTest ? nowIso : serverTimestamp(),
-    };
-    if (params.managerCode) subUpdate.managerCode = params.managerCode.trim().toUpperCase();
-    if (params.accountantId) subUpdate.accountantId = params.accountantId;
-
-    await Promise.all([
-      setDoc(doc(db, 'stations', safeStationId, 'payments', reversalId), fsPayment),
-      setDoc(doc(db, 'stations', safeStationId, 'ledger', ledgerId), fsLedger),
-      setDoc(doc(db, 'stations', safeStationId, targetColl, params.subscriber.id), subUpdate, {
-        merge: true,
-      }),
-    ]);
-  } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}/ledger`);
-    }
-  }
-
-  if (params.staffToken) {
-    void fetch(`/api/stations/${encodeURIComponent(safeStationId)}/ledger/reverse`, {
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    await fetch(`/api/stations/${encodeURIComponent(safeStationId)}/ledger/reverse`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -578,6 +705,33 @@ export async function createReversingPaymentEntry(params: {
         updatedCreditBalanceYer: Math.round(creditBal),
       }),
     }).catch(() => {});
+  }
+
+  if (!params.originalPayment.isTest) {
+    await saveStationAccountingLocal(safeStationId, {
+      payments: [reversalPayment, ...params.existingPayments],
+      ledger: [ledgerEntry, ...params.existingLedger],
+    });
+  }
+
+  try {
+    await Promise.all([
+      setDoc(doc(db, 'stations', safeStationId, 'payments', reversalId), fsPayment),
+      setDoc(doc(db, 'stations', safeStationId, 'ledger', ledgerId), fsLedger),
+      syncSubscriberAccountingDocToFirestore({
+        stationId: safeStationId,
+        subscriber: params.subscriber,
+        isTest: Boolean(params.originalPayment.isTest),
+        updateFields: {
+          previousDebtYer: debtAfter,
+          creditBalanceYer: Math.round(creditBal),
+        },
+        managerCode: params.managerCode,
+        accountantId: params.accountantId,
+      }),
+    ]);
+  } catch (err) {
+    console.warn('Firestore reversal sync deferred:', err);
   }
 
   return {
@@ -614,27 +768,8 @@ export async function updateSubscriberMeterOnly(params: {
   const updatedList = withComputedMeterFlags(updatedRaw);
   const target = updatedList.find((s) => s.id === params.subscriber.id)!;
 
-  try {
-    const subUpdate: Record<string, unknown> = {
-      meterNumber: target.meterNumber,
-      needsMeterNumberCompletion: Boolean(target.needsMeterNumberCompletion),
-      needsMeterReview: Boolean(target.needsMeterReview),
-      updatedAt: serverTimestamp(),
-    };
-    if (params.managerCode) subUpdate.managerCode = params.managerCode.trim().toUpperCase();
-    if (params.accountantId) subUpdate.accountantId = params.accountantId;
-
-    await setDoc(doc(db, 'stations', safeStationId, 'subscribers', target.id), subUpdate, {
-      merge: true,
-    });
-  } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.UPDATE, `stations/${safeStationId}/subscribers/${target.id}`);
-    }
-  }
-
-  if (params.staffToken) {
-    void fetch(
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    await fetch(
       `/api/stations/${encodeURIComponent(safeStationId)}/subscribers/${encodeURIComponent(target.id)}/meter`,
       {
         method: 'PATCH',
@@ -645,6 +780,23 @@ export async function updateSubscriberMeterOnly(params: {
         body: JSON.stringify({ meterNumber: cleanMeter }),
       },
     ).catch(() => {});
+  }
+
+  try {
+    await syncSubscriberAccountingDocToFirestore({
+      stationId: safeStationId,
+      subscriber: target,
+      isTest: false,
+      updateFields: {
+        meterNumber: target.meterNumber,
+        needsMeterNumberCompletion: Boolean(target.needsMeterNumberCompletion),
+        needsMeterReview: Boolean(target.needsMeterReview),
+      },
+      managerCode: params.managerCode,
+      accountantId: params.accountantId,
+    });
+  } catch (err) {
+    console.warn('Firestore meter update deferred:', err);
   }
 
   return updatedList;
@@ -735,6 +887,29 @@ export async function createRealSubscriberAsStaff(params: {
   ]);
   const created = updatedList.find((s) => s.id === subId) ?? createdRaw;
 
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    const resp = await fetch(`/api/stations/${encodeURIComponent(safeStationId)}/subscribers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.staffToken}`,
+      },
+      body: JSON.stringify({
+        subscriberNumber: created.subscriberNumber,
+        subscriberName: created.subscriberName,
+        meterNumber: created.meterNumber,
+        phone: created.phone,
+        zoneStreet: created.zoneStreet,
+        previousReading: created.previousReading,
+        previousDebtYer: created.previousDebtYer,
+      }),
+    }).catch(() => null);
+    if (resp && !resp.ok && resp.headers.get('content-type')?.includes('json')) {
+      const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+      if (errData.error) throw new Error(errData.error);
+    }
+  }
+
   try {
     const fsPayload: Record<string, unknown> = {
       subscriberNumber: created.subscriberNumber,
@@ -752,37 +927,14 @@ export async function createRealSubscriberAsStaff(params: {
       updatedAt: serverTimestamp(),
     };
     if (params.managerCode) {
-      fsPayload.managerCode = params.managerCode.trim().toUpperCase();
+      fsPayload.managerCode = normalizeCodeForHash(params.managerCode);
     }
     if (params.accountantId) {
       fsPayload.accountantId = params.accountantId;
     }
-    await setDoc(doc(db, 'stations', safeStationId, 'subscribers', subId), fsPayload, {
-      merge: true,
-    });
+    await setDoc(doc(db, 'stations', safeStationId, 'subscribers', subId), fsPayload);
   } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.CREATE, `stations/${safeStationId}/subscribers/${subId}`);
-    }
-  }
-
-  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
-    void fetch(`/api/stations/${encodeURIComponent(safeStationId)}/subscribers`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.staffToken}`,
-      },
-      body: JSON.stringify({
-        subscriberNumber: created.subscriberNumber,
-        subscriberName: created.subscriberName,
-        meterNumber: created.meterNumber,
-        phone: created.phone,
-        zoneStreet: created.zoneStreet,
-        previousReading: created.previousReading,
-        previousDebtYer: created.previousDebtYer,
-      }),
-    }).catch(() => {});
+    console.warn('Firestore subscriber create deferred:', err);
   }
 
   return { subscriber: created, updatedList };
@@ -1107,6 +1259,11 @@ export async function createOrUpdateAccountantInCloud(params: {
   }
 
   try {
+    await ensureStationExistsForManagerInFirestore({
+      stationId: safeStationId,
+      stationName: params.stationName,
+      managerCode: params.managerCode,
+    });
     const accPayload: Record<string, unknown> = {
       id: profile.id,
       stationId: safeStationId,
@@ -1130,7 +1287,7 @@ export async function createOrUpdateAccountantInCloud(params: {
       updatedAt: nowIso,
     };
     if (params.managerCode) {
-      const code = params.managerCode.trim().toUpperCase();
+      const code = normalizeCodeForHash(params.managerCode);
       accPayload.managerCode = code;
       indexPayload.managerCode = code;
     }
@@ -1145,7 +1302,7 @@ export async function createOrUpdateAccountantInCloud(params: {
     ]);
   } catch (err) {
     if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}/accountants`);
+      throw new Error(formatFirestoreUserMessage(err, 'تعذر حفظ بيانات المحاسب في السحابة.'));
     }
   }
 
@@ -1244,7 +1401,7 @@ export async function toggleAccountantActiveStatus(params: {
     await Promise.all(writes);
   } catch (err) {
     if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.UPDATE, `stations/${safeStationId}/accountants`);
+      throw new Error(formatFirestoreUserMessage(err, 'تعذر تحديث حالة المحاسب.'));
     }
   }
 
@@ -1336,7 +1493,12 @@ export async function issueAccountantActivationCode(params: {
   };
 
   try {
-    const mgrCode = params.managerCode?.trim().toUpperCase();
+    await ensureStationExistsForManagerInFirestore({
+      stationId: safeStationId,
+      stationName: params.stationName,
+      managerCode: params.managerCode,
+    });
+    const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
     const accPayload: Record<string, unknown> = {
       id: accountant.id,
       stationId: safeStationId,
@@ -1408,7 +1570,7 @@ export async function issueAccountantActivationCode(params: {
     await Promise.all(writes);
   } catch (err) {
     if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.WRITE, `codes/${activationCode}`);
+      throw new Error(formatFirestoreUserMessage(err, 'تعذر توليد كود تفعيل المحاسب.'));
     }
   }
 
@@ -1473,22 +1635,12 @@ export async function setAccountantPasswordBySelf(params: {
 
   try {
     await Promise.all([
-      setDoc(
+      updateDoc(
         doc(db, 'stations', safeStationId, 'accountants', params.accountant.id),
         {
-          id: params.accountant.id,
-          stationId: safeStationId,
-          stationName: params.stationName || params.accountant.stationName || '',
-          name: params.accountant.name,
           phone: cleanPhone,
-          active: params.accountant.active,
-          ...(params.accountant.activationCode
-            ? { activationCode: params.accountant.activationCode }
-            : {}),
-          createdAt: params.accountant.createdAt,
           updatedAt: nowIso,
         },
-        { merge: true },
       ),
       setDoc(
         doc(db, 'accountantLogins', phoneHash),
@@ -1507,8 +1659,8 @@ export async function setAccountantPasswordBySelf(params: {
       ),
     ]);
   } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      handleFirestoreError(err, OperationType.WRITE, `accountantLogins/${phoneHash}`);
+    if (!updatedFromServer && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      throw new Error(formatFirestoreUserMessage(err, 'تعذر حفظ بيانات الدخول في السحابة.'));
     }
   }
 

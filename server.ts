@@ -1681,7 +1681,7 @@ async function tryHydrateStaffCodeFromFirestore(
                   tf?.pricePerKwh?.integerValue ??
                   sf.kwhPriceYer?.doubleValue ??
                   sf.kwhPriceYer?.integerValue ??
-                  450,
+                  0,
               ),
             ),
             minimumFeeYer: Math.max(
@@ -1949,7 +1949,11 @@ async function startServer() {
       50,
       Math.min(100000, Number(req.body?.maxSubscribers) || 5000),
     );
-    const kwhPriceYer = Math.max(0, Number(req.body?.kwhPriceYer) || 450);
+    const rawKwhPrice = Number(req.body?.kwhPriceYer);
+    const kwhPriceYer =
+      req.body?.kwhPriceYer !== undefined && Number.isFinite(rawKwhPrice) && rawKwhPrice >= 0
+        ? rawKwhPrice
+        : 0;
 
     const stationId = normalizeId(
       `st_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
@@ -2039,7 +2043,7 @@ async function startServer() {
       store.stations[stationId] = {
         stationId,
         stationName: newStationName,
-        kwhPriceYer: 450,
+        kwhPriceYer: 0,
         minimumFeeYer: 0,
         mainGeneratorKwh: 0,
         licenseStatus: 'active',

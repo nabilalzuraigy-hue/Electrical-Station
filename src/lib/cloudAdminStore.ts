@@ -231,11 +231,16 @@ export async function cloudAdminCreateStation(params: {
   const vault = await loadCloudVault();
   const now = new Date().toISOString();
   const stationId = `st_${Date.now().toString(36)}_${Math.floor(Math.random() * 900 + 100)}`;
+  const parsedKwh = Number(params.kwhPriceYer);
+  const kwhPriceYer =
+    params.kwhPriceYer !== undefined && Number.isFinite(parsedKwh) && parsedKwh >= 0
+      ? parsedKwh
+      : 0;
   const station: StationConfig = {
     stationId,
     stationName: params.stationName.trim(),
-    kwhPriceYer: Number(params.kwhPriceYer ?? 450) || 450,
-    minimumFeeYer: 1000,
+    kwhPriceYer,
+    minimumFeeYer: 0,
     mainGeneratorKwh: 0,
     licenseCode: '',
     licenseStatus: 'active',
@@ -313,8 +318,8 @@ export async function cloudAdminGenerateAccessCode(params: {
     station = {
       stationId,
       stationName: newName,
-      kwhPriceYer: 450,
-      minimumFeeYer: 1000,
+      kwhPriceYer: 0,
+      minimumFeeYer: 0,
       mainGeneratorKwh: 0,
       licenseCode: '',
       licenseStatus: 'active',
@@ -444,8 +449,11 @@ export async function cloudAdminDeleteAccessCode(
 
 function parseValidRealSubNum(raw: unknown): string {
   const digits = String(raw ?? '')
-    .trim()
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/\.0+$/, '')
+    .trim();
   if (!digits) {
     throw new Error('رقم المشترك مطلوب ولا يمكن أن يكون فارغاً.');
   }

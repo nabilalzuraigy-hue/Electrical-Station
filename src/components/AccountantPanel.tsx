@@ -38,6 +38,7 @@ import {
   subscribeTestSubscribersRealtime,
 } from '../lib/testMode';
 import { formatCompactYer, formatYer } from '../lib/formatters';
+import { formatFirestoreUserMessage } from '../lib/firebase';
 import {
   PAYMENT_METHOD_LABELS,
   type AccountantProfile,
@@ -343,14 +344,21 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       }
 
       setPayingSubscriber(null);
-      setFeedback({
-        kind: 'ok',
-        text: `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}.`,
-      });
+      setFeedback(
+        result.cloudWarning
+          ? {
+              kind: 'ok',
+              text: `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}. (${result.cloudWarning})`,
+            }
+          : {
+              kind: 'ok',
+              text: `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}.`,
+            },
+      );
     } catch (err) {
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'تعذر تسجيل السداد.',
+        text: formatFirestoreUserMessage(err, 'تعذر تسجيل السداد.'),
       });
     } finally {
       setSubmittingPayment(false);
@@ -380,7 +388,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     } catch (err) {
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'تعذر تحديث رقم العداد.',
+        text: formatFirestoreUserMessage(err, 'تعذر تحديث رقم العداد.'),
       });
     } finally {
       setSavingMeter(false);
@@ -449,7 +457,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     } catch (err) {
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'تعذر تنفيذ القيد العكسي.',
+        text: formatFirestoreUserMessage(err, 'تعذر تنفيذ القيد العكسي.'),
       });
     } finally {
       setSubmittingReversal(false);
@@ -486,7 +494,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         text: `تم حفظ رقم الهاتف (${updated.phone}) وكلمة المرور بنجاح للدخول في المرات القادمة.`,
       });
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : 'تعذر حفظ كلمة المرور.');
+      setPwError(formatFirestoreUserMessage(err, 'تعذر حفظ كلمة المرور.'));
     } finally {
       setSavingPassword(false);
     }
@@ -676,24 +684,26 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
 
       {feedback && (
         <div
-          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs sm:text-sm font-bold ${
+          className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-xs sm:text-sm font-bold max-w-full overflow-hidden ${
             feedback.kind === 'ok'
               ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
               : 'bg-rose-50 border-rose-300 text-rose-900'
           }`}
         >
-          <span className="flex items-center gap-2">
+          <span className="flex items-start gap-2 min-w-0 flex-1">
             {feedback.kind === 'ok' ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
             ) : (
-              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             )}
-            {feedback.text}
+            <span className="min-w-0 break-words whitespace-normal leading-relaxed">
+              {feedback.text}
+            </span>
           </span>
           <button
             type="button"
             onClick={() => setFeedback(null)}
-            className="text-xs opacity-70 hover:opacity-100 cursor-pointer"
+            className="text-xs opacity-70 hover:opacity-100 cursor-pointer shrink-0 p-0.5"
           >
             <X className="w-4 h-4" />
           </button>
@@ -835,7 +845,9 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         )}
                       </td>
                       <td className="py-3 px-3">
-                        <div className="font-bold text-slate-900">{sub.subscriberName}</div>
+                        <div className="font-bold text-slate-900">
+                          {sub.subscriberName?.trim() || `مشترك #${subNum}`}
+                        </div>
                         <div className="text-xs text-slate-500 font-mono-nums">
                           {sub.phone || '—'}
                         </div>
@@ -919,7 +931,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 {selectedLedgerSubscriber && (
                   <p className="text-xs text-slate-600">
                     مشترك #{getSubscriberNumber(selectedLedgerSubscriber)} ·{' '}
-                    <strong>{selectedLedgerSubscriber.subscriberName}</strong> · عداد:{' '}
+                    <strong>
+                      {selectedLedgerSubscriber.subscriberName?.trim() ||
+                        `مشترك #${getSubscriberNumber(selectedLedgerSubscriber)}`}
+                    </strong>{' '}
+                    · عداد:{' '}
                     <span className="font-mono-nums">
                       {selectedLedgerSubscriber.meterNumber || 'بدون عداد'}
                     </span>{' '}
@@ -943,11 +959,15 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   onChange={(e) => setSelectedLedgerSubId(e.target.value)}
                   className="w-full sm:w-auto sm:max-w-[240px] min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
                 >
-                  {activeSubscribersSource.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      #{getSubscriberNumber(s)} — {s.subscriberName}
-                    </option>
-                  ))}
+                  {activeSubscribersSource.map((s) => {
+                    const num = getSubscriberNumber(s);
+                    const displayName = s.subscriberName?.trim() || `مشترك ${num}`;
+                    return (
+                      <option key={s.id} value={s.id}>
+                        #{num} — {displayName}
+                      </option>
+                    );
+                  })}
                 </select>
 
                 <select
@@ -1063,7 +1083,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-extrabold text-slate-900">
-                        #{p.subscriberNumber} · {p.subscriberName}
+                        #{p.subscriberNumber} · {p.subscriberName?.trim() || `مشترك ${p.subscriberNumber}`}
                       </span>
                       <span
                         className={`font-mono-nums font-extrabold ${
@@ -1134,7 +1154,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
                   مشترك #{getSubscriberNumber(payingSubscriber)} ·{' '}
-                  {payingSubscriber.subscriberName}
+                  {payingSubscriber.subscriberName?.trim() ||
+                    `مشترك #${getSubscriberNumber(payingSubscriber)}`}
                 </p>
               </div>
               <button
