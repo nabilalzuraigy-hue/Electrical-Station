@@ -18,10 +18,19 @@ import {
   saveCollectorPermissionDocToFirestore,
   saveCollectorReadingTextToFirestore,
   saveCollectorReceiptTextToFirestore,
+  saveStationSubscriberToFirestore,
   saveStationTariffSettingsToFirestore,
   syncStaffCachesToFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
+import {
+  countPendingAccountingLocal,
+  loadStationAccountingLocal,
+  mergeLedgerLists,
+  mergePaymentLists,
+  saveStationAccountingLocal,
+  syncPendingAccountantQueue,
+} from './accountant';
 import {
   mergeAlertLists,
   mergeSubscriberRecords,
@@ -64,10 +73,12 @@ import {
   type CollectorProfile,
   type DieselExpenseEntry,
   type ExpenseCategory,
+  type LedgerEntry,
   type ManagerAlert,
   type MeterReading,
   type PaymentReceipt,
   type StationConfig,
+  type StationPaymentRecord,
   type StationTariffSettings,
   type Subscriber,
   type SyncProgress,
@@ -1021,13 +1032,27 @@ function mergeStationConfigSafely(
     ),
     officialModeStartedAt:
       incomingStation.officialModeStartedAt || currentStation.officialModeStartedAt,
-    foundationalExcelUploaded: Boolean(
-      currentStation.foundationalExcelUploaded ||
-        incomingStation.foundationalExcelUploaded,
-    ),
-    foundationalExcelUploadedAt:
-      incomingStation.foundationalExcelUploadedAt ||
-      currentStation.foundationalExcelUploadedAt,
+    ...(() => {
+      const curUp = String(currentStation.foundationalExcelUploadedAt ?? '');
+      const incUp = String(incomingStation.foundationalExcelUploadedAt ?? '');
+      const curClr = String(currentStation.foundationalClearedAt ?? '');
+      const incClr = String(incomingStation.foundationalClearedAt ?? '');
+      const latestUp = curUp >= incUp ? curUp : incUp;
+      const latestClr = curClr >= incClr ? curClr : incClr;
+      const clearedMoreRecently = Boolean(latestClr && latestClr > latestUp);
+      return {
+        foundationalExcelUploaded: clearedMoreRecently
+          ? false
+          : Boolean(
+              currentStation.foundationalExcelUploaded ||
+                incomingStation.foundationalExcelUploaded,
+            ),
+        foundationalExcelUploadedAt: clearedMoreRecently
+          ? undefined
+          : latestUp || undefined,
+        foundationalClearedAt: clearedMoreRecently ? latestClr : undefined,
+      };
+    })(),
     testModeCleared: Boolean(
       currentStation.testModeCleared || incomingStation.testModeCleared,
     ),
@@ -1052,42 +1077,64 @@ export function mergeRealtimeActivityIntoState(
   }
 
   let baseSubscribers = local.subscribers;
-  if (activity.subscribers && activity.subscribers.length > 0) {
-    const subMap = new Map<string, Subscriber>();
-    local.subscribers.forEach((s) => subMap.set(s.id, s));
-    activity.subscribers.forEach((inc) => {
-      const existing = subMap.get(inc.id);
-      const incHasName = Boolean(String(inc.subscriberName ?? '').trim());
-      if (!existing) {
-        if (incHasName) {
-          subMap.set(inc.id, inc);
-        }
-      } else if (existing.syncStatus === 'pending') {
-        subMap.set(inc.id, mergeSubscriberRecords(inc, existing));
-      } else {
-        const incNewer =
-          !existing.updatedAt ||
-          !inc.updatedAt ||
-          String(inc.updatedAt).localeCompare(String(existing.updatedAt)) >= 0;
-        const merged = incNewer
-          ? mergeSubscriberRecords(existing, inc)
-          : mergeSubscriberRecords(inc, existing);
-        subMap.set(
-          inc.id,
-          incNewer && incHasName
-            ? {
-                ...merged,
-                meterNumber: inc.meterNumber,
-                needsMeterNumberCompletion: inc.needsMeterNumberCompletion,
-                needsMeterReview: inc.needsMeterReview,
-                previousDebtYer: inc.previousDebtYer,
-                creditBalanceYer: inc.creditBalanceYer,
-              }
-            : merged,
+  if (activity.subscribers !== undefined) {
+    if (activity.subscribers.length === 0) {
+      const clearedAt = String(nextStation.foundationalClearedAt ?? '');
+      if (nextStation.foundationalExcelUploaded === false && clearedAt) {
+        baseSubscribers = local.subscribers.filter(
+          (s) =>
+            s.syncStatus === 'pending' &&
+            String(s.updatedAt ?? '') > clearedAt,
         );
       }
-    });
-    baseSubscribers = Array.from(subMap.values());
+    } else {
+      const incUploadedAt = String(nextStation.foundationalExcelUploadedAt ?? '');
+      const localUploadedAt = String(local.station.foundationalExcelUploadedAt ?? '');
+      const freshReupload = Boolean(incUploadedAt && incUploadedAt > localUploadedAt);
+
+      const subMap = new Map<string, Subscriber>();
+      if (freshReupload) {
+        local.subscribers
+          .filter((s) => s.syncStatus === 'pending')
+          .forEach((s) => subMap.set(s.id, s));
+      } else {
+        local.subscribers.forEach((s) => subMap.set(s.id, s));
+      }
+
+      activity.subscribers.forEach((inc) => {
+        const existing = subMap.get(inc.id);
+        const incHasName = Boolean(String(inc.subscriberName ?? '').trim());
+        if (!existing) {
+          if (incHasName) {
+            subMap.set(inc.id, inc);
+          }
+        } else if (existing.syncStatus === 'pending') {
+          subMap.set(inc.id, mergeSubscriberRecords(inc, existing));
+        } else {
+          const incNewer =
+            !existing.updatedAt ||
+            !inc.updatedAt ||
+            String(inc.updatedAt).localeCompare(String(existing.updatedAt)) >= 0;
+          const merged = incNewer
+            ? mergeSubscriberRecords(existing, inc)
+            : mergeSubscriberRecords(inc, existing);
+          subMap.set(
+            inc.id,
+            incNewer && incHasName
+              ? {
+                  ...merged,
+                  meterNumber: inc.meterNumber,
+                  needsMeterNumberCompletion: inc.needsMeterNumberCompletion,
+                  needsMeterReview: inc.needsMeterReview,
+                  previousDebtYer: inc.previousDebtYer,
+                  creditBalanceYer: inc.creditBalanceYer,
+                }
+              : merged,
+          );
+        }
+      });
+      baseSubscribers = Array.from(subMap.values());
+    }
   }
 
   const baseState: StationLocalState = {
@@ -1147,9 +1194,28 @@ function mergeLocalPendingWithCloud(
   }
 
   const subMap = new Map<string, Subscriber>();
-  // Guard: never wipe cached subscribers if cloud returned an empty list unexpectedly
+  const cloudClearedAt = String(cloud.station.foundationalClearedAt ?? '');
+  const cloudExplicitlyCleared =
+    cloud.station.foundationalExcelUploaded === false &&
+    Boolean(cloudClearedAt) &&
+    !(
+      local.station.foundationalExcelUploaded &&
+      String(local.station.foundationalExcelUploadedAt ?? '') > cloudClearedAt
+    );
+
+  // Guard: never wipe cached subscribers unexpectedly, EXCEPT when foundational sheet was explicitly deleted
   if (cloud.subscribers.length === 0 && local.subscribers.length > 0) {
-    local.subscribers.forEach((s) => subMap.set(s.id, s));
+    if (cloudExplicitlyCleared) {
+      local.subscribers
+        .filter(
+          (s) =>
+            s.syncStatus === 'pending' &&
+            String(s.updatedAt ?? '') > cloudClearedAt,
+        )
+        .forEach((s) => subMap.set(s.id, s));
+    } else {
+      local.subscribers.forEach((s) => subMap.set(s.id, s));
+    }
   } else {
     cloud.subscribers.forEach((s) => subMap.set(s.id, s));
     local.subscribers.forEach((s) => {
@@ -1275,6 +1341,8 @@ export async function loginUnified(
             alerts?: ManagerAlert[];
             expenses?: DieselExpenseEntry[];
             collectorLocations?: CollectorLocationRecord[];
+            payments?: StationPaymentRecord[];
+            ledger?: LedgerEntry[];
           };
         }
       | {
@@ -1291,6 +1359,8 @@ export async function loginUnified(
             alerts?: ManagerAlert[];
             expenses?: DieselExpenseEntry[];
             collectorLocations?: CollectorLocationRecord[];
+            payments?: StationPaymentRecord[];
+            ledger?: LedgerEntry[];
           };
         }
     >('/api/auth/unified', {
@@ -1311,6 +1381,30 @@ export async function loginUnified(
       const local = await loadStationLocalState(cloudState.station.stationId);
       const merged = mergeLocalPendingWithCloud(local, cloudState);
       await saveStationLocalState(merged);
+      if (
+        (Array.isArray(res.state.payments) && res.state.payments.length > 0) ||
+        (Array.isArray(res.state.ledger) && res.state.ledger.length > 0)
+      ) {
+        const localAcc = await loadStationAccountingLocal(merged.station.stationId);
+        await saveStationAccountingLocal(merged.station.stationId, {
+          payments: mergePaymentLists(
+            (res.state.payments ?? []).map((p) => ({
+              ...p,
+              serverSynced: true,
+              syncStatus: 'synced' as const,
+            })),
+            localAcc.payments,
+          ),
+          ledger: mergeLedgerLists(
+            (res.state.ledger ?? []).map((l) => ({
+              ...l,
+              serverSynced: true,
+              syncStatus: 'synced' as const,
+            })),
+            localAcc.ledger,
+          ),
+        });
+      }
       if (res.kind === 'accountant') {
         return {
           kind: 'accountant',
@@ -1452,6 +1546,8 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         alerts?: ManagerAlert[];
         expenses?: DieselExpenseEntry[];
         collectorLocations?: CollectorLocationRecord[];
+        payments?: StationPaymentRecord[];
+        ledger?: LedgerEntry[];
       };
     }>('/api/auth/code', {
       method: 'POST',
@@ -1490,6 +1586,30 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
     const local = await loadStationLocalState(cloudState.station.stationId);
     const merged = mergeLocalPendingWithCloud(local, cloudState);
     await saveStationLocalState(merged);
+    if (
+      (Array.isArray(res.state.payments) && res.state.payments.length > 0) ||
+      (Array.isArray(res.state.ledger) && res.state.ledger.length > 0)
+    ) {
+      const localAcc = await loadStationAccountingLocal(merged.station.stationId);
+      await saveStationAccountingLocal(merged.station.stationId, {
+        payments: mergePaymentLists(
+          (res.state.payments ?? []).map((p) => ({
+            ...p,
+            serverSynced: true,
+            syncStatus: 'synced' as const,
+          })),
+          localAcc.payments,
+        ),
+        ledger: mergeLedgerLists(
+          (res.state.ledger ?? []).map((l) => ({
+            ...l,
+            serverSynced: true,
+            syncStatus: 'synced' as const,
+          })),
+          localAcc.ledger,
+        ),
+      });
+    }
 
     return {
       token: res.token,
@@ -1641,9 +1761,13 @@ export async function refreshStationState(
       ]);
       const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
       if (freshestLocal) {
+        const allowEmptySubSync =
+          fsSubs.length > 0 ||
+          (stationDoc?.foundationalExcelUploaded === false &&
+            Boolean(stationDoc?.foundationalClearedAt));
         let next = mergeRealtimeActivityIntoState(freshestLocal, {
           ...(stationDoc ? { station: stationDoc } : {}),
-          ...(fsSubs.length > 0 ? { subscribers: fsSubs } : {}),
+          ...(allowEmptySubSync ? { subscribers: fsSubs } : {}),
           ...(activity ?? {}),
         });
         if (tariffDoc) {
@@ -1665,12 +1789,17 @@ export async function refreshStationState(
     ]);
 
     if (staffVault) {
+      const mergedStationCfg = fsStation
+        ? mergeStationConfigSafely(staffVault.station, fsStation)
+        : staffVault.station;
+      const allowEmptySubs =
+        mergedStationCfg.foundationalExcelUploaded === false &&
+        Boolean(mergedStationCfg.foundationalClearedAt);
       let cloudState = mapServerState({
-        station: fsStation
-          ? mergeStationConfigSafely(staffVault.station, fsStation)
-          : staffVault.station,
+        station: mergedStationCfg,
         collectors: staffVault.collectors,
-        subscribers: fsSubs.length > 0 ? fsSubs : staffVault.subscribers,
+        subscribers:
+          fsSubs.length > 0 || allowEmptySubs ? fsSubs : staffVault.subscribers,
         readings: staffVault.readings,
         receipts: staffVault.receipts,
         alerts: staffVault.alerts,
@@ -1691,9 +1820,13 @@ export async function refreshStationState(
 
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     if (freshestLocal) {
+      const allowEmptySubSync =
+        fsSubs.length > 0 ||
+        (fsStation?.foundationalExcelUploaded === false &&
+          Boolean(fsStation?.foundationalClearedAt));
       let mergedLocal = mergeRealtimeActivityIntoState(freshestLocal, {
         ...(fsStation ? { station: fsStation } : {}),
-        ...(fsSubs.length > 0 ? { subscribers: fsSubs } : {}),
+        ...(allowEmptySubSync ? { subscribers: fsSubs } : {}),
         ...(activity ?? {}),
       });
       if (tariffDoc) {
@@ -1716,6 +1849,8 @@ export async function refreshStationState(
         alerts?: ManagerAlert[];
         expenses?: DieselExpenseEntry[];
         collectorLocations?: CollectorLocationRecord[];
+        payments?: StationPaymentRecord[];
+        ledger?: LedgerEntry[];
       }>(`/api/stations/${encodeURIComponent(stationId)}/state`, {}, staffToken),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
@@ -1767,6 +1902,30 @@ export async function refreshStationState(
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     const merged = mergeLocalPendingWithCloud(freshestLocal, cloudState);
     await saveStationLocalState(merged);
+    if (
+      (Array.isArray(res.payments) && res.payments.length > 0) ||
+      (Array.isArray(res.ledger) && res.ledger.length > 0)
+    ) {
+      const localAcc = await loadStationAccountingLocal(stationId);
+      await saveStationAccountingLocal(stationId, {
+        payments: mergePaymentLists(
+          (res.payments ?? []).map((p) => ({
+            ...p,
+            serverSynced: true,
+            syncStatus: 'synced' as const,
+          })),
+          localAcc.payments,
+        ),
+        ledger: mergeLedgerLists(
+          (res.ledger ?? []).map((l) => ({
+            ...l,
+            serverSynced: true,
+            syncStatus: 'synced' as const,
+          })),
+          localAcc.ledger,
+        ),
+      });
+    }
     return merged;
   } catch (err) {
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
@@ -2490,6 +2649,9 @@ export async function syncStationPendingBatches(params: {
   state: StationLocalState;
   staffToken: string;
   role: 'manager' | 'collector' | 'accountant';
+  accountantId?: string;
+  accountantCode?: string;
+  managerCode?: string;
   onProgress?: (progress: SyncProgress) => void;
 }): Promise<{
   updatedState: StationLocalState;
@@ -2561,12 +2723,25 @@ export async function syncStationPendingBatches(params: {
     syncedRdStatus: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
     syncedRcStatus: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
     syncedAlStatus: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
+    subStatusMap?: Map<string, { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }>,
   ) => {
     working = {
       ...working,
-      subscribers: working.subscribers.map((s) =>
-        syncedSubIds.has(s.id) ? { ...s, syncStatus: 'synced' } : s,
-      ),
+      subscribers: working.subscribers.map((s) => {
+        const subSt = subStatusMap?.get(s.id);
+        if (subSt) {
+          return {
+            ...s,
+            syncStatus: subSt.synced ? 'synced' : 'pending',
+            pendingAction: subSt.synced ? undefined : s.pendingAction,
+            ...(subSt.serverSynced !== undefined ? { serverSynced: subSt.serverSynced } : {}),
+            ...(subSt.firestoreSynced !== undefined ? { firestoreSynced: subSt.firestoreSynced } : {}),
+          };
+        }
+        return syncedSubIds.has(s.id)
+          ? { ...s, syncStatus: 'synced', pendingAction: undefined }
+          : s;
+      }),
       readings: working.readings.map((r) => {
         const st = syncedRdStatus.get(r.id);
         if (!st) return r;
@@ -2603,31 +2778,68 @@ export async function syncStationPendingBatches(params: {
 
   for (const batch of subBatches) {
     currentBatch++;
-    let subSynced = false;
+    let serverOk = isCloudOnly;
     if (!isCloudOnly) {
-      try {
-        await apiRequest(
-          `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
-          {
-            method: 'POST',
-            body: JSON.stringify({ subscribers: batch, readings: [], receipts: [] }),
-          },
-          params.staffToken,
-        );
-        subSynced = true;
-      } catch (err) {
-        if (!(err instanceof StaticHostingNoBackendError)) {
-          throw err;
+      const serverPayload = batch.filter(
+        (s) => s.syncStatus === 'pending' && s.serverSynced !== true,
+      );
+      if (serverPayload.length === 0) {
+        serverOk = true;
+      } else {
+        try {
+          await apiRequest(
+            `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ subscribers: serverPayload, readings: [], receipts: [] }),
+            },
+            params.staffToken,
+          );
+          serverOk = true;
+        } catch (err) {
+          if (!(err instanceof StaticHostingNoBackendError)) {
+            serverOk = false;
+          } else {
+            serverOk = true;
+          }
         }
       }
-    } else {
-      subSynced = true;
     }
-    const ids = subSynced ? new Set(batch.map((b) => b.id)) : new Set<string>();
-    if (subSynced) {
-      await commitLocalProgress(ids, new Map(), new Map(), new Map());
-      syncedCount += batch.length;
-    }
+
+    const fsResults = await Promise.all(
+      batch.map((sub) =>
+        sub.firestoreSynced === true
+          ? Promise.resolve(true)
+          : saveStationSubscriberToFirestore({
+              stationId,
+              subscriber: sub,
+              managerCode: params.managerCode || working.station.licenseCode,
+              accountantId: params.accountantId,
+              accountantCode: params.accountantCode,
+            }),
+      ),
+    );
+
+    const subStatusMap = new Map<
+      string,
+      { synced: boolean; serverSynced?: boolean; firestoreSynced?: boolean }
+    >();
+    const syncedSubIds = new Set<string>();
+    batch.forEach((sub, idx) => {
+      const fsOk = Boolean(fsResults[idx]);
+      const overallOk = isCloudOnly ? fsOk : serverOk && fsOk;
+      subStatusMap.set(sub.id, {
+        synced: overallOk,
+        serverSynced: isCloudOnly ? sub.serverSynced : serverOk,
+        firestoreSynced: fsOk,
+      });
+      if (overallOk) {
+        syncedSubIds.add(sub.id);
+        syncedCount++;
+      }
+    });
+
+    await commitLocalProgress(syncedSubIds, new Map(), new Map(), new Map(), subStatusMap);
     completed += batch.length;
     params.onProgress?.({ completed, total: totalItems, currentBatch, totalBatches });
   }
@@ -3078,9 +3290,11 @@ export async function runSilentQueueSync(params: {
   staffToken: string;
   role: 'manager' | 'collector' | 'accountant';
   updatedBy?: string;
+  accountantId?: string;
+  accountantCode?: string;
+  managerCode?: string;
   onStateSynced?: (updatedState: StationLocalState) => void;
 }): Promise<void> {
-  if (params.role === 'accountant') return;
   if (_queueSyncing || getRealtimeSyncActiveLock()) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     scheduleSilentQueueRetry(params);
@@ -3101,21 +3315,43 @@ export async function runSilentQueueSync(params: {
       );
     }
 
-    const pendingCount = countPendingQueueItems(latestLocal);
-    if (pendingCount > 0) {
+    let currentState = latestLocal;
+    const pendingStateCount = countPendingQueueItems(currentState);
+    if (pendingStateCount > 0) {
       const result = await syncStationPendingBatches({
-        state: latestLocal,
+        state: currentState,
         staffToken: params.staffToken,
         role: params.role,
+        accountantId: params.accountantId,
+        accountantCode: params.accountantCode,
+        managerCode: params.managerCode || currentState.station.licenseCode,
       });
-      params.onStateSynced?.(result.updatedState);
+      currentState = result.updatedState;
+      params.onStateSynced?.(currentState);
+    }
 
-      const remaining = countPendingQueueItems(result.updatedState);
-      if (remaining > 0) {
-        scheduleSilentQueueRetry(params);
-      } else {
-        clearSilentSyncRetryTimer();
+    let remainingAccounting = 0;
+    if (params.role === 'accountant' || params.role === 'manager') {
+      const accPendingBefore = await countPendingAccountingLocal(params.stationId);
+      if (accPendingBefore > 0) {
+        const accRes = await syncPendingAccountantQueue({
+          stationId: params.stationId,
+          staffToken: params.staffToken,
+          accountantId: params.accountantId,
+          accountantCode: params.accountantCode,
+          managerCode: params.managerCode || currentState.station.licenseCode,
+          localSubscribers: currentState.subscribers,
+        });
+        remainingAccounting = accRes.remainingCount;
+        if (accRes.syncedCount > 0) {
+          params.onStateSynced?.(currentState);
+        }
       }
+    }
+
+    const totalRemaining = countPendingQueueItems(currentState) + remainingAccounting;
+    if (totalRemaining > 0) {
+      scheduleSilentQueueRetry(params);
     } else {
       clearSilentSyncRetryTimer();
     }
@@ -3131,6 +3367,9 @@ export function scheduleSilentQueueRetry(params: {
   staffToken: string;
   role: 'manager' | 'collector' | 'accountant';
   updatedBy?: string;
+  accountantId?: string;
+  accountantCode?: string;
+  managerCode?: string;
   onStateSynced?: (updatedState: StationLocalState) => void;
 }): void {
   if (_retryTimer) return;

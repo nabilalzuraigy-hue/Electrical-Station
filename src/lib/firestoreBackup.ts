@@ -539,6 +539,9 @@ export async function syncStaffCachesToFirestore(
           ...(typeof station.foundationalExcelUploadedAt === 'string'
             ? { foundationalExcelUploadedAt: station.foundationalExcelUploadedAt }
             : {}),
+          ...(typeof station.foundationalClearedAt === 'string'
+            ? { foundationalClearedAt: station.foundationalClearedAt }
+            : {}),
           ...(typeof station.testModeCleared === 'boolean'
             ? { testModeCleared: station.testModeCleared }
             : {}),
@@ -550,10 +553,16 @@ export async function syncStaffCachesToFirestore(
     }
 
     // Sync subscribers from backup to `stations/{stationId}/subscribers` if missing or partial
+    // (Skip if station foundational sheet was cleared more recently than uploaded)
     try {
       const rawBucket = stationData[stationId] as RawStationBucket | undefined;
       const bucketSubs = Object.values(rawBucket?.subscribers ?? {});
-      if (bucketSubs.length > 0) {
+      const clearedMoreRecently =
+        station.foundationalExcelUploaded === false &&
+        Boolean(station.foundationalClearedAt) &&
+        (!station.foundationalExcelUploadedAt ||
+          station.foundationalClearedAt! >= station.foundationalExcelUploadedAt);
+      if (bucketSubs.length > 0 && !clearedMoreRecently) {
         const existingSubsSnap = await getDocs(
           collection(db, 'stations', safeStationId, 'subscribers'),
         ).catch(() => null);
@@ -1872,6 +1881,91 @@ export async function saveCollectorPermissionDocToFirestore(params: {
   }
 }
 
+export async function saveStationSubscriberToFirestore(params: {
+  stationId: string;
+  subscriber: Subscriber;
+  managerCode?: string;
+  accountantId?: string;
+  accountantCode?: string;
+}): Promise<boolean> {
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+  const subId = sanitizeVaultDocId(params.subscriber.id);
+  const subNum = String(
+    params.subscriber.subscriberNumber || params.subscriber.id.replace(/^sub_/, ''),
+  )
+    .trim()
+    .slice(0, 40);
+  const cleanName =
+    String(params.subscriber.subscriberName ?? '').trim().slice(0, 120) ||
+    `مشترك ${subNum}`;
+  const cleanMeter = String(params.subscriber.meterNumber ?? '').trim().slice(0, 40);
+  const prevRd = Math.max(0, Number(params.subscriber.previousReading) || 0);
+  const curRd = Math.max(prevRd, Number(params.subscriber.currentReading) || prevRd);
+  const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
+  const accCode = params.accountantCode
+    ? normalizeCodeForHash(params.accountantCode)
+    : '';
+
+  const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
+  try {
+    const snap = await getDocFromServer(subRef)
+      .catch(() => getDoc(subRef))
+      .catch(() => null);
+    const existingData =
+      snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+    const hasValidExisting = Boolean(
+      existingData && String(existingData.subscriberName ?? '').trim().length >= 2,
+    );
+
+    if (hasValidExisting && params.subscriber.pendingAction === 'meter') {
+      await updateDoc(subRef, {
+        meterNumber: cleanMeter,
+        needsMeterNumberCompletion: !cleanMeter,
+        needsMeterReview: Boolean(params.subscriber.needsMeterReview),
+        ...(mgrCode ? { managerCode: mgrCode } : {}),
+        ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+        ...(accCode ? { accountantCode: accCode } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    }
+
+    const payload: Record<string, unknown> = {
+      ...(subNum ? { subscriberNumber: subNum } : {}),
+      meterNumber: cleanMeter,
+      needsMeterNumberCompletion: Boolean(
+        params.subscriber.needsMeterNumberCompletion ?? !cleanMeter,
+      ),
+      needsMeterReview: Boolean(params.subscriber.needsMeterReview),
+      ...(typeof params.subscriber.previousReadingDate === 'string' &&
+      params.subscriber.previousReadingDate
+        ? { previousReadingDate: params.subscriber.previousReadingDate.slice(0, 40) }
+        : {}),
+      subscriberName: cleanName.length >= 2 ? cleanName : `مشترك ${subNum}`,
+      phone: String(params.subscriber.phone ?? '').trim().slice(0, 25),
+      previousReading: prevRd,
+      currentReading: curRd,
+      previousDebtYer: Math.max(0, Number(params.subscriber.previousDebtYer) || 0),
+      creditBalanceYer: Math.max(0, Number(params.subscriber.creditBalanceYer) || 0),
+      zoneStreet:
+        String(params.subscriber.zoneStreet ?? '').trim().slice(0, 120) ||
+        'شارع عام',
+      sequenceOrder: Math.max(
+        1,
+        Math.min(100000, Math.round(Number(params.subscriber.sequenceOrder) || 1)),
+      ),
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+      ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+      ...(accCode ? { accountantCode: accCode } : {}),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(subRef, payload, { merge: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function mapSnapshotStationDoc(
   stationId: string,
   x: Record<string, unknown>,
@@ -1905,6 +1999,9 @@ export function mapSnapshotStationDoc(
       : {}),
     ...(typeof x.foundationalExcelUploadedAt === 'string'
       ? { foundationalExcelUploadedAt: x.foundationalExcelUploadedAt }
+      : {}),
+    ...(typeof x.foundationalClearedAt === 'string'
+      ? { foundationalClearedAt: x.foundationalClearedAt }
       : {}),
     ...(typeof x.testModeCleared === 'boolean'
       ? { testModeCleared: x.testModeCleared }
@@ -2225,11 +2322,9 @@ export function subscribeRoleRealtimeSync(
             subscribers.push(mapped);
           }
         });
-        if (subscribers.length > 0) {
-          runGuarded(() => {
-            params.onActivityUpdate?.({ subscribers });
-          });
-        }
+        runGuarded(() => {
+          params.onActivityUpdate?.({ subscribers });
+        });
       },
       () => {},
     ),

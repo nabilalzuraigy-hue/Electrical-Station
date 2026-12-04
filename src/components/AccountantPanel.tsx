@@ -72,6 +72,8 @@ interface AccountantPanelProps {
   staffToken: string;
   accountant: AccountantProfile;
   onUpdateState: (next: StationLocalState) => void;
+  onTriggerSilentSync?: () => void;
+  cloudSyncTick?: number;
   isOnline?: boolean;
 }
 
@@ -80,6 +82,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
   staffToken,
   accountant,
   onUpdateState,
+  onTriggerSilentSync,
+  cloudSyncTick = 0,
   isOnline = true,
 }) => {
   const [activeTab, setActiveTab] = useState<AccountantTab>('subscribers_payments');
@@ -156,10 +160,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     }
   }, [officialStarted, useTestLedger]);
 
-  // Initial load + realtime listeners
+  // Refresh initial accounting data on mount, reconnect, or background sync completion
   useEffect(() => {
     let active = true;
-    void fetchStationAccountingInitial(state.station.stationId).then((res) => {
+    void fetchStationAccountingInitial(state.station.stationId, staffToken).then((res) => {
       if (!active) return;
       setPayments(res.payments);
       setLedgerEntries(res.ledger);
@@ -168,7 +172,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       if (!active) return;
       setTestSubscribers(b.subscribers);
     });
+    return () => {
+      active = false;
+    };
+  }, [state.station.stationId, staffToken, cloudSyncTick, isOnline]);
 
+  // Realtime listeners (always merge preserving pending local mutations)
+  useEffect(() => {
+    let active = true;
     const unsubAcc = subscribeAccountingRealtime({
       stationId: state.station.stationId,
       onPayments: (next) => {
@@ -191,6 +202,18 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       unsubTest();
     };
   }, [state.station.stationId]);
+
+  const isCloudOnly = staffToken.startsWith('cloud_');
+  const pendingQueueCount = useMemo(() => {
+    const subPending = state.subscribers.filter((s) => s.syncStatus === 'pending').length;
+    const payPending = payments.filter(
+      (p) =>
+        p.syncStatus === 'pending' ||
+        (!isCloudOnly && p.serverSynced === false) ||
+        p.firestoreSynced === false,
+    ).length;
+    return subPending + payPending;
+  }, [state.subscribers, payments, isCloudOnly]);
 
   const computedSubscribers = useMemo(
     () => sortSubscribersByRule0(withComputedMeterFlags(state.subscribers)),
@@ -303,6 +326,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         recordedByRole: 'accountant',
         recordedByName: accountant.name,
         accountantId: accountant.id,
+        accountantCode: accountant.activationCode,
+        managerCode: state.station.licenseCode,
         staffToken,
         isTest,
         existingPayments: payments,
@@ -341,20 +366,19 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             : s,
         );
         onUpdateState({ ...state, subscribers: nextSubs });
+        if (result.payment.syncStatus === 'pending' && isOnline) {
+          onTriggerSilentSync?.();
+        }
       }
 
       setPayingSubscriber(null);
-      setFeedback(
-        result.cloudWarning
-          ? {
-              kind: 'ok',
-              text: `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}. (${result.cloudWarning})`,
-            }
-          : {
-              kind: 'ok',
-              text: `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}.`,
-            },
-      );
+      setFeedback({
+        kind: 'ok',
+        text:
+          result.payment.syncStatus === 'pending'
+            ? `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber} محلياً وسيتم ترحيله تلقائياً عند توفر الاتصال.`
+            : `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك رقم ${result.payment.subscriberNumber}.`,
+      });
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -377,13 +401,22 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         newMeterNumber: newMeterDraft,
         allSubscribers: state.subscribers,
         accountantId: accountant.id,
+        accountantCode: accountant.activationCode,
+        managerCode: state.station.licenseCode,
         staffToken,
       });
       onUpdateState({ ...state, subscribers: nextSubs });
+      const updatedTarget = nextSubs.find((s) => s.id === editingMeterSub.id);
+      if (updatedTarget?.syncStatus === 'pending' && isOnline) {
+        onTriggerSilentSync?.();
+      }
       setEditingMeterSub(null);
       setFeedback({
         kind: 'ok',
-        text: `تم تحديث رقم العداد للمشترك رقم ${getSubscriberNumber(editingMeterSub)} مع بقاء المتأخرات كما هي.`,
+        text:
+          updatedTarget?.syncStatus === 'pending'
+            ? `تم تحديث رقم العداد محلياً للمشترك رقم ${getSubscriberNumber(editingMeterSub)} مع بقاء المتأخرات كما هي، وسيتم ترحيله تلقائياً عند توفر الاتصال.`
+            : `تم تحديث رقم العداد للمشترك رقم ${getSubscriberNumber(editingMeterSub)} مع بقاء المتأخرات كما هي.`,
       });
     } catch (err) {
       setFeedback({
@@ -418,6 +451,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         recordedByRole: 'accountant',
         recordedByName: accountant.name,
         accountantId: accountant.id,
+        accountantCode: accountant.activationCode,
+        managerCode: state.station.licenseCode,
         staffToken,
         existingPayments: payments,
         existingLedger: ledgerEntries,
@@ -447,12 +482,18 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             : s,
         );
         onUpdateState({ ...state, subscribers: nextSubs });
+        if (res.reversalPayment.syncStatus === 'pending' && isOnline) {
+          onTriggerSilentSync?.();
+        }
       }
       setReversingPayment(null);
       setReversalReason('');
       setFeedback({
         kind: 'ok',
-        text: `تم إنشاء قيد عكسي للسند ${reversingPayment.id} دون حذف السجل المحاسبي.`,
+        text:
+          res.reversalPayment.syncStatus === 'pending'
+            ? `تم إنشاء القيد العكسي للسند ${reversingPayment.id} محلياً وسيتم ترحيله تلقائياً عند توفر الاتصال.`
+            : `تم إنشاء قيد عكسي للسند ${reversingPayment.id} دون حذف السجل المحاسبي.`,
       });
     } catch (err) {
       setFeedback({
@@ -516,9 +557,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         previousDebtYer: Number(newSubPrevDebt) || 0,
         allSubscribers: state.subscribers,
         accountantId: accountant.id,
+        accountantCode: accountant.activationCode,
+        managerCode: state.station.licenseCode,
         staffToken,
       });
       onUpdateState({ ...state, subscribers: res.updatedList });
+      if (res.subscriber.syncStatus === 'pending' && isOnline) {
+        onTriggerSilentSync?.();
+      }
       setAddSubModalOpen(false);
       setNewSubNumber('');
       setNewSubName('');
@@ -528,7 +574,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       setNewSubPrevDebt('0');
       setFeedback({
         kind: 'ok',
-        text: `تم حفظ المشترك #${res.subscriber.subscriberNumber} «${res.subscriber.subscriberName}» كما هو.`,
+        text:
+          res.subscriber.syncStatus === 'pending'
+            ? `تم حفظ المشترك #${res.subscriber.subscriberNumber} «${res.subscriber.subscriberName}» محلياً وسيتم ترحيله تلقائياً عند توفر الاتصال.`
+            : `تم حفظ المشترك #${res.subscriber.subscriberNumber} «${res.subscriber.subscriberName}» كما هو.`,
       });
     } catch (err) {
       setAddSubError(
@@ -560,6 +609,17 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {pendingQueueCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (isOnline) onTriggerSilentSync?.();
+              }}
+              className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold cursor-pointer"
+            >
+              بانتظار المزامنة ({pendingQueueCount})
+            </button>
+          )}
           <span
             aria-label={isOnline ? 'synced' : 'offline'}
             className={`w-2.5 h-2.5 rounded-full ${

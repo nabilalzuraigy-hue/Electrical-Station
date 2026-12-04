@@ -194,14 +194,32 @@ function StationWorkspace() {
     const access = accessRecordRef.current;
     const st = stationStateRef.current;
     if (!token || !access || !st?.station?.stationId) return;
+    const resolvedAccountantId =
+      accountantProfile?.id ||
+      access.accountantId ||
+      (access.role === 'accountant'
+        ? access.code.startsWith('ACC-')
+          ? `acc_code_${access.code}`
+          : access.code
+        : undefined);
+    const resolvedAccountantCode =
+      accountantProfile?.activationCode ||
+      (access.role === 'accountant' && access.code.startsWith('ACC-')
+        ? access.code
+        : undefined);
+
     void runSilentQueueSync({
       stationId: st.station.stationId,
       staffToken: token,
       role: access.role,
       updatedBy: access.name || access.code,
+      accountantId: resolvedAccountantId,
+      accountantCode: resolvedAccountantCode,
+      managerCode: st.station.licenseCode,
       onStateSynced: (updated) => {
         stationStateRef.current = updated;
         setStationState(updated);
+        setCloudSyncTick((t) => t + 1);
       },
     });
     if (!globalFreeze.appFrozen) {
@@ -210,7 +228,7 @@ function StationWorkspace() {
         staffToken: token,
       });
     }
-  }, [globalFreeze.appFrozen]);
+  }, [globalFreeze.appFrozen, accountantProfile?.id, accountantProfile?.activationCode]);
 
   // Re-run silent queue sync automatically when connection returns or app regains focus
   useEffect(() => {
@@ -273,7 +291,11 @@ function StationWorkspace() {
       accountantId:
         accountantProfile?.id ||
         accessRecord.accountantId ||
-        (accessRecord.role === 'accountant' ? accessRecord.code : undefined),
+        (accessRecord.role === 'accountant'
+          ? accessRecord.code.startsWith('ACC-')
+            ? `acc_code_${accessRecord.code}`
+            : accessRecord.code
+          : undefined),
       onTariffUpdate: (tariff) => {
         setStationState((prev) => {
           if (!prev) return prev;
@@ -447,7 +469,11 @@ function StationWorkspace() {
   const activeAccountant: AccountantProfile | undefined =
     accessRecord?.role === 'accountant' && stationState
       ? accountantProfile ?? {
-          id: accessRecord.accountantId || accessRecord.code,
+          id:
+            accessRecord.accountantId ||
+            (accessRecord.code.startsWith('ACC-')
+              ? `acc_code_${accessRecord.code}`
+              : accessRecord.code),
           stationId: accessRecord.stationId,
           stationName: accessRecord.stationName || stationState.station.stationName,
           name: accessRecord.name,
@@ -641,6 +667,8 @@ function StationWorkspace() {
             staffToken={staffToken}
             accountant={activeAccountant}
             onUpdateState={handleUpdateState}
+            onTriggerSilentSync={triggerSilentQueueSync}
+            cloudSyncTick={cloudSyncTick}
             isOnline={isOnline}
           />
         ) : adminToken ? (

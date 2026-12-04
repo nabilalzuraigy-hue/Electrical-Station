@@ -57,6 +57,7 @@ interface StationRecord {
   officialModeStartedAt?: string;
   foundationalExcelUploaded?: boolean;
   foundationalExcelUploadedAt?: string;
+  foundationalClearedAt?: string;
   testModeCleared?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -990,6 +991,12 @@ function buildStationStatePayload(
   const allLocations = Object.values(bucket.collectorLocations ?? {}).sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt),
   );
+  const allPayments = Object.values(bucket.payments ?? {}).sort((a, b) =>
+    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+  );
+  const allLedger = Object.values(bucket.ledger ?? {}).sort((a, b) =>
+    String(b.date ?? b.createdAt ?? '').localeCompare(String(a.date ?? a.createdAt ?? '')),
+  );
 
   return {
     station,
@@ -1001,6 +1008,8 @@ function buildStationStatePayload(
     alerts: allAlerts,
     expenses: allExpenses,
     collectorLocations: allLocations,
+    payments: allPayments,
+    ledger: allLedger,
   };
 }
 
@@ -4247,8 +4256,23 @@ Return JSON with:
       const subId = normalizeId(sub?.id);
       const existing = findBucketSubscriber(bucket, subId, sub?.meterNumber);
       if (existing) {
+        const incUpdatedAt =
+          typeof sub?.updatedAt === 'string' && sub.updatedAt
+            ? sub.updatedAt
+            : new Date().toISOString();
+        const incIsNewer =
+          !existing.updatedAt || incUpdatedAt >= String(existing.updatedAt);
         const incomingMerged: SubscriberRecord = {
           ...existing,
+          ...(incIsNewer && typeof sub?.meterNumber === 'string'
+            ? { meterNumber: sub.meterNumber.trim().slice(0, 40) }
+            : {}),
+          ...(incIsNewer && typeof sub?.needsMeterNumberCompletion === 'boolean'
+            ? { needsMeterNumberCompletion: sub.needsMeterNumberCompletion }
+            : {}),
+          ...(incIsNewer && typeof sub?.needsMeterReview === 'boolean'
+            ? { needsMeterReview: sub.needsMeterReview }
+            : {}),
           previousReading:
             typeof sub?.previousReading === 'number' && Number.isFinite(sub.previousReading)
               ? Math.max(0, sub.previousReading)
@@ -4261,23 +4285,80 @@ Return JSON with:
             typeof sub?.previousDebtYer === 'number' && Number.isFinite(sub.previousDebtYer)
               ? Math.max(0, sub.previousDebtYer)
               : existing.previousDebtYer,
+          ...(typeof sub?.creditBalanceYer === 'number' && Number.isFinite(sub.creditBalanceYer)
+            ? { creditBalanceYer: Math.max(0, sub.creditBalanceYer) }
+            : {}),
           ...(Array.isArray(sub?.appliedReadingIds)
             ? { appliedReadingIds: sub.appliedReadingIds.map(String) }
             : {}),
           ...(Array.isArray(sub?.appliedReceiptIds)
             ? { appliedReceiptIds: sub.appliedReceiptIds.map(String) }
             : {}),
-          updatedAt:
-            typeof sub?.updatedAt === 'string' && sub.updatedAt
-              ? sub.updatedAt
-              : new Date().toISOString(),
+          updatedAt: incUpdatedAt,
         };
         bucket.subscribers[existing.id] = mergeSubscriberRecordsServer(
           existing,
           incomingMerged,
         );
         syncedCount++;
+      } else if (subId) {
+        const subNumRes = parseServerRealSubscriberNumber(
+          sub?.subscriberNumber ?? subId.replace(/^sub_/, ''),
+        );
+        const cleanName = String(sub?.subscriberName ?? '').replace(/\s+/g, ' ').trim();
+        if (subNumRes.ok && cleanName.length >= 2) {
+          const canonicalId = `sub_${subNumRes.value}`;
+          const cleanMeter = String(sub?.meterNumber ?? '').trim().slice(0, 40);
+          const prevRd = Math.max(0, Number(sub?.previousReading) || 0);
+          const curRd = Math.max(prevRd, Number(sub?.currentReading) || prevRd);
+          const createdSub: SubscriberRecord = {
+            id: canonicalId,
+            subscriberNumber: subNumRes.value,
+            meterNumber: cleanMeter,
+            needsMeterNumberCompletion: !cleanMeter,
+            needsMeterReview: false,
+            subscriberName: cleanName.slice(0, 120),
+            phone: String(sub?.phone ?? '').trim().slice(0, 25),
+            previousReading: prevRd,
+            currentReading: curRd,
+            previousDebtYer: Math.max(0, Number(sub?.previousDebtYer) || 0),
+            creditBalanceYer: Math.max(0, Number(sub?.creditBalanceYer) || 0),
+            zoneStreet: String(sub?.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
+            sequenceOrder: Math.max(
+              1,
+              Math.min(100000, Math.round(Number(sub?.sequenceOrder) || Object.keys(bucket.subscribers).length + 1)),
+            ),
+            ...(Array.isArray(sub?.appliedReadingIds)
+              ? { appliedReadingIds: sub.appliedReadingIds.map(String) }
+              : {}),
+            ...(Array.isArray(sub?.appliedReceiptIds)
+              ? { appliedReceiptIds: sub.appliedReceiptIds.map(String) }
+              : {}),
+            updatedAt:
+              typeof sub?.updatedAt === 'string' && sub.updatedAt
+                ? sub.updatedAt
+                : new Date().toISOString(),
+          };
+          bucket.subscribers[canonicalId] = mergeSubscriberRecordsServer(
+            bucket.subscribers[canonicalId],
+            createdSub,
+          );
+          syncedCount++;
+        }
       }
+    }
+
+    if (subscribers.length > 0) {
+      const meterCounts = new Map<string, number>();
+      Object.values(bucket.subscribers).forEach((s) => {
+        const m = (s.meterNumber || '').trim();
+        if (m) meterCounts.set(m, (meterCounts.get(m) ?? 0) + 1);
+      });
+      Object.values(bucket.subscribers).forEach((s) => {
+        const m = (s.meterNumber || '').trim();
+        s.needsMeterNumberCompletion = !m;
+        s.needsMeterReview = Boolean(m && (meterCounts.get(m) ?? 0) > 1);
+      });
     }
 
     if (readings.length > 0) {
@@ -4948,6 +5029,7 @@ Return JSON with:
     if (ref && !p.isReversal) {
       const dup = Object.values(bucket.payments).some(
         (x) =>
+          x.id !== p.id &&
           !x.isReversal &&
           String(x.transactionRef ?? '').trim().toLowerCase() === ref &&
           String(x.subscriberNumber ?? '').trim().toLowerCase() === String(p.subscriberNumber ?? '').trim().toLowerCase() &&
@@ -5103,6 +5185,11 @@ Return JSON with:
   });
 
   app.post('/api/stations/:stationId/foundational-upload', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'رفع كشف التأسيس متاح لمدير المحطة فقط.' });
+      return;
+    }
     const station = store.stations[req.params.stationId];
     if (!station) {
       res.status(404).json({ error: 'المحطة غير موجودة.' });
@@ -5112,11 +5199,10 @@ Return JSON with:
       res.status(400).json({ error: 'يجب بدء التشغيل الرسمي أولاً.' });
       return;
     }
-    if (station.foundationalExcelUploaded) {
-      res.status(409).json({ error: 'تم رفع الإكسل الأساسي مسبقاً ولا يُسمح بالإعادة.' });
-      return;
-    }
     const bucket = getBucket(req.params.stationId);
+    if (req.body?.replaceExisting === true) {
+      bucket.subscribers = {};
+    }
     const list = Array.isArray(req.body?.subscribers)
       ? (req.body.subscribers as SubscriberRecord[])
       : [];
@@ -5128,10 +5214,33 @@ Return JSON with:
       station.foundationalExcelUploaded = true;
       station.foundationalExcelUploadedAt =
         String(req.body?.foundationalExcelUploadedAt || '') || new Date().toISOString();
+      delete station.foundationalClearedAt;
       station.updatedAt = new Date().toISOString();
     }
     saveStore(store);
-    res.json({ ok: true, count: list.length });
+    res.json({ ok: true, count: list.length, station });
+  });
+
+  app.delete('/api/stations/:stationId/foundational-subscribers', requireStaff, (req, res) => {
+    const session = (req as Request & { session: SessionPayload }).session;
+    if (session.role !== 'manager' && session.role !== 'admin') {
+      res.status(403).json({ error: 'حذف كشف المشتركين التأسيسي متاح لمدير المحطة فقط.' });
+      return;
+    }
+    const station = store.stations[req.params.stationId];
+    if (!station) {
+      res.status(404).json({ error: 'المحطة غير موجودة.' });
+      return;
+    }
+    const bucket = getBucket(req.params.stationId);
+    const nowIso = new Date().toISOString();
+    bucket.subscribers = {};
+    station.foundationalExcelUploaded = false;
+    delete station.foundationalExcelUploadedAt;
+    station.foundationalClearedAt = nowIso;
+    station.updatedAt = nowIso;
+    saveStore(store);
+    res.json({ ok: true, station });
   });
 
   // ============================================================

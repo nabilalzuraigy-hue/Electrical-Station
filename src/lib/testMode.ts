@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDocs,
   onSnapshot,
@@ -1085,23 +1086,70 @@ export async function uploadFoundationalSubscribersToStation(params: {
   if (!params.station.officialModeStarted) {
     throw new Error('يجب مسح بيانات التجربة وتفعيل التشغيل الرسمي أولاً قبل رفع الإكسل الأساسي.');
   }
-  if (params.station.foundationalExcelUploaded) {
-    throw new Error('تم رفع الإكسل الأساسي مسبقاً ولا يُسمح بإعادة رفعه (تصدير فقط).');
-  }
   if (params.subscribers.length === 0) {
     throw new Error('قائمة المشتركين فارغة.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('يلزم اتصال بالإنترنت لرفع الإكسل الأساسي وتثبيته في المحطة.');
   }
 
   const safeStationId = getSafeDocId(params.station.stationId);
   const nowIso = new Date().toISOString();
+  const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
   const syncedSubs: Subscriber[] = params.subscribers.map((s) => ({
     ...s,
     syncStatus: 'synced',
     updatedAt: nowIso,
   }));
 
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('يلزم اتصال بالإنترنت لرفع الإكسل الأساسي وتثبيته في المحطة.');
+  const nextStation: StationConfig = {
+    ...params.station,
+    foundationalExcelUploaded: true,
+    foundationalExcelUploadedAt: nowIso,
+    foundationalClearedAt: undefined,
+    updatedAt: nowIso,
+  };
+
+  // Ensure station document has managerCode & latest flags BEFORE deleting/replacing subscribers
+  await setDoc(
+    doc(db, 'stations', safeStationId),
+    {
+      stationName: (nextStation.stationName || 'المحطة').slice(0, 120),
+      kwhPriceYer: Math.max(0, Number(nextStation.kwhPriceYer) || 0),
+      minimumFeeYer: Math.max(0, Number(nextStation.minimumFeeYer) || 0),
+      mainGeneratorKwh: Math.max(0, Number(nextStation.mainGeneratorKwh) || 0),
+      licenseCode: nextStation.licenseCode || '',
+      licenseStatus: nextStation.licenseStatus || 'active',
+      maxCollectors: Number(nextStation.maxCollectors ?? 25),
+      maxSubscribers: Number(nextStation.maxSubscribers ?? 10000),
+      ownerUid: nextStation.ownerUid || 'developer_admin',
+      officialModeStarted: true,
+      testModeCleared: true,
+      foundationalExcelUploaded: true,
+      foundationalExcelUploadedAt: nowIso,
+      foundationalClearedAt: deleteField(),
+      updatedAt: serverTimestamp(),
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+    },
+    { merge: true },
+  ).catch((err) => {
+    handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
+  });
+
+  // Replace any previously uploaded foundational subscribers in Firestore cleanly
+  const existingSnap = await getDocs(
+    collection(db, 'stations', safeStationId, 'subscribers'),
+  ).catch(() => null);
+  if (existingSnap && !existingSnap.empty) {
+    const newIdSet = new Set(syncedSubs.map((s) => getSafeDocId(s.id)));
+    const staleRefs = existingSnap.docs
+      .filter((d) => !newIdSet.has(d.id))
+      .map((d) => d.ref);
+    const DEL_CHUNK = 40;
+    for (let i = 0; i < staleRefs.length; i += DEL_CHUNK) {
+      const slice = staleRefs.slice(i, i + DEL_CHUNK);
+      await Promise.all(slice.map((ref) => deleteDoc(ref))).catch(() => {});
+    }
   }
 
   const CHUNK_SIZE = 40;
@@ -1126,48 +1174,13 @@ export async function uploadFoundationalSubscribersToStation(params: {
             zoneStreet: sub.zoneStreet,
             sequenceOrder: sub.sequenceOrder,
             updatedAt: serverTimestamp(),
-            ...(params.managerCode
-              ? { managerCode: params.managerCode.trim().toUpperCase() }
-              : {}),
+            ...(mgrCode ? { managerCode: mgrCode } : {}),
           },
           { merge: true },
         ),
       ),
     );
   }
-
-  const nextStation: StationConfig = {
-    ...params.station,
-    foundationalExcelUploaded: true,
-    foundationalExcelUploadedAt: nowIso,
-    updatedAt: nowIso,
-  };
-
-  await setDoc(
-    doc(db, 'stations', safeStationId),
-    {
-      stationName: (nextStation.stationName || 'المحطة').slice(0, 120),
-      kwhPriceYer: Math.max(0, Number(nextStation.kwhPriceYer) || 0),
-      minimumFeeYer: Math.max(0, Number(nextStation.minimumFeeYer) || 0),
-      mainGeneratorKwh: Math.max(0, Number(nextStation.mainGeneratorKwh) || 0),
-      licenseCode: nextStation.licenseCode || '',
-      licenseStatus: nextStation.licenseStatus || 'active',
-      maxCollectors: Number(nextStation.maxCollectors ?? 25),
-      maxSubscribers: Number(nextStation.maxSubscribers ?? 10000),
-      ownerUid: nextStation.ownerUid || 'developer_admin',
-      officialModeStarted: true,
-      testModeCleared: true,
-      foundationalExcelUploaded: true,
-      foundationalExcelUploadedAt: nowIso,
-      updatedAt: serverTimestamp(),
-      ...(params.managerCode
-        ? { managerCode: params.managerCode.trim().toUpperCase() }
-        : {}),
-    },
-    { merge: true },
-  ).catch((err) => {
-    handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
-  });
 
   if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
     const BACKEND_CHUNK = 300;
@@ -1184,6 +1197,7 @@ export async function uploadFoundationalSubscribersToStation(params: {
           },
           body: JSON.stringify({
             subscribers: batch,
+            replaceExisting: i === 0,
             finalize: isLast,
             foundationalExcelUploadedAt: nowIso,
           }),
@@ -1200,5 +1214,102 @@ export async function uploadFoundationalSubscribersToStation(params: {
     station: nextStation,
     subscribers: syncedSubs,
   };
+}
+
+export async function deleteFoundationalSubscribersFromStation(params: {
+  station: StationConfig;
+  managerCode?: string;
+  staffToken?: string;
+}): Promise<StationConfig> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('يلزم اتصال بالإنترنت لحذف كشف المشتركين التأسيسي وتعميمه.');
+  }
+
+  const safeStationId = getSafeDocId(params.station.stationId);
+  const nowIso = new Date().toISOString();
+  const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
+
+  const nextStation: StationConfig = {
+    ...params.station,
+    foundationalExcelUploaded: false,
+    foundationalExcelUploadedAt: undefined,
+    foundationalClearedAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  // Write cleared metadata + managerCode FIRST so Firestore delete rule succeeds
+  await setDoc(
+    doc(db, 'stations', safeStationId),
+    {
+      stationName: (nextStation.stationName || 'المحطة').slice(0, 120),
+      kwhPriceYer: Math.max(0, Number(nextStation.kwhPriceYer) || 0),
+      minimumFeeYer: Math.max(0, Number(nextStation.minimumFeeYer) || 0),
+      mainGeneratorKwh: Math.max(0, Number(nextStation.mainGeneratorKwh) || 0),
+      licenseCode: nextStation.licenseCode || '',
+      licenseStatus: nextStation.licenseStatus || 'active',
+      maxCollectors: Number(nextStation.maxCollectors ?? 25),
+      maxSubscribers: Number(nextStation.maxSubscribers ?? 10000),
+      ownerUid: nextStation.ownerUid || 'developer_admin',
+      officialModeStarted: Boolean(nextStation.officialModeStarted),
+      testModeCleared: Boolean(nextStation.testModeCleared),
+      foundationalExcelUploaded: false,
+      foundationalExcelUploadedAt: deleteField(),
+      foundationalClearedAt: nowIso,
+      updatedAt: serverTimestamp(),
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+    },
+    { merge: true },
+  ).catch((err) => {
+    handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
+  });
+
+  // Delete all real subscribers in Firestore `stations/{id}/subscribers`
+  const subSnap = await getDocs(
+    collection(db, 'stations', safeStationId, 'subscribers'),
+  ).catch(() => null);
+  if (subSnap && !subSnap.empty) {
+    const DEL_CHUNK = 40;
+    for (let i = 0; i < subSnap.docs.length; i += DEL_CHUNK) {
+      const slice = subSnap.docs.slice(i, i + DEL_CHUNK);
+      await Promise.all(slice.map((d) => deleteDoc(d.ref)));
+    }
+  }
+
+  // Delete from backend Express server if active
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    const resp = await fetch(
+      `/api/stations/${encodeURIComponent(safeStationId)}/foundational-subscribers`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+      },
+    ).catch(() => null);
+    if (resp && resp.headers.get('content-type')?.includes('application/json') && !resp.ok) {
+      const data = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || 'تعذر حذف كشف المشتركين من الخادم.');
+    }
+  }
+
+  // Also update IndexedDB station state immediately if cached
+  try {
+    const cached = await idbGet<{
+      station: StationConfig;
+      subscribers: Subscriber[];
+      [key: string]: unknown;
+    }>(`station_state_v3_${safeStationId}`);
+    if (cached && cached.station) {
+      await idbSet(`station_state_v3_${safeStationId}`, {
+        ...cached,
+        station: nextStation,
+        subscribers: [],
+      });
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  return nextStation;
 }
 

@@ -29,6 +29,7 @@ import {
 import {
   activateOfficialProductionMode,
   clearAllTestModeData,
+  deleteFoundationalSubscribersFromStation,
   downloadFoundationalExcelTemplate,
   exportStationSubscribersExcelOnly,
   loadLocalTestModeBundle,
@@ -491,6 +492,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
 
   const [busy, setBusy] = useState(false);
   const [confirmClearTest, setConfirmClearTest] = useState(false);
+  const [confirmDeleteFoundational, setConfirmDeleteFoundational] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [excelStats, setExcelStats] = useState<string | null>(null);
@@ -660,9 +662,35 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
       setExcelStats(
         `تم رفع ${uploaded.subscribers.length} مشترك بنجاح (${parsed.missingMeterCount} بدون عداد، ${parsed.duplicateMeterCount} عداد مكرر للمراجعة).`,
       );
-      setSuccessMsg('تم تثبيت الإكسل الأساسي بنجاح وتحول القسم إلى وضع التصدير فقط.');
+      setConfirmDeleteFoundational(false);
+      setSuccessMsg('تم رفع واعتماد كشف المشتركين التأسيسي بنجاح وتحديث بيانات المحطة.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر استيراد ملف الإكسل الأساسي.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteFoundational = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setExcelStats(null);
+    setBusy(true);
+    try {
+      const nextStation = await deleteFoundationalSubscribersFromStation({
+        station: state.station,
+        managerCode,
+        staffToken,
+      });
+      onUpdateState({
+        ...state,
+        station: nextStation,
+        subscribers: [],
+      });
+      setConfirmDeleteFoundational(false);
+      setSuccessMsg('تم حذف كشف المشتركين التأسيسي بنجاح. يمكنك الآن تعديل الملف وإعادة رفعه في أي وقت.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر حذف كشف المشتركين التأسيسي.');
     } finally {
       setBusy(false);
     }
@@ -907,7 +935,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
         </div>
       )}
 
-      {/* Foundational Excel Section (Unlocked after Official Mode starts, Export-only after upload) */}
+      {/* Foundational Excel Section (Repeatable Upload & Delete after Official Mode starts) */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <h3 className="text-sm sm:text-base font-extrabold text-slate-900 flex items-center gap-2">
@@ -919,13 +947,13 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
               <Lock className="w-3.5 h-3.5 text-amber-600" />
               مقفل حالياً حتى تنتهي من التجربة وتضغط &quot;بدء التشغيل الرسمي&quot;.
             </p>
-          ) : foundationalUploaded ? (
+          ) : foundationalUploaded || state.subscribers.length > 0 ? (
             <p className="text-xs text-emerald-700 font-bold">
-              تم تثبيت كشف التأسيس الأساسي بنجاح (الإعادة مقفلة — تصدير فقط).
+              تم رفع كشف المشتركين التأسيسي ({state.subscribers.length} مشترك) — يمكنك حذفه أو استبداله وإعادة رفعه متى شئت.
             </p>
           ) : (
             <p className="text-xs text-slate-600">
-              يرفع لمرة واحدة فقط بعد التشغيل الرسمي. يرفض أرقام التجربة (9001–9020) أو أي تكرار في رقم المشترك، ويقبل أي ترتيب للصفوف.
+              يرفض أرقام التجربة (9001–9020) أو أي تكرار في رقم المشترك، ويقبل أي ترتيب للصفوف مع إمكانية الحذف وإعادة الرفع في أي وقت.
             </p>
           )}
           {excelStats && (
@@ -934,18 +962,16 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!foundationalUploaded && (
-            <button
-              type="button"
-              onClick={() => downloadFoundationalExcelTemplate()}
-              className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              تنزيل نموذج التأسيس
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => downloadFoundationalExcelTemplate()}
+            className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            تنزيل نموذج التأسيس
+          </button>
 
-          {officialStarted && !foundationalUploaded && (
+          {officialStarted && (
             <label
               className={`px-4 py-2 text-xs font-extrabold rounded-lg inline-flex items-center gap-1.5 text-white ${
                 busy
@@ -954,7 +980,11 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
               }`}
             >
               <Upload className="w-3.5 h-3.5" />
-              {busy ? 'جاري الرفع والتثبيت...' : 'رفع كشف التأسيس Excel (مرة واحدة)'}
+              {busy
+                ? 'جاري الرفع والاعتماد...'
+                : foundationalUploaded || state.subscribers.length > 0
+                  ? 'إعادة رفع كشف التأسيس Excel'
+                  : 'رفع كشف التأسيس Excel'}
               <input
                 type="file"
                 accept=".xlsx,.xls,.csv"
@@ -963,6 +993,40 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
                 className="hidden"
               />
             </label>
+          )}
+
+          {officialStarted && (foundationalUploaded || state.subscribers.length > 0) && (
+            !confirmDeleteFoundational ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmDeleteFoundational(true)}
+                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                حذف كشف التأسيس ({state.subscribers.length})
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 bg-rose-50 border border-rose-300 rounded-lg px-2 py-1">
+                <span className="text-[11px] font-bold text-rose-900">تأكيد الحذف؟</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDeleteFoundational()}
+                  className="px-2.5 py-1 bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold rounded cursor-pointer"
+                >
+                  نعم، احذف
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmDeleteFoundational(false)}
+                  className="px-2 py-1 text-xs font-bold text-slate-600 cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            )
           )}
 
           {(foundationalUploaded || state.subscribers.length > 0) && (

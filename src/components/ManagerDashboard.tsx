@@ -36,6 +36,10 @@ import {
   subscribeMeterMatchesRealtime,
 } from '../lib/silentMatchQueue';
 import { isTestSubscriberNumber } from '../lib/testMode';
+import {
+  fetchStationAccountingInitial,
+  subscribeAccountingRealtime,
+} from '../lib/accountant';
 import { CollectorTrackingMap } from './CollectorTrackingMap';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import {
@@ -51,6 +55,7 @@ import {
   type LowerReadingReason,
   type ManagerAlert,
   type MeterMatchRecord,
+  type StationPaymentRecord,
 } from '../types/station';
 
 const LOWER_REASON_AR: Record<LowerReadingReason, string> = {
@@ -141,6 +146,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [meterMatches, setMeterMatches] = useState<MeterMatchRecord[]>([]);
   const [matchFilter, setMatchFilter] = useState<'all' | 'mismatches'>('all');
   const [reviewingMatchId, setReviewingMatchId] = useState<string | null>(null);
+  const [stationPayments, setStationPayments] = useState<StationPaymentRecord[]>([]);
 
   const [stationName, setStationName] = useState(state.station.stationName);
   const [kwhPrice, setKwhPrice] = useState(String(state.station.kwhPriceYer));
@@ -201,6 +207,24 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     };
   }, [state.station.stationId, isOnline, staffToken]);
 
+  useEffect(() => {
+    let active = true;
+    void fetchStationAccountingInitial(state.station.stationId, staffToken).then((res) => {
+      if (active) setStationPayments(res.payments);
+    });
+    const unsubAcc = subscribeAccountingRealtime({
+      stationId: state.station.stationId,
+      onPayments: (next) => {
+        if (active) setStationPayments(next);
+      },
+      onLedger: () => {},
+    });
+    return () => {
+      active = false;
+      unsubAcc();
+    };
+  }, [state.station.stationId, isOnline, staffToken, state.station.updatedAt]);
+
   const officialSubscribers = useMemo(
     () =>
       state.subscribers.filter((s) => {
@@ -234,10 +258,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       ? (powerLossKwh / mainGen) * 100
       : null;
 
-    const totalCollectedCash = state.receipts.reduce(
+    const collectorCollectedCash = state.receipts.reduce(
       (sum, rc) => sum + rc.amountPaidYer,
       0,
     );
+    const accountantCollectedCash = stationPayments
+      .filter((p) => !p.isTest && p.recordedByRole !== 'collector')
+      .reduce((sum, p) => sum + (Number(p.amountPaidYer) || 0), 0);
+    const totalCollectedCash = collectorCollectedCash + accountantCollectedCash;
+
     const totalUnpaidDebts = state.subscribers.reduce(
       (sum, s) => sum + s.previousDebtYer,
       0,
@@ -259,7 +288,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       totalUnpaidDebts,
       pendingSyncCount,
     };
-  }, [state]);
+  }, [state, officialSubscribers.length, stationPayments]);
 
   const zones = useMemo(() => {
     const set = new Set<string>();

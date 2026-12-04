@@ -98,6 +98,7 @@
         "officialModeStartedAt": { "type": "string", "maxLength": 60 },
         "foundationalExcelUploaded": { "type": "boolean" },
         "foundationalExcelUploadedAt": { "type": "string", "maxLength": 60 },
+        "foundationalClearedAt": { "type": "string", "maxLength": 60 },
         "testModeCleared": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -161,6 +162,7 @@
         "assignedCollectorId": { "type": "string", "maxLength": 128 },
         "managerCode": { "type": "string", "maxLength": 40 },
         "accountantId": { "type": "string", "maxLength": 128 },
+        "accountantCode": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["meterNumber", "subscriberName", "phone", "previousReading", "currentReading", "previousDebtYer", "zoneStreet", "sequenceOrder", "updatedAt"]
@@ -335,6 +337,7 @@
         "reversedPaymentId": { "type": "string", "maxLength": 128 },
         "isTest": { "type": "boolean" },
         "accountantId": { "type": "string", "maxLength": 128 },
+        "accountantCode": { "type": "string", "maxLength": 40 },
         "managerCode": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "maxLength": 60 }
       },
@@ -365,6 +368,7 @@
         "createdAt": { "type": "string", "maxLength": 60 },
         "isTest": { "type": "boolean" },
         "accountantId": { "type": "string", "maxLength": 128 },
+        "accountantCode": { "type": "string", "maxLength": 40 },
         "managerCode": { "type": "string", "maxLength": 40 }
       },
       "required": ["id", "stationId", "subscriberId", "subscriberNumber", "meterNumber", "subscriberName", "entryType", "date", "description", "debitYer", "creditYer", "balanceAfterYer", "createdBy", "createdAt"]
@@ -389,6 +393,8 @@
         "needsMeterReview": { "type": "boolean" },
         "lastBillYer": { "type": "number" },
         "managerCode": { "type": "string", "maxLength": 40 },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "accountantCode": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 60 }
       },
       "required": ["id", "subscriberNumber", "meterNumber", "subscriberName", "previousReading", "currentReading", "previousDebtYer", "zoneStreet", "sequenceOrder", "updatedAt"]

@@ -156,6 +156,7 @@ export interface StationConfig {
   officialModeStartedAt?: string;
   foundationalExcelUploaded?: boolean;
   foundationalExcelUploadedAt?: string;
+  foundationalClearedAt?: string;
   testModeCleared?: boolean;
   subscriberCount?: number;
   readingCount?: number;
@@ -280,7 +281,10 @@ export interface Subscriber {
   importedLocally?: boolean;
   appliedReadingIds?: string[];
   appliedReceiptIds?: string[];
+  pendingAction?: 'create' | 'meter' | 'balance';
   syncStatus: SyncStatus;
+  serverSynced?: boolean;
+  firestoreSynced?: boolean;
   updatedAt: string;
 }
 
@@ -394,6 +398,7 @@ export interface StationPaymentRecord {
   transactionRef: string;
   notes?: string;
   collectorCode?: string;
+  accountantCode?: string;
   recordedByRole: 'accountant' | 'collector' | 'manager';
   recordedByName: string;
   paidAt: string;
@@ -404,6 +409,8 @@ export interface StationPaymentRecord {
   reversedPaymentId?: string;
   isTest?: boolean;
   syncStatus: SyncStatus;
+  serverSynced?: boolean;
+  firestoreSynced?: boolean;
 }
 
 export interface LedgerEntry {
@@ -423,10 +430,13 @@ export interface LedgerEntry {
   refId?: string;
   method?: PaymentMethod;
   transactionRef?: string;
+  accountantCode?: string;
   createdBy: string;
   createdAt: string;
   isTest?: boolean;
   syncStatus: SyncStatus;
+  serverSynced?: boolean;
+  firestoreSynced?: boolean;
 }
 
 export interface TestSubscriberRecord {
