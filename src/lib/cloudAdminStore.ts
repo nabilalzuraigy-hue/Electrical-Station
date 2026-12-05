@@ -5,10 +5,13 @@ import {
 } from './firebase';
 import {
   deleteAccessCodeFromFirestore,
+  deleteStationSubscriberFromFirestore,
   loadAdminStoreFromFirestore,
   mergeCloudActivityIntoAdminBackup,
   saveAccessCodeToFirestore,
   saveAdminStoreToFirestore,
+  saveStationSubscriberToFirestore,
+  syncStationSubscribersBatchToFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
 import {
@@ -509,6 +512,28 @@ export async function cloudAdminUploadSubscribersChunked(params: {
   }
 
   vault.stationData[params.stationId] = bucket;
+  const stationRec = vault.stations[params.stationId];
+  const mgrCode = Object.values(vault.codes).find(
+    (c) => c.stationId === params.stationId && c.role === 'manager' && c.active,
+  )?.code;
+  const uploadedSubs = Object.values(bucket.subscribers);
+  if (stationRec && uploadedSubs.length > 0) {
+    vault.stations[params.stationId] = {
+      ...stationRec,
+      officialModeStarted: true,
+      testModeCleared: true,
+      foundationalExcelUploaded: true,
+      foundationalExcelUploadedAt: now,
+      foundationalClearedAt: undefined,
+      updatedAt: now,
+    };
+  }
+  await syncStationSubscribersBatchToFirestore({
+    stationId: params.stationId,
+    subscribers: uploadedSubs,
+    replaceAll: Boolean(params.replaceAll),
+    managerCode: mgrCode,
+  }).catch(() => false);
   await saveCloudVault(vault);
   params.onProgress?.(total, total);
   return { totalSubscribers: Object.keys(bucket.subscribers).length };
@@ -517,7 +542,7 @@ export async function cloudAdminUploadSubscribersChunked(params: {
 export async function cloudAdminFetchStationSubscribers(
   stationId: string,
 ): Promise<Subscriber[]> {
-  const vault = await loadCloudVault();
+  const vault = await loadCloudVault(true);
   const bucket = vault.stationData[stationId] ?? emptyBucket();
   return Object.values(bucket.subscribers).map((s) => ({
     ...s,
@@ -579,6 +604,14 @@ export async function cloudAdminCreateManualSubscriber(params: {
   };
   bucket.subscribers[id] = subscriber;
   vault.stationData[params.stationId] = bucket;
+  const mgrCode = Object.values(vault.codes).find(
+    (c) => c.stationId === params.stationId && c.role === 'manager' && c.active,
+  )?.code;
+  await saveStationSubscriberToFirestore({
+    stationId: params.stationId,
+    subscriber,
+    managerCode: mgrCode,
+  }).catch(() => false);
   await saveCloudVault(vault);
   return {
     subscriber,
@@ -590,16 +623,32 @@ export async function cloudAdminDeleteSubscriber(
   stationId: string,
   subscriberId: string,
 ): Promise<{ deleted: boolean; totalSubscribers: number }> {
-  const vault = await loadCloudVault();
+  const vault = await loadCloudVault(true);
   const bucket = vault.stationData[stationId];
   if (!bucket || !bucket.subscribers[subscriberId]) {
     throw new Error('المشترك غير موجود.');
   }
   delete bucket.subscribers[subscriberId];
+  const remaining = Object.keys(bucket.subscribers).length;
+  if (remaining === 0 && vault.stations[stationId]) {
+    const nowIso = new Date().toISOString();
+    vault.stations[stationId] = {
+      ...vault.stations[stationId],
+      foundationalExcelUploaded: false,
+      foundationalExcelUploadedAt: undefined,
+      foundationalClearedAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }
+  await deleteStationSubscriberFromFirestore({
+    stationId,
+    subscriberId,
+    totalRemaining: remaining,
+  }).catch(() => false);
   await saveCloudVault(vault);
   return {
     deleted: true,
-    totalSubscribers: Object.keys(bucket.subscribers).length,
+    totalSubscribers: remaining,
   };
 }
 

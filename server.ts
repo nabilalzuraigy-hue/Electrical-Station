@@ -2456,6 +2456,13 @@ async function startServer() {
         return;
       }
       delete bucket.subscribers[subId];
+      if (Object.keys(bucket.subscribers).length === 0) {
+        const nowIso = new Date().toISOString();
+        station.foundationalExcelUploaded = false;
+        delete station.foundationalExcelUploadedAt;
+        station.foundationalClearedAt = nowIso;
+        station.updatedAt = nowIso;
+      }
       saveStore(store);
       res.json({
         deleted: true,

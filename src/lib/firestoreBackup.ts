@@ -2,6 +2,7 @@ import {
   Timestamp,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -23,7 +24,10 @@ import {
   normalizeCodeForHash,
   OperationType,
 } from './firebase';
-import { reconcileSubscribersWithActivity } from './reconcileStation';
+import {
+  mergeSubscriberRecords,
+  reconcileSubscribersWithActivity,
+} from './reconcileStation';
 import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
@@ -496,7 +500,14 @@ export async function syncStaffCachesToFirestore(
           ? Math.max(0, Number(tariffData.mainGeneratorKwh))
           : Math.max(0, Number(station.mainGeneratorKwh ?? 0));
 
+      let fsClearedAt = '';
+      let fsUploadedAt = '';
+      let fsClearedFlag: boolean | null = null;
       if (stSnap && stSnap.exists()) {
+        const fsData = stSnap.data() as Record<string, unknown>;
+        fsClearedAt = typeof fsData.foundationalClearedAt === 'string' ? fsData.foundationalClearedAt : '';
+        fsUploadedAt = typeof fsData.foundationalExcelUploadedAt === 'string' ? fsData.foundationalExcelUploadedAt : '';
+        fsClearedFlag = typeof fsData.foundationalExcelUploaded === 'boolean' ? fsData.foundationalExcelUploaded : null;
         const updatePatch: Record<string, unknown> = {
           stationName: (station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
           kwhPriceYer: effectiveKwhPrice,
@@ -553,16 +564,50 @@ export async function syncStaffCachesToFirestore(
     }
 
     // Sync subscribers from backup to `stations/{stationId}/subscribers` if missing or partial
-    // (Skip if station foundational sheet was cleared more recently than uploaded)
+    // (Skip if station foundational sheet was cleared more recently than uploaded, either locally or in Firestore)
     try {
+      const liveStSnap = await getDocFromServer(stRef)
+        .catch(() => getDoc(stRef))
+        .catch(() => null);
+      const liveData =
+        liveStSnap && liveStSnap.exists()
+          ? (liveStSnap.data() as Record<string, unknown>)
+          : null;
+      const liveClearedAt =
+        typeof liveData?.foundationalClearedAt === 'string'
+          ? liveData.foundationalClearedAt
+          : '';
+      const liveUploadedAt =
+        typeof liveData?.foundationalExcelUploadedAt === 'string'
+          ? liveData.foundationalExcelUploadedAt
+          : '';
+      const latestUploadedAt = [
+        String(station.foundationalExcelUploadedAt ?? ''),
+        liveUploadedAt,
+      ]
+        .filter(Boolean)
+        .sort()
+        .pop() ?? '';
+      const latestClearedAt = [
+        String(station.foundationalClearedAt ?? ''),
+        liveClearedAt,
+      ]
+        .filter(Boolean)
+        .sort()
+        .pop() ?? '';
+      const clearedMoreRecently =
+        Boolean(latestClearedAt) &&
+        (!latestUploadedAt || latestClearedAt >= latestUploadedAt) &&
+        (liveData?.foundationalExcelUploaded === false ||
+          station.foundationalExcelUploaded === false);
+      const managerUploadedNewerInFirestore =
+        Boolean(liveUploadedAt) &&
+        (!station.foundationalExcelUploadedAt ||
+          liveUploadedAt > station.foundationalExcelUploadedAt);
+
       const rawBucket = stationData[stationId] as RawStationBucket | undefined;
       const bucketSubs = Object.values(rawBucket?.subscribers ?? {});
-      const clearedMoreRecently =
-        station.foundationalExcelUploaded === false &&
-        Boolean(station.foundationalClearedAt) &&
-        (!station.foundationalExcelUploadedAt ||
-          station.foundationalClearedAt! >= station.foundationalExcelUploadedAt);
-      if (bucketSubs.length > 0 && !clearedMoreRecently) {
+      if (bucketSubs.length > 0 && !clearedMoreRecently && !managerUploadedNewerInFirestore) {
         const existingSubsSnap = await getDocs(
           collection(db, 'stations', safeStationId, 'subscribers'),
         ).catch(() => null);
@@ -1491,12 +1536,73 @@ export async function mergeCloudActivityIntoAdminBackup(
   const stationIds = Object.keys(backup.stations ?? {});
   if (stationIds.length === 0) return backup;
 
+  const nextStations: Record<string, StationConfig> = { ...(backup.stations ?? {}) };
   const nextStationData: Record<string, unknown> = { ...(backup.stationData ?? {}) };
 
   await Promise.all(
     stationIds.map(async (stationId) => {
       try {
-        const activity = await loadStationCloudActivityFromFirestore(stationId);
+        const safeId = sanitizeVaultDocId(stationId);
+        const [activity, fsStation, fsSubsSnap] = await Promise.all([
+          loadStationCloudActivityFromFirestore(stationId),
+          loadStationDocFromFirestore(stationId).catch(() => null),
+          getDocsFromServer(collection(db, 'stations', safeId, 'subscribers'))
+            .catch((err) =>
+              isOfflineFirestoreError(err)
+                ? getDocs(collection(db, 'stations', safeId, 'subscribers'))
+                : null,
+            )
+            .catch(() => null),
+        ]);
+        const fsSubscribers: Subscriber[] | null = fsSubsSnap
+          ? (() => {
+              const arr: Subscriber[] = [];
+              fsSubsSnap.forEach((d) => {
+                const mapped = mapSnapshotSubscriberDoc(
+                  d.id,
+                  d.data() as Record<string, unknown>,
+                );
+                if (mapped.subscriberName.trim()) {
+                  arr.push(mapped);
+                }
+              });
+              return arr;
+            })()
+          : null;
+
+        const curStation = nextStations[stationId];
+        const curUp = String(curStation?.foundationalExcelUploadedAt ?? '');
+        const fsUp = String(fsStation?.foundationalExcelUploadedAt ?? '');
+        const curClr = String(curStation?.foundationalClearedAt ?? '');
+        const fsClr = String(fsStation?.foundationalClearedAt ?? '');
+        const latestUp = curUp >= fsUp ? curUp : fsUp;
+        const latestClr = curClr >= fsClr ? curClr : fsClr;
+        const clearedMoreRecently = Boolean(latestClr && latestClr >= latestUp);
+
+        if (curStation && fsStation) {
+          nextStations[stationId] = {
+            ...curStation,
+            officialModeStarted: Boolean(
+              curStation.officialModeStarted || fsStation.officialModeStarted,
+            ),
+            officialModeStartedAt:
+              fsStation.officialModeStartedAt || curStation.officialModeStartedAt,
+            testModeCleared: Boolean(
+              curStation.testModeCleared || fsStation.testModeCleared,
+            ),
+            foundationalExcelUploaded: clearedMoreRecently
+              ? false
+              : Boolean(
+                  curStation.foundationalExcelUploaded ||
+                    fsStation.foundationalExcelUploaded,
+                ),
+            foundationalExcelUploadedAt: clearedMoreRecently
+              ? undefined
+              : latestUp || undefined,
+            foundationalClearedAt: clearedMoreRecently ? latestClr : undefined,
+          };
+        }
+
         const rawBucket = stripPhotosFromStationBucket(nextStationData[stationId] ?? {});
         const readingsMap: Record<string, MeterReading> = { ...(rawBucket.readings ?? {}) };
         for (const r of activity.readings) {
@@ -1532,7 +1638,32 @@ export async function mergeCloudActivityIntoAdminBackup(
           }
         }
 
-        const subsList = Object.values(rawBucket.subscribers ?? {});
+        let baseSubsMap: Record<string, Subscriber> = { ...(rawBucket.subscribers ?? {}) };
+        const managerUploadedNewer = Boolean(fsUp && (!curUp || fsUp > curUp));
+        if (clearedMoreRecently) {
+          baseSubsMap = {};
+          if (fsSubscribers) {
+            for (const sub of fsSubscribers) {
+              if (!latestClr || String(sub.updatedAt ?? '') > latestClr) {
+                baseSubsMap[sub.id] = sub;
+              }
+            }
+          }
+        } else if (managerUploadedNewer && fsSubscribers) {
+          baseSubsMap = {};
+          for (const sub of fsSubscribers) {
+            baseSubsMap[sub.id] = mergeSubscriberRecords(rawBucket.subscribers?.[sub.id], sub);
+          }
+        } else if (fsSubscribers && fsSubscribers.length > 0) {
+          for (const sub of fsSubscribers) {
+            const curSub = baseSubsMap[sub.id];
+            baseSubsMap[sub.id] = curSub
+              ? mergeSubscriberRecords(curSub, sub)
+              : sub;
+          }
+        }
+
+        const subsList = Object.values(baseSubsMap);
         const reconciledSubs = reconcileSubscribersWithActivity(
           subsList,
           Object.values(readingsMap),
@@ -1559,6 +1690,7 @@ export async function mergeCloudActivityIntoAdminBackup(
 
   return {
     ...backup,
+    stations: nextStations,
     stationData: nextStationData,
   };
 }
@@ -1966,6 +2098,103 @@ export async function saveStationSubscriberToFirestore(params: {
   }
 }
 
+export async function deleteStationSubscriberFromFirestore(params: {
+  stationId: string;
+  subscriberId: string;
+  totalRemaining?: number;
+}): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+  const safeSubId = sanitizeVaultDocId(params.subscriberId);
+  try {
+    await deleteDoc(doc(db, 'stations', safeStationId, 'subscribers', safeSubId));
+    if (params.totalRemaining === 0) {
+      const nowIso = new Date().toISOString();
+      const stRef = doc(db, 'stations', safeStationId);
+      const stSnap = await getDoc(stRef).catch(() => null);
+      if (stSnap && stSnap.exists()) {
+        const existingData = (stSnap.data() ?? {}) as Record<string, unknown>;
+        await updateDoc(stRef, {
+          foundationalExcelUploaded: false,
+          ...(existingData.foundationalExcelUploadedAt !== undefined
+            ? { foundationalExcelUploadedAt: deleteField() }
+            : {}),
+          foundationalClearedAt: nowIso,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncStationSubscribersBatchToFirestore(params: {
+  stationId: string;
+  subscribers: Subscriber[];
+  replaceAll?: boolean;
+  managerCode?: string;
+}): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+  const nowIso = new Date().toISOString();
+  try {
+    if (params.replaceAll) {
+      const existingSnap = await getDocs(
+        collection(db, 'stations', safeStationId, 'subscribers'),
+      ).catch(() => null);
+      if (existingSnap && !existingSnap.empty) {
+        const newIds = new Set(params.subscribers.map((s) => sanitizeVaultDocId(s.id)));
+        const stale = existingSnap.docs.filter((d) => !newIds.has(d.id));
+        const DEL_CHUNK = 40;
+        for (let i = 0; i < stale.length; i += DEL_CHUNK) {
+          await Promise.all(
+            stale.slice(i, i + DEL_CHUNK).map((d) => deleteDoc(d.ref).catch(() => {})),
+          );
+        }
+      }
+    }
+
+    const CHUNK = 30;
+    for (let i = 0; i < params.subscribers.length; i += CHUNK) {
+      await Promise.all(
+        params.subscribers.slice(i, i + CHUNK).map((sub) =>
+          saveStationSubscriberToFirestore({
+            stationId: safeStationId,
+            subscriber: sub,
+            managerCode: params.managerCode,
+          }),
+        ),
+      );
+    }
+
+    const stRef = doc(db, 'stations', safeStationId);
+    const stSnap = await getDoc(stRef).catch(() => null);
+    if (stSnap && stSnap.exists()) {
+      const existingData = (stSnap.data() ?? {}) as Record<string, unknown>;
+      await updateDoc(stRef, {
+        foundationalExcelUploaded: params.subscribers.length > 0,
+        ...(params.subscribers.length > 0
+          ? { foundationalExcelUploadedAt: nowIso }
+          : {}),
+        ...(existingData.foundationalClearedAt !== undefined &&
+        params.subscribers.length > 0
+          ? { foundationalClearedAt: deleteField() }
+          : {}),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function mapSnapshotStationDoc(
   stationId: string,
   x: Record<string, unknown>,
@@ -2049,7 +2278,11 @@ export async function loadStationDocFromFirestore(
 ): Promise<StationConfig | null> {
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
-    const snap = await getDoc(doc(db, 'stations', safeStationId));
+    const ref = doc(db, 'stations', safeStationId);
+    const snap = await getDocFromServer(ref).catch((err) => {
+      if (isOfflineFirestoreError(err)) return getDoc(ref);
+      throw err;
+    });
     if (!snap.exists()) return null;
     return mapSnapshotStationDoc(safeStationId, snap.data() as Record<string, unknown>);
   } catch {

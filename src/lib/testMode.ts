@@ -4,11 +4,13 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -564,6 +566,115 @@ export async function clearAllTestModeData(params: {
   }
 }
 
+interface ManagerStationLifecycleFlags {
+  officialModeStarted?: boolean;
+  officialModeStartedAt?: string;
+  testModeCleared?: boolean;
+  foundationalExcelUploaded?: boolean;
+  foundationalExcelUploadedAt?: string;
+  foundationalClearedAt?: string;
+  clearFoundationalUploadedAt?: boolean;
+  clearFoundationalClearedAt?: boolean;
+}
+
+async function writeManagerStationLifecycleFlags(params: {
+  station: StationConfig;
+  managerCode?: string;
+  flags: ManagerStationLifecycleFlags;
+  throwOnError: boolean;
+}): Promise<void> {
+  const safeStationId = getSafeDocId(params.station.stationId);
+  const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
+  const stRef = doc(db, 'stations', safeStationId);
+
+  try {
+    const stSnap = await getDoc(stRef).catch(() => null);
+    if (stSnap && stSnap.exists()) {
+      const existingData = (stSnap.data() ?? {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
+      };
+      if (typeof params.flags.officialModeStarted === 'boolean') {
+        patch.officialModeStarted = params.flags.officialModeStarted;
+      }
+      if (typeof params.flags.officialModeStartedAt === 'string') {
+        patch.officialModeStartedAt = params.flags.officialModeStartedAt;
+      }
+      if (typeof params.flags.testModeCleared === 'boolean') {
+        patch.testModeCleared = params.flags.testModeCleared;
+      }
+      if (typeof params.flags.foundationalExcelUploaded === 'boolean') {
+        patch.foundationalExcelUploaded = params.flags.foundationalExcelUploaded;
+      }
+      if (typeof params.flags.foundationalExcelUploadedAt === 'string') {
+        patch.foundationalExcelUploadedAt = params.flags.foundationalExcelUploadedAt;
+      } else if (
+        params.flags.clearFoundationalUploadedAt &&
+        'foundationalExcelUploadedAt' in existingData
+      ) {
+        patch.foundationalExcelUploadedAt = deleteField();
+      }
+      if (typeof params.flags.foundationalClearedAt === 'string') {
+        patch.foundationalClearedAt = params.flags.foundationalClearedAt;
+      } else if (
+        params.flags.clearFoundationalClearedAt &&
+        'foundationalClearedAt' in existingData
+      ) {
+        patch.foundationalClearedAt = deleteField();
+      }
+      if (mgrCode) {
+        patch.managerCode = mgrCode;
+      }
+      await updateDoc(stRef, patch);
+    } else {
+      const rawLic = (params.station.licenseCode || '').trim().toUpperCase();
+      const validLic =
+        rawLic.length >= 4 ? rawLic : mgrCode.length >= 4 ? mgrCode : 'STN-0000';
+      const ownerUidClean =
+        (params.station.ownerUid || 'developer_admin').replace(/[^a-zA-Z0-9_-]/g, '_') ||
+        'developer_admin';
+      const createDoc: Record<string, unknown> = {
+        stationName: (params.station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
+        kwhPriceYer: Math.max(0, Number(params.station.kwhPriceYer) || 0),
+        minimumFeeYer: Math.max(0, Number(params.station.minimumFeeYer) || 0),
+        mainGeneratorKwh: Math.max(0, Number(params.station.mainGeneratorKwh) || 0),
+        licenseCode: validLic,
+        licenseStatus: params.station.licenseStatus === 'suspended' ? 'suspended' : 'active',
+        maxCollectors: Math.max(1, Math.min(500, Number(params.station.maxCollectors ?? 25) || 25)),
+        maxSubscribers: Math.max(1, Math.min(100000, Number(params.station.maxSubscribers ?? 10000) || 10000)),
+        ownerUid: ownerUidClean,
+        updatedAt: serverTimestamp(),
+      };
+      if (typeof params.flags.officialModeStarted === 'boolean') {
+        createDoc.officialModeStarted = params.flags.officialModeStarted;
+      }
+      if (typeof params.flags.officialModeStartedAt === 'string') {
+        createDoc.officialModeStartedAt = params.flags.officialModeStartedAt;
+      }
+      if (typeof params.flags.testModeCleared === 'boolean') {
+        createDoc.testModeCleared = params.flags.testModeCleared;
+      }
+      if (typeof params.flags.foundationalExcelUploaded === 'boolean') {
+        createDoc.foundationalExcelUploaded = params.flags.foundationalExcelUploaded;
+      }
+      if (typeof params.flags.foundationalExcelUploadedAt === 'string') {
+        createDoc.foundationalExcelUploadedAt = params.flags.foundationalExcelUploadedAt;
+      }
+      if (typeof params.flags.foundationalClearedAt === 'string') {
+        createDoc.foundationalClearedAt = params.flags.foundationalClearedAt;
+      }
+      if (mgrCode) {
+        createDoc.managerCode = mgrCode;
+      }
+      await setDoc(stRef, createDoc);
+    }
+  } catch (err) {
+    if (params.throwOnError) {
+      handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
+    }
+  }
+}
+
 export async function activateOfficialProductionMode(params: {
   station: StationConfig;
   staffToken?: string;
@@ -581,7 +692,7 @@ export async function activateOfficialProductionMode(params: {
         collection(db, 'stations', safeStationId, 'test_subscribers'),
       );
       if (!snap.empty) {
-        throw new Error('ما زالت هناك بيانات تجربة في السحابة. اضغط "مسح بيانات التجربة" أولاً.');
+        throw new Error('ما زالت هناك بيانات تجربة محفوظة. اضغط "مسح بيانات التجربة" أولاً.');
       }
     } catch (err) {
       if (err instanceof Error && err.message.includes('مسح')) throw err;
@@ -598,25 +709,16 @@ export async function activateOfficialProductionMode(params: {
   };
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    const fsStationPayload: Record<string, unknown> = {
-      stationName: (nextStation.stationName || 'المحطة').slice(0, 120),
-      kwhPriceYer: Math.max(0, Number(nextStation.kwhPriceYer) || 0),
-      minimumFeeYer: Math.max(0, Number(nextStation.minimumFeeYer) || 0),
-      mainGeneratorKwh: Math.max(0, Number(nextStation.mainGeneratorKwh) || 0),
-      licenseCode: nextStation.licenseCode || '',
-      licenseStatus: nextStation.licenseStatus || 'active',
-      maxCollectors: Number(nextStation.maxCollectors ?? 25),
-      maxSubscribers: Number(nextStation.maxSubscribers ?? 10000),
-      ownerUid: nextStation.ownerUid || 'developer_admin',
-      testModeCleared: true,
-      officialModeStarted: true,
-      officialModeStartedAt: nowIso,
-      updatedAt: serverTimestamp(),
-      ...(params.managerCode ? { managerCode: params.managerCode.trim().toUpperCase() } : {}),
-    };
-    await setDoc(doc(db, 'stations', safeStationId), fsStationPayload, {
-      merge: true,
-    }).catch(() => {});
+    await writeManagerStationLifecycleFlags({
+      station: nextStation,
+      managerCode: params.managerCode,
+      flags: {
+        testModeCleared: true,
+        officialModeStarted: true,
+        officialModeStartedAt: nowIso,
+      },
+      throwOnError: false,
+    });
   }
 
   if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
@@ -1111,29 +1213,17 @@ export async function uploadFoundationalSubscribersToStation(params: {
   };
 
   // Ensure station document has managerCode & latest flags BEFORE deleting/replacing subscribers
-  await setDoc(
-    doc(db, 'stations', safeStationId),
-    {
-      stationName: (nextStation.stationName || 'المحطة').slice(0, 120),
-      kwhPriceYer: Math.max(0, Number(nextStation.kwhPriceYer) || 0),
-      minimumFeeYer: Math.max(0, Number(nextStation.minimumFeeYer) || 0),
-      mainGeneratorKwh: Math.max(0, Number(nextStation.mainGeneratorKwh) || 0),
-      licenseCode: nextStation.licenseCode || '',
-      licenseStatus: nextStation.licenseStatus || 'active',
-      maxCollectors: Number(nextStation.maxCollectors ?? 25),
-      maxSubscribers: Number(nextStation.maxSubscribers ?? 10000),
-      ownerUid: nextStation.ownerUid || 'developer_admin',
+  await writeManagerStationLifecycleFlags({
+    station: nextStation,
+    managerCode: mgrCode,
+    flags: {
       officialModeStarted: true,
       testModeCleared: true,
       foundationalExcelUploaded: true,
       foundationalExcelUploadedAt: nowIso,
-      foundationalClearedAt: deleteField(),
-      updatedAt: serverTimestamp(),
-      ...(mgrCode ? { managerCode: mgrCode } : {}),
+      clearFoundationalClearedAt: true,
     },
-    { merge: true },
-  ).catch((err) => {
-    handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
+    throwOnError: true,
   });
 
   // Replace any previously uploaded foundational subscribers in Firestore cleanly
@@ -1238,40 +1328,41 @@ export async function deleteFoundationalSubscribersFromStation(params: {
   };
 
   // Write cleared metadata + managerCode FIRST so Firestore delete rule succeeds
-  await setDoc(
-    doc(db, 'stations', safeStationId),
-    {
-      stationName: (nextStation.stationName || 'المحطة').slice(0, 120),
-      kwhPriceYer: Math.max(0, Number(nextStation.kwhPriceYer) || 0),
-      minimumFeeYer: Math.max(0, Number(nextStation.minimumFeeYer) || 0),
-      mainGeneratorKwh: Math.max(0, Number(nextStation.mainGeneratorKwh) || 0),
-      licenseCode: nextStation.licenseCode || '',
-      licenseStatus: nextStation.licenseStatus || 'active',
-      maxCollectors: Number(nextStation.maxCollectors ?? 25),
-      maxSubscribers: Number(nextStation.maxSubscribers ?? 10000),
-      ownerUid: nextStation.ownerUid || 'developer_admin',
+  await writeManagerStationLifecycleFlags({
+    station: nextStation,
+    managerCode: mgrCode,
+    flags: {
       officialModeStarted: Boolean(nextStation.officialModeStarted),
       testModeCleared: Boolean(nextStation.testModeCleared),
       foundationalExcelUploaded: false,
-      foundationalExcelUploadedAt: deleteField(),
+      clearFoundationalUploadedAt: true,
       foundationalClearedAt: nowIso,
-      updatedAt: serverTimestamp(),
-      ...(mgrCode ? { managerCode: mgrCode } : {}),
     },
-    { merge: true },
-  ).catch((err) => {
-    handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
+    throwOnError: true,
   });
 
   // Delete all real subscribers in Firestore `stations/{id}/subscribers`
   const subSnap = await getDocs(
     collection(db, 'stations', safeStationId, 'subscribers'),
-  ).catch(() => null);
+  ).catch((err) => {
+    handleFirestoreError(err, OperationType.LIST, `stations/${safeStationId}/subscribers`);
+    return null;
+  });
   if (subSnap && !subSnap.empty) {
     const DEL_CHUNK = 40;
     for (let i = 0; i < subSnap.docs.length; i += DEL_CHUNK) {
       const slice = subSnap.docs.slice(i, i + DEL_CHUNK);
-      await Promise.all(slice.map((d) => deleteDoc(d.ref)));
+      await Promise.all(
+        slice.map((d) =>
+          deleteDoc(d.ref).catch((err) => {
+            handleFirestoreError(
+              err,
+              OperationType.DELETE,
+              `stations/${safeStationId}/subscribers/${d.id}`,
+            );
+          }),
+        ),
+      );
     }
   }
 

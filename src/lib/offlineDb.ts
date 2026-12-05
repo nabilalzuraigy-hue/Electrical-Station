@@ -1,6 +1,8 @@
 import * as XLSX from 'xlsx';
 import { idbGet, idbSet } from './indexedDbCache';
+import { auth, isAuthorizedAdminUser } from './firebase';
 import {
+  deleteStationSubscriberFromFirestore,
   getRealtimeSyncActiveLock,
   loadAccessCodeFromFirestore,
   loadAdminStoreFromFirestore,
@@ -21,6 +23,7 @@ import {
   saveStationSubscriberToFirestore,
   saveStationTariffSettingsToFirestore,
   syncStaffCachesToFirestore,
+  syncStationSubscribersBatchToFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
 import {
@@ -512,6 +515,14 @@ export async function uploadSubscribersChunkedAdmin(
         params.onProgress?.(uploaded, params.subscribers.length);
       }
 
+      if (isAuthorizedAdminUser(auth.currentUser)) {
+        await syncStationSubscribersBatchToFirestore({
+          stationId: params.stationId,
+          subscribers: params.subscribers,
+          replaceAll: Boolean(params.replaceAll),
+        }).catch(() => false);
+      }
+
       return { totalSubscribers };
     },
   );
@@ -525,15 +536,26 @@ export async function fetchStationSubscribersAdmin(
     adminToken,
     () => cloudAdminFetchStationSubscribers(stationId),
     async () => {
-      const res = await apiRequest<{ subscribers: Array<Omit<Subscriber, 'syncStatus'>> }>(
-        `/api/admin/stations/${encodeURIComponent(stationId)}/subscribers`,
-        {},
-        adminToken,
-      );
-      return (res.subscribers ?? []).map((s) => ({
+      const [res, fsStation, fsSubs] = await Promise.all([
+        apiRequest<{ subscribers: Array<Omit<Subscriber, 'syncStatus'>> }>(
+          `/api/admin/stations/${encodeURIComponent(stationId)}/subscribers`,
+          {},
+          adminToken,
+        ),
+        loadStationDocFromFirestore(stationId).catch(() => null),
+        loadStationSubscribersFromFirestore(stationId).catch(() => []),
+      ]);
+      const serverSubs = (res.subscribers ?? []).map((s) => ({
         ...s,
         syncStatus: 'synced' as const,
       }));
+      const fsCleared =
+        fsStation?.foundationalExcelUploaded === false &&
+        Boolean(fsStation?.foundationalClearedAt);
+      if (fsCleared || fsSubs.length > 0) {
+        return fsSubs;
+      }
+      return serverSubs;
     },
   );
 }
@@ -568,8 +590,15 @@ export async function createManualSubscriberAdmin(
         },
         adminToken,
       );
+      const created: Subscriber = { ...res.subscriber, syncStatus: 'synced' };
+      if (isAuthorizedAdminUser(auth.currentUser)) {
+        await saveStationSubscriberToFirestore({
+          stationId: params.stationId,
+          subscriber: created,
+        }).catch(() => false);
+      }
       return {
-        subscriber: { ...res.subscriber, syncStatus: 'synced' },
+        subscriber: created,
         totalSubscribers: res.totalSubscribers,
       };
     },
@@ -584,14 +613,23 @@ export async function deleteSubscriberAdmin(
   return withCloudAdmin(
     adminToken,
     () => cloudAdminDeleteSubscriber(stationId, subscriberId),
-    () =>
-      apiRequest<{ deleted: boolean; totalSubscribers: number }>(
+    async () => {
+      const res = await apiRequest<{ deleted: boolean; totalSubscribers: number }>(
         `/api/admin/stations/${encodeURIComponent(stationId)}/subscribers/${encodeURIComponent(subscriberId)}`,
         {
           method: 'DELETE',
         },
         adminToken,
-      ),
+      );
+      if (isAuthorizedAdminUser(auth.currentUser)) {
+        await deleteStationSubscriberFromFirestore({
+          stationId,
+          subscriberId,
+          totalRemaining: res.totalSubscribers,
+        }).catch(() => false);
+      }
+      return res;
+    },
   );
 }
 
@@ -1077,20 +1115,27 @@ export function mergeRealtimeActivityIntoState(
   }
 
   let baseSubscribers = local.subscribers;
+  const nextClearedAt = String(nextStation.foundationalClearedAt ?? '');
+  const prevClearedAt = String(local.station.foundationalClearedAt ?? '');
+  const stationClearedNow =
+    nextStation.foundationalExcelUploaded === false &&
+    Boolean(nextClearedAt) &&
+    nextClearedAt > prevClearedAt;
+
   if (activity.subscribers !== undefined) {
     if (activity.subscribers.length === 0) {
-      const clearedAt = String(nextStation.foundationalClearedAt ?? '');
-      if (nextStation.foundationalExcelUploaded === false && clearedAt) {
+      if (nextStation.foundationalExcelUploaded === false && nextClearedAt) {
         baseSubscribers = local.subscribers.filter(
           (s) =>
             s.syncStatus === 'pending' &&
-            String(s.updatedAt ?? '') > clearedAt,
+            String(s.updatedAt ?? '') > nextClearedAt,
         );
       }
     } else {
       const incUploadedAt = String(nextStation.foundationalExcelUploadedAt ?? '');
       const localUploadedAt = String(local.station.foundationalExcelUploadedAt ?? '');
       const freshReupload = Boolean(incUploadedAt && incUploadedAt > localUploadedAt);
+      const liveIds = new Set(activity.subscribers.map((s) => s.id));
 
       const subMap = new Map<string, Subscriber>();
       if (freshReupload) {
@@ -1098,7 +1143,14 @@ export function mergeRealtimeActivityIntoState(
           .filter((s) => s.syncStatus === 'pending')
           .forEach((s) => subMap.set(s.id, s));
       } else {
-        local.subscribers.forEach((s) => subMap.set(s.id, s));
+        local.subscribers
+          .filter(
+            (s) =>
+              s.syncStatus === 'pending' ||
+              s.importedLocally ||
+              liveIds.has(s.id),
+          )
+          .forEach((s) => subMap.set(s.id, s));
       }
 
       activity.subscribers.forEach((inc) => {
@@ -1135,6 +1187,12 @@ export function mergeRealtimeActivityIntoState(
       });
       baseSubscribers = Array.from(subMap.values());
     }
+  } else if (stationClearedNow) {
+    baseSubscribers = local.subscribers.filter(
+      (s) =>
+        s.syncStatus === 'pending' &&
+        String(s.updatedAt ?? '') > nextClearedAt,
+    );
   }
 
   const baseState: StationLocalState = {
@@ -1839,7 +1897,7 @@ export async function refreshStationState(
   }
 
   try {
-    const [res, activity, tariffDoc] = await Promise.all([
+    const [res, activity, tariffDoc, fsStation, fsSubs] = await Promise.all([
       apiRequest<{
         station: StationConfig;
         collectors?: AccessCodeRecord[];
@@ -1854,9 +1912,24 @@ export async function refreshStationState(
       }>(`/api/stations/${encodeURIComponent(stationId)}/state`, {}, staffToken),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
+      loadStationDocFromFirestore(stationId).catch(() => null),
+      loadStationSubscribersFromFirestore(stationId).catch(() => []),
     ]);
 
-    let cloudState = mapServerState(res);
+    const mergedStationCfg = fsStation
+      ? mergeStationConfigSafely(res.station, fsStation)
+      : res.station;
+    const allowEmptyFsSubs =
+      mergedStationCfg.foundationalExcelUploaded === false &&
+      Boolean(mergedStationCfg.foundationalClearedAt);
+    const authoritativeSubs =
+      fsSubs.length > 0 || allowEmptyFsSubs ? fsSubs : res.subscribers;
+
+    let cloudState = mapServerState({
+      ...res,
+      station: mergedStationCfg,
+      subscribers: authoritativeSubs,
+    });
     if (tariffDoc) {
       cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
     }
@@ -2316,15 +2389,17 @@ export async function loadAccountantStationState(
         loadStationDocFromFirestore(stationId).catch(() => null),
         loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
       ]);
+      const mergedStationCfg = fsStation
+        ? mergeStationConfigSafely(res.station, fsStation)
+        : res.station;
+      const allowEmptyFsSubs =
+        mergedStationCfg.foundationalExcelUploaded === false &&
+        Boolean(mergedStationCfg.foundationalClearedAt);
       let cloudState = mapServerState({
         ...res,
-        station: fsStation
-          ? mergeStationConfigSafely(res.station, fsStation)
-          : res.station,
+        station: mergedStationCfg,
         subscribers:
-          fsSubs.length > (res.subscribers?.length ?? 0)
-            ? fsSubs
-            : res.subscribers,
+          fsSubs.length > 0 || allowEmptyFsSubs ? fsSubs : res.subscribers,
       });
       if (tariffDoc) {
         cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
@@ -2351,10 +2426,16 @@ export async function loadAccountantStationState(
     loadStationLocalState(stationId).catch(() => null),
   ]);
 
+  const fallbackAllowEmptySubs =
+    stationDoc?.foundationalExcelUploaded === false &&
+    Boolean(stationDoc?.foundationalClearedAt);
   let cloudState = mapServerState({
     station: stationDoc ?? local?.station ?? fallbackStation,
     collectors: [],
-    subscribers: fsSubs.length > 0 ? fsSubs : local?.subscribers ?? [],
+    subscribers:
+      fsSubs.length > 0 || fallbackAllowEmptySubs
+        ? fsSubs
+        : local?.subscribers ?? [],
     readings: activity?.readings ?? local?.readings ?? [],
     receipts: activity?.receipts ?? local?.receipts ?? [],
     alerts: activity?.alerts ?? local?.alerts ?? [],
