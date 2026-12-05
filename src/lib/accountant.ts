@@ -404,6 +404,8 @@ export async function recordManualPayment(params: {
   isTest?: boolean;
   existingPayments: StationPaymentRecord[];
   existingLedger: LedgerEntry[];
+  readings?: MeterReading[];
+  receipts?: PaymentReceipt[];
 }): Promise<{
   payment: StationPaymentRecord;
   ledgerEntry: LedgerEntry;
@@ -445,12 +447,21 @@ export async function recordManualPayment(params: {
     ? normalizeCodeForHash(params.accountantCode)
     : '';
 
-  const debtBefore = Math.max(0, Number(params.subscriber.previousDebtYer) || 0);
-  const creditBefore = Math.max(0, Number(params.subscriber.creditBalanceYer) || 0);
-  const deducted = Math.min(debtBefore, amount);
-  const debtAfter = Math.max(0, Math.round(debtBefore - deducted));
-  const excess = Math.max(0, Math.round(amount - deducted));
-  const creditAfter = Math.round(creditBefore + excess);
+  const currentStmt = computeSubscriberStatement({
+    subscriber: params.subscriber,
+    subscriberNumber: subNumber,
+    subscriberId: params.subscriber.id,
+    ledgerEntries: params.existingLedger,
+    readings: params.readings ?? [],
+    receipts: params.receipts ?? [],
+    payments: params.existingPayments,
+    isTest: Boolean(params.isTest),
+  });
+  const debtBefore = Math.max(0, currentStmt.finalDebtYer);
+  const creditBefore = Math.max(0, currentStmt.finalCreditBalanceYer);
+  const netAfter = debtBefore - creditBefore - amount;
+  const debtAfter = Math.max(0, Math.round(netAfter));
+  const creditAfter = Math.max(0, Math.round(-netAfter));
 
   const payment: StationPaymentRecord = {
     id: paymentId,
@@ -469,7 +480,9 @@ export async function recordManualPayment(params: {
     paidAt: nowIso,
     balanceBeforeYer: debtBefore,
     balanceAfterYer: debtAfter,
-    ...(excess > 0 ? { creditAddedYer: excess } : {}),
+    ...(creditAfter > creditBefore
+      ? { creditAddedYer: Math.round(creditAfter - creditBefore) }
+      : {}),
     ...(params.isTest ? { isTest: true } : {}),
     syncStatus: 'pending',
     ...(isCloudOnly ? {} : { serverSynced: false }),
@@ -681,6 +694,8 @@ export async function createReversingPaymentEntry(params: {
   staffToken?: string;
   existingPayments: StationPaymentRecord[];
   existingLedger: LedgerEntry[];
+  readings?: MeterReading[];
+  receipts?: PaymentReceipt[];
 }): Promise<{
   reversalPayment: StationPaymentRecord;
   ledgerEntry: LedgerEntry;
@@ -698,7 +713,11 @@ export async function createReversingPaymentEntry(params: {
   }
 
   const safeStationId = getSafeId(params.stationId);
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const origMs = Date.parse(params.originalPayment.paidAt);
+  const nowIso = new Date(
+    Number.isFinite(origMs) && nowMs <= origMs ? origMs + 1000 : nowMs,
+  ).toISOString();
   const amount = Math.abs(Number(params.originalPayment.amountPaidYer) || 0);
   const subNumber = getSubscriberNumber(params.subscriber);
   const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
@@ -706,13 +725,22 @@ export async function createReversingPaymentEntry(params: {
     ? normalizeCodeForHash(params.accountantCode)
     : '';
 
-  // Reverse effect: deduct from creditBalance first if credit was added, then restore debt
-  let creditBal = Math.max(0, Number(params.subscriber.creditBalanceYer) || 0);
-  const creditReversal = Math.min(creditBal, Number(params.originalPayment.creditAddedYer ?? 0));
-  creditBal -= creditReversal;
-  const debtToAdd = Math.max(0, amount - creditReversal);
-  const debtBefore = Math.max(0, Number(params.subscriber.previousDebtYer) || 0);
-  const debtAfter = Math.round(debtBefore + debtToAdd);
+  // Calculate exact chronological balance before applying this reversal (prev + debit - credit)
+  const currentStmt = computeSubscriberStatement({
+    subscriber: params.subscriber,
+    subscriberNumber: subNumber,
+    subscriberId: params.subscriber.id,
+    ledgerEntries: params.existingLedger,
+    readings: params.readings ?? [],
+    receipts: params.receipts ?? [],
+    payments: params.existingPayments,
+    isTest: Boolean(params.originalPayment.isTest),
+  });
+  const debtBefore = Math.max(0, currentStmt.finalDebtYer);
+  const creditBefore = Math.max(0, currentStmt.finalCreditBalanceYer);
+  const netAfter = debtBefore - creditBefore + amount;
+  const debtAfter = Math.max(0, Math.round(netAfter));
+  const creditBal = Math.max(0, Math.round(-netAfter));
 
   const reversalId = `rev_${params.originalPayment.id}_${Date.now()}`;
   const ledgerId = `led_rev_${params.originalPayment.id}_${Date.now()}`;
@@ -1248,14 +1276,65 @@ export function computeDailyReconciliation(params: {
   };
 }
 
-export function buildUnifiedSubscriberLedger(params: {
+function entryChronologicalPriority(type: LedgerEntry['entryType']): number {
+  switch (type) {
+    case 'opening_balance':
+      return 0;
+    case 'invoice':
+      return 1;
+    case 'payment':
+      return 2;
+    case 'reversal':
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function compareLedgerChronologicalAsc(a: LedgerEntry, b: LedgerEntry): number {
+  const pa = entryChronologicalPriority(a.entryType);
+  const pb = entryChronologicalPriority(b.entryType);
+  if (pa === 0 && pb !== 0) return -1;
+  if (pb === 0 && pa !== 0) return 1;
+
+  const taStr = String(a.date || a.createdAt || '');
+  const tbStr = String(b.date || b.createdAt || '');
+  const ta = Date.parse(taStr);
+  const tb = Date.parse(tbStr);
+  if (Number.isFinite(ta) && Number.isFinite(tb)) {
+    if (ta !== tb) return ta - tb;
+  } else {
+    const cmp = taStr.localeCompare(tbStr);
+    if (cmp !== 0) return cmp;
+  }
+
+  if (pa !== pb) return pa - pb;
+  const ca = String(a.createdAt || '');
+  const cb = String(b.createdAt || '');
+  const cCmp = ca.localeCompare(cb);
+  if (cCmp !== 0) return cCmp;
+  return a.id.localeCompare(b.id);
+}
+
+export function computeSubscriberStatement(params: {
+  subscriber?: Pick<
+    Subscriber | TestSubscriberRecord,
+    'id' | 'subscriberNumber' | 'subscriberName' | 'meterNumber' | 'previousDebtYer' | 'creditBalanceYer' | 'updatedAt'
+  > | null;
   subscriberNumber: string;
   subscriberId: string;
   ledgerEntries: LedgerEntry[];
   readings: MeterReading[];
   receipts: PaymentReceipt[];
+  payments?: StationPaymentRecord[];
   isTest?: boolean;
-}): LedgerEntry[] {
+}): {
+  entries: LedgerEntry[];
+  openingBalanceYer: number;
+  finalDebtYer: number;
+  finalCreditBalanceYer: number;
+  hasMovements: boolean;
+} {
   const byId = new Map<string, LedgerEntry>();
   const targetSubNum = params.subscriberNumber;
   const targetSubId = params.subscriberId;
@@ -1270,10 +1349,50 @@ export function buildUnifiedSubscriberLedger(params: {
     }
   }
 
+  const paymentById = new Map<string, StationPaymentRecord>();
+  for (const p of params.payments ?? []) {
+    if (Boolean(p.isTest) !== Boolean(params.isTest)) continue;
+    if (p.subscriberNumber !== targetSubNum && p.subscriberId !== targetSubId) {
+      continue;
+    }
+    paymentById.set(p.id, p);
+    const alreadyHas = Array.from(byId.values()).some((e) => e.refId === p.id);
+    const syntheticId = p.isReversal ? `pay_rev_led_${p.id}` : `pay_led_${p.id}`;
+    if (!alreadyHas && !byId.has(syntheticId)) {
+      const absAmount = Math.abs(Math.round(Number(p.amountPaidYer) || 0));
+      const methodLabel = PAYMENT_METHOD_LABELS[p.method] ?? p.method;
+      byId.set(syntheticId, {
+        id: syntheticId,
+        stationId: p.stationId,
+        subscriberId: p.subscriberId,
+        subscriberNumber: targetSubNum,
+        meterNumber: p.meterNumber,
+        subscriberName: p.subscriberName,
+        entryType: p.isReversal ? 'reversal' : 'payment',
+        date: p.paidAt,
+        description: p.isReversal
+          ? `قيد عكسي للسند ${p.reversedPaymentId || p.id}${p.notes ? `: ${p.notes}` : ''}`
+          : `سداد ${methodLabel}${p.transactionRef ? ` (رقم العملية: ${p.transactionRef})` : ''}${p.notes ? ` · ${p.notes}` : ''}`,
+        debitYer: p.isReversal ? absAmount : 0,
+        creditYer: p.isReversal ? 0 : absAmount,
+        balanceAfterYer: p.balanceAfterYer,
+        refId: p.id,
+        method: p.method,
+        ...(p.transactionRef ? { transactionRef: p.transactionRef } : {}),
+        createdBy: p.recordedByName || 'المحاسب',
+        createdAt: p.paidAt,
+        ...(p.isTest ? { isTest: true } : {}),
+        syncStatus: p.syncStatus,
+      });
+    }
+  }
+
+  const readingById = new Map<string, MeterReading>();
   if (!params.isTest) {
     for (const rd of params.readings) {
       if (rd.approvalStatus === 'rejected') continue;
       if (rd.subscriberId !== targetSubId) continue;
+      readingById.set(rd.id, rd);
       const syntheticId = `rd_led_${rd.id}`;
       const alreadyHas = Array.from(byId.values()).some(
         (e) => e.refId === rd.id && e.entryType === 'invoice',
@@ -1289,7 +1408,7 @@ export function buildUnifiedSubscriberLedger(params: {
           entryType: 'invoice',
           date: rd.recordedAt,
           description: `قراءة عداد (${rd.previousReading} ← ${rd.currentReading} | ${rd.consumptionKwh} ك.و)`,
-          debitYer: rd.currentBillYer,
+          debitYer: Math.max(0, Math.round(Number(rd.currentBillYer) || 0)),
           creditYer: 0,
           balanceAfterYer: rd.totalDueYer,
           refId: rd.id,
@@ -1318,7 +1437,7 @@ export function buildUnifiedSubscriberLedger(params: {
           date: rc.paidAt,
           description: `سند قبض نقدي ميداني (المحصّل: ${rc.collectorName})`,
           debitYer: 0,
-          creditYer: rc.amountPaidYer,
+          creditYer: Math.max(0, Math.round(Number(rc.amountPaidYer) || 0)),
           balanceAfterYer: rc.remainingBalanceYer,
           refId: rc.id,
           method: 'cash',
@@ -1330,9 +1449,149 @@ export function buildUnifiedSubscriberLedger(params: {
     }
   }
 
-  return Array.from(byId.values()).sort((a, b) =>
-    b.date.localeCompare(a.date),
-  );
+  const allCollected = Array.from(byId.values());
+  const explicitOpenings = allCollected
+    .filter((e) => e.entryType === 'opening_balance')
+    .sort(compareLedgerChronologicalAsc);
+  const movements = allCollected
+    .filter((e) => e.entryType !== 'opening_balance')
+    .sort(compareLedgerChronologicalAsc);
+
+  let openingBalanceYer = 0;
+  let openingEntry: LedgerEntry;
+
+  if (explicitOpenings.length > 0) {
+    openingEntry = explicitOpenings[0];
+    openingBalanceYer = Math.max(0, Math.round(Number(openingEntry.debitYer) || 0));
+  } else {
+    if (movements.length === 0) {
+      openingBalanceYer = Math.max(
+        0,
+        Math.round(Number(params.subscriber?.previousDebtYer) || 0),
+      );
+    } else {
+      const first = movements[0];
+      const matchedPay = first.refId ? paymentById.get(first.refId) : undefined;
+      const matchedRd = first.refId ? readingById.get(first.refId) : undefined;
+      if (
+        matchedPay &&
+        typeof matchedPay.balanceBeforeYer === 'number' &&
+        Number.isFinite(matchedPay.balanceBeforeYer)
+      ) {
+        openingBalanceYer = Math.max(
+          0,
+          Math.round(Number(matchedPay.balanceBeforeYer) || 0),
+        );
+      } else if (
+        matchedRd &&
+        typeof matchedRd.previousDebtYer === 'number' &&
+        Number.isFinite(matchedRd.previousDebtYer)
+      ) {
+        openingBalanceYer = Math.max(
+          0,
+          Math.round(Number(matchedRd.previousDebtYer) || 0),
+        );
+      } else if (first.entryType === 'payment') {
+        const creditAfter0 = Math.max(0, Number(first.creditBalanceAfterYer) || 0);
+        openingBalanceYer = Math.max(
+          0,
+          Math.round(
+            (Number(first.balanceAfterYer) || 0) -
+              creditAfter0 +
+              (Number(first.creditYer) || 0) -
+              (Number(first.debitYer) || 0),
+          ),
+        );
+      } else {
+        openingBalanceYer = Math.max(
+          0,
+          Math.round(
+            (Number(first.balanceAfterYer) || 0) -
+              (Number(first.debitYer) || 0) +
+              (Number(first.creditYer) || 0),
+          ),
+        );
+      }
+    }
+
+    let openingDateIso =
+      params.subscriber?.updatedAt || new Date().toISOString();
+    if (movements.length > 0) {
+      const t0 = Date.parse(movements[0].date || movements[0].createdAt || '');
+      openingDateIso = Number.isFinite(t0)
+        ? new Date(t0 - 1000).toISOString()
+        : movements[0].date;
+    }
+
+    openingEntry = {
+      id: `opening_${targetSubId}`,
+      stationId: '',
+      subscriberId: targetSubId,
+      subscriberNumber: targetSubNum,
+      meterNumber: params.subscriber?.meterNumber || '',
+      subscriberName:
+        params.subscriber?.subscriberName || `مشترك #${targetSubNum}`,
+      entryType: 'opening_balance',
+      date: openingDateIso,
+      description: 'الرصيد الافتتاحي',
+      debitYer: openingBalanceYer,
+      creditYer: 0,
+      balanceAfterYer: openingBalanceYer,
+      creditBalanceAfterYer: 0,
+      createdBy: 'النظام (متأخرات سابقة)',
+      createdAt: openingDateIso,
+      ...(params.isTest ? { isTest: true } : {}),
+      syncStatus: 'synced',
+    };
+  }
+
+  // Chronological step-by-step balance: الرصيد بعد = الرصيد قبل + مدين - دائن
+  let runningNet = 0;
+  const computedEntries = [openingEntry, ...movements].map((entry) => {
+    const debitYer = Math.max(0, Math.round(Number(entry.debitYer) || 0));
+    const creditYer = Math.max(0, Math.round(Number(entry.creditYer) || 0));
+    runningNet = runningNet + debitYer - creditYer;
+    const balanceAfterYer = Math.max(0, Math.round(runningNet));
+    const creditBalanceAfterYer = Math.max(0, Math.round(-runningNet));
+    return {
+      ...entry,
+      debitYer,
+      creditYer,
+      balanceAfterYer,
+      creditBalanceAfterYer,
+    };
+  });
+
+  const lastEntry = computedEntries[computedEntries.length - 1];
+  const finalDebtYer = lastEntry ? lastEntry.balanceAfterYer : 0;
+  const finalCreditBalanceYer =
+    movements.length === 0 && openingBalanceYer === 0
+      ? Math.max(0, Math.round(Number(params.subscriber?.creditBalanceYer) || 0))
+      : lastEntry?.creditBalanceAfterYer ?? 0;
+
+  return {
+    entries: computedEntries,
+    openingBalanceYer,
+    finalDebtYer,
+    finalCreditBalanceYer,
+    hasMovements: movements.length > 0,
+  };
+}
+
+export function buildUnifiedSubscriberLedger(params: {
+  subscriber?: Pick<
+    Subscriber | TestSubscriberRecord,
+    'id' | 'subscriberNumber' | 'subscriberName' | 'meterNumber' | 'previousDebtYer' | 'creditBalanceYer' | 'updatedAt'
+  > | null;
+  subscriberNumber: string;
+  subscriberId: string;
+  ledgerEntries: LedgerEntry[];
+  readings: MeterReading[];
+  receipts: PaymentReceipt[];
+  payments?: StationPaymentRecord[];
+  isTest?: boolean;
+}): LedgerEntry[] {
+  return computeSubscriberStatement(params).entries;
 }
 
 export function exportDailyReconciliationExcel(params: {
@@ -2306,6 +2565,61 @@ export async function syncPendingAccountantQueue(params: {
     updatedPayments,
     updatedLedger,
   };
+}
+
+export async function syncCorrectedSubscriberBalance(params: {
+  stationId: string;
+  subscriber: Subscriber;
+  previousDebtYer: number;
+  creditBalanceYer: number;
+  accountantId?: string;
+  accountantCode?: string;
+  staffToken?: string;
+}): Promise<void> {
+  const safeId = getSafeId(params.stationId);
+  const cleanDebt = Math.max(0, Math.round(Number(params.previousDebtYer) || 0));
+  const cleanCredit = Math.max(0, Math.round(Number(params.creditBalanceYer) || 0));
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
+  const accCode = params.accountantCode
+    ? normalizeCodeForHash(params.accountantCode)
+    : '';
+
+  const tasks: Promise<unknown>[] = [];
+  if (!isCloudOnly && params.staffToken) {
+    tasks.push(
+      fetch(`/api/stations/${encodeURIComponent(safeId)}/sync-batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          subscribers: [
+            {
+              ...params.subscriber,
+              previousDebtYer: cleanDebt,
+              creditBalanceYer: cleanCredit,
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+        }),
+      }).catch(() => {}),
+    );
+  }
+  tasks.push(
+    syncSubscriberAccountingDocToFirestore({
+      stationId: safeId,
+      subscriber: params.subscriber,
+      isTest: false,
+      updateFields: {
+        previousDebtYer: cleanDebt,
+        creditBalanceYer: cleanCredit,
+      },
+      accountantId: params.accountantId,
+      accountantCode: accCode,
+    }).catch(() => {}),
+  );
+  await Promise.all(tasks);
 }
 
 export function subscribeAccountingRealtime(params: {

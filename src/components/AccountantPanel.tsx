@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
@@ -16,12 +16,13 @@ import {
   X,
 } from 'lucide-react';
 import {
-  buildUnifiedSubscriberLedger,
   computeDailyReconciliation,
+  computeSubscriberStatement,
   createRealSubscriberAsStaff,
   createReversingPaymentEntry,
   exportDailyReconciliationExcel,
   exportSubscriberLedgerExcel,
+  syncCorrectedSubscriberBalance,
   fetchStationAccountingInitial,
   getSubscriberNumber,
   matchesSubscriberSearch,
@@ -235,16 +236,170 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     return Array.from(set);
   }, [activeSubscribersSource]);
 
+  const subscriberBalanceMap = useMemo(() => {
+    const isTest = Boolean(useTestLedger && !officialStarted);
+    const ledgerByKey = new Map<string, LedgerEntry[]>();
+    const paymentsByKey = new Map<string, StationPaymentRecord[]>();
+    const readingsBySubId = new Map<string, typeof state.readings>();
+    const receiptsBySubId = new Map<string, typeof state.receipts>();
+
+    for (const e of ledgerEntries) {
+      if (Boolean(e.isTest) !== isTest) continue;
+      if (e.subscriberId) {
+        const arr = ledgerByKey.get(`id:${e.subscriberId}`) ?? [];
+        arr.push(e);
+        ledgerByKey.set(`id:${e.subscriberId}`, arr);
+      }
+      if (e.subscriberNumber) {
+        const arr = ledgerByKey.get(`num:${e.subscriberNumber}`) ?? [];
+        arr.push(e);
+        ledgerByKey.set(`num:${e.subscriberNumber}`, arr);
+      }
+    }
+
+    for (const p of payments) {
+      if (Boolean(p.isTest) !== isTest) continue;
+      if (p.subscriberId) {
+        const arr = paymentsByKey.get(`id:${p.subscriberId}`) ?? [];
+        arr.push(p);
+        paymentsByKey.set(`id:${p.subscriberId}`, arr);
+      }
+      if (p.subscriberNumber) {
+        const arr = paymentsByKey.get(`num:${p.subscriberNumber}`) ?? [];
+        arr.push(p);
+        paymentsByKey.set(`num:${p.subscriberNumber}`, arr);
+      }
+    }
+
+    if (!isTest) {
+      for (const rd of state.readings) {
+        const arr = readingsBySubId.get(rd.subscriberId) ?? [];
+        arr.push(rd);
+        readingsBySubId.set(rd.subscriberId, arr);
+      }
+      for (const rc of state.receipts) {
+        const arr = receiptsBySubId.get(rc.subscriberId) ?? [];
+        arr.push(rc);
+        receiptsBySubId.set(rc.subscriberId, arr);
+      }
+    }
+
+    const map = new Map<
+      string,
+      {
+        debtYer: number;
+        creditYer: number;
+        hasMovements: boolean;
+        hasReversal: boolean;
+      }
+    >();
+
+    for (const sub of activeSubscribersSource) {
+      const subNum = getSubscriberNumber(sub);
+      const subLedgerMap = new Map<string, LedgerEntry>();
+      (ledgerByKey.get(`id:${sub.id}`) ?? []).forEach((e) => subLedgerMap.set(e.id, e));
+      (ledgerByKey.get(`num:${subNum}`) ?? []).forEach((e) => subLedgerMap.set(e.id, e));
+
+      const subPayMap = new Map<string, StationPaymentRecord>();
+      (paymentsByKey.get(`id:${sub.id}`) ?? []).forEach((p) => subPayMap.set(p.id, p));
+      (paymentsByKey.get(`num:${subNum}`) ?? []).forEach((p) => subPayMap.set(p.id, p));
+
+      const subLedger = Array.from(subLedgerMap.values());
+      const subPayments = Array.from(subPayMap.values());
+      const hasReversal =
+        subPayments.some((p) => Boolean(p.isReversal)) ||
+        subLedger.some((e) => e.entryType === 'reversal');
+
+      const stmt = computeSubscriberStatement({
+        subscriber: sub,
+        subscriberNumber: subNum,
+        subscriberId: sub.id,
+        ledgerEntries: subLedger,
+        readings: isTest ? [] : (readingsBySubId.get(sub.id) ?? []),
+        receipts: isTest ? [] : (receiptsBySubId.get(sub.id) ?? []),
+        payments: subPayments,
+        isTest,
+      });
+
+      map.set(sub.id, {
+        debtYer: stmt.finalDebtYer,
+        creditYer: stmt.finalCreditBalanceYer,
+        hasMovements: stmt.hasMovements,
+        hasReversal,
+      });
+    }
+    return map;
+  }, [
+    activeSubscribersSource,
+    ledgerEntries,
+    payments,
+    state.readings,
+    state.receipts,
+    useTestLedger,
+    officialStarted,
+  ]);
+
+  const repairedBalancesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (useTestLedger && !officialStarted) return;
+    let changedLocally = false;
+    const nextSubscribers = state.subscribers.map((sub) => {
+      const bal = subscriberBalanceMap.get(sub.id);
+      if (!bal || !bal.hasReversal || !bal.hasMovements) return sub;
+      const debtDiff = Math.abs(bal.debtYer - (Number(sub.previousDebtYer) || 0));
+      const creditDiff = Math.abs(bal.creditYer - (Number(sub.creditBalanceYer) || 0));
+      if (debtDiff <= 0.5 && creditDiff <= 0.5) return sub;
+      changedLocally = true;
+      const repairedSub: Subscriber = {
+        ...sub,
+        previousDebtYer: bal.debtYer,
+        creditBalanceYer: bal.creditYer,
+      };
+      const syncKey = `${sub.id}:${bal.debtYer}:${bal.creditYer}`;
+      if (isOnline && !repairedBalancesRef.current.has(syncKey)) {
+        repairedBalancesRef.current.add(syncKey);
+        void syncCorrectedSubscriberBalance({
+          stationId: state.station.stationId,
+          subscriber: repairedSub,
+          previousDebtYer: bal.debtYer,
+          creditBalanceYer: bal.creditYer,
+          accountantId: accountant.id,
+          accountantCode: accountant.activationCode,
+          staffToken,
+        });
+      }
+      return repairedSub;
+    });
+
+    if (changedLocally) {
+      onUpdateState({ ...state, subscribers: nextSubscribers });
+    }
+  }, [
+    subscriberBalanceMap,
+    state,
+    useTestLedger,
+    officialStarted,
+    isOnline,
+    accountant.id,
+    accountant.activationCode,
+    staffToken,
+    onUpdateState,
+  ]);
+
   const filteredSubscribers = useMemo(() => {
     return activeSubscribersSource.filter((sub) => {
+      const bal = subscriberBalanceMap.get(sub.id);
+      const effectiveDebt = bal ? bal.debtYer : sub.previousDebtYer;
+      const effectiveCredit = bal ? bal.creditYer : (sub.creditBalanceYer ?? 0);
       if (zoneFilter !== 'all' && sub.zoneStreet !== zoneFilter) return false;
-      if (subFilter === 'has_debt' && !(sub.previousDebtYer > 0)) return false;
-      if (subFilter === 'has_credit' && !((sub.creditBalanceYer ?? 0) > 0)) return false;
+      if (subFilter === 'has_debt' && !(effectiveDebt > 0)) return false;
+      if (subFilter === 'has_credit' && !(effectiveCredit > 0)) return false;
       if (subFilter === 'needs_meter' && !sub.needsMeterNumberCompletion) return false;
       if (subFilter === 'duplicate_meter' && !sub.needsMeterReview) return false;
       return matchesSubscriberSearch(sub, searchQuery);
     });
-  }, [activeSubscribersSource, zoneFilter, subFilter, searchQuery]);
+  }, [activeSubscribersSource, subscriberBalanceMap, zoneFilter, subFilter, searchQuery]);
 
   const dailySummary = useMemo(
     () =>
@@ -265,28 +420,36 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     );
   }, [activeSubscribersSource, selectedLedgerSubId]);
 
-  const selectedSubscriberLedger = useMemo(() => {
-    if (!selectedLedgerSubscriber) return [];
+  const selectedSubscriberStatement = useMemo(() => {
+    if (!selectedLedgerSubscriber) return null;
     const subNum = getSubscriberNumber(selectedLedgerSubscriber);
-    const list = buildUnifiedSubscriberLedger({
+    return computeSubscriberStatement({
+      subscriber: selectedLedgerSubscriber,
       subscriberNumber: subNum,
       subscriberId: selectedLedgerSubscriber.id,
       ledgerEntries,
       readings: state.readings,
       receipts: state.receipts,
+      payments,
       isTest: useTestLedger && !officialStarted,
     });
-    if (ledgerMethodFilter === 'all') return list;
-    return list.filter((e) => e.method === ledgerMethodFilter);
   }, [
     selectedLedgerSubscriber,
     ledgerEntries,
     state.readings,
     state.receipts,
+    payments,
     useTestLedger,
     officialStarted,
-    ledgerMethodFilter,
   ]);
+
+  const selectedSubscriberLedger = useMemo(() => {
+    if (!selectedSubscriberStatement) return [];
+    if (ledgerMethodFilter === 'all') return selectedSubscriberStatement.entries;
+    return selectedSubscriberStatement.entries.filter(
+      (e) => e.method === ledgerMethodFilter,
+    );
+  }, [selectedSubscriberStatement, ledgerMethodFilter]);
 
   const todayPaymentsList = useMemo(
     () =>
@@ -300,8 +463,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
   );
 
   const handleOpenPayModal = (sub: Subscriber | TestSubscriberRecord) => {
+    const bal = subscriberBalanceMap.get(sub.id);
+    const effectiveDebt = bal ? bal.debtYer : sub.previousDebtYer;
     setPayingSubscriber(sub);
-    setPayAmount(sub.previousDebtYer > 0 ? String(sub.previousDebtYer) : '');
+    setPayAmount(effectiveDebt > 0 ? String(effectiveDebt) : '');
     setPayMethod('cash');
     setPayRef('');
     setPayNotes('');
@@ -332,6 +497,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         isTest,
         existingPayments: payments,
         existingLedger: ledgerEntries,
+        readings: state.readings,
+        receipts: state.receipts,
       });
 
       setPayments((prev) => [result.payment, ...prev]);
@@ -456,6 +623,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         staffToken,
         existingPayments: payments,
         existingLedger: ledgerEntries,
+        readings: state.readings,
+        receipts: state.receipts,
       });
       setPayments((prev) => [res.reversalPayment, ...prev]);
       setLedgerEntries((prev) => [res.ledgerEntry, ...prev]);
@@ -471,6 +640,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             : s,
         );
         setTestSubscribers(nextTest);
+        await saveLocalTestModeBundle(state.station.stationId, {
+          subscribers: nextTest,
+          payments: [res.reversalPayment, ...payments],
+          ledger: [res.ledgerEntry, ...ledgerEntries],
+        });
       } else {
         const nextSubs = state.subscribers.map((s) =>
           s.id === targetSub.id
@@ -920,10 +1094,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         {sub.previousReading} ← <strong>{sub.currentReading}</strong>
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-extrabold text-rose-700">
-                        {formatYer(sub.previousDebtYer)}
+                        {formatYer(subscriberBalanceMap.get(sub.id)?.debtYer ?? sub.previousDebtYer)}
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-bold text-emerald-700">
-                        {formatYer(sub.creditBalanceYer ?? 0)}
+                        {formatYer(subscriberBalanceMap.get(sub.id)?.creditYer ?? (sub.creditBalanceYer ?? 0))}
                       </td>
                       <td className="py-3 px-3 print:hidden">
                         <div className="flex items-center justify-center gap-1.5 flex-wrap">
@@ -1001,12 +1175,21 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     </span>{' '}
                     · المتبقي:{' '}
                     <strong className="text-rose-700 font-mono-nums">
-                      {formatYer(selectedLedgerSubscriber.previousDebtYer)}
+                      {formatYer(
+                        selectedSubscriberStatement?.finalDebtYer ??
+                          selectedLedgerSubscriber.previousDebtYer,
+                      )}
                     </strong>
-                    {(selectedLedgerSubscriber.creditBalanceYer ?? 0) > 0 && (
+                    {(selectedSubscriberStatement?.finalCreditBalanceYer ??
+                      selectedLedgerSubscriber.creditBalanceYer ??
+                      0) > 0 && (
                       <span className="mr-2 text-emerald-700 font-bold">
                         · رصيد دائن:{' '}
-                        {formatYer(selectedLedgerSubscriber.creditBalanceYer ?? 0)}
+                        {formatYer(
+                          selectedSubscriberStatement?.finalCreditBalanceYer ??
+                            selectedLedgerSubscriber.creditBalanceYer ??
+                            0,
+                        )}
                       </span>
                     )}
                   </p>
@@ -1089,7 +1272,9 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-bold text-rose-700">
-                        {entry.debitYer > 0 ? formatYer(entry.debitYer) : '—'}
+                        {entry.debitYer > 0 || entry.entryType === 'opening_balance'
+                          ? formatYer(entry.debitYer)
+                          : '—'}
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-bold text-emerald-700">
                         {entry.creditYer > 0 ? formatYer(entry.creditYer) : '—'}
@@ -1231,7 +1416,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs">
                 <span className="text-slate-600 font-bold">المتأخرات الحالية:</span>
                 <span className="font-mono-nums font-extrabold text-rose-700 text-sm">
-                  {formatYer(payingSubscriber.previousDebtYer)}
+                  {formatYer(
+                    subscriberBalanceMap.get(payingSubscriber.id)?.debtYer ??
+                      payingSubscriber.previousDebtYer,
+                  )}
                 </span>
               </div>
 
@@ -1333,7 +1521,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             </h3>
             <p className="text-xs text-slate-600">
               المشترك: <strong>{editingMeterSub.subscriberName}</strong> · تبقى المتأخرات (
-              {formatYer(editingMeterSub.previousDebtYer)}) ورقم المشترك كما هما.
+              {formatYer(
+                subscriberBalanceMap.get(editingMeterSub.id)?.debtYer ??
+                  editingMeterSub.previousDebtYer,
+              )}) ورقم المشترك كما هما.
             </p>
             <form onSubmit={handleSaveMeterReplacement} className="space-y-3">
               <input
