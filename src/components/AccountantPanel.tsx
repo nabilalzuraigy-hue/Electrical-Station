@@ -22,6 +22,8 @@ import {
   createReversingPaymentEntry,
   exportDailyReconciliationExcel,
   exportSubscriberLedgerExcel,
+  mergeLedgerLists,
+  mergePaymentLists,
   syncCorrectedSubscriberBalance,
   fetchStationAccountingInitial,
   getSubscriberNumber,
@@ -340,13 +342,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
   ]);
 
   const repairedBalancesRef = useRef<Set<string>>(new Set());
+  const inFlightBalanceSyncRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (useTestLedger && !officialStarted) return;
     let changedLocally = false;
     const nextSubscribers = state.subscribers.map((sub) => {
       const bal = subscriberBalanceMap.get(sub.id);
-      if (!bal || !bal.hasReversal || !bal.hasMovements) return sub;
+      if (!bal || !bal.hasMovements) return sub;
       const debtDiff = Math.abs(bal.debtYer - (Number(sub.previousDebtYer) || 0));
       const creditDiff = Math.abs(bal.creditYer - (Number(sub.creditBalanceYer) || 0));
       if (debtDiff <= 0.5 && creditDiff <= 0.5) return sub;
@@ -357,8 +360,12 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         creditBalanceYer: bal.creditYer,
       };
       const syncKey = `${sub.id}:${bal.debtYer}:${bal.creditYer}`;
-      if (isOnline && !repairedBalancesRef.current.has(syncKey)) {
-        repairedBalancesRef.current.add(syncKey);
+      if (
+        isOnline &&
+        !repairedBalancesRef.current.has(syncKey) &&
+        !inFlightBalanceSyncRef.current.has(syncKey)
+      ) {
+        inFlightBalanceSyncRef.current.add(syncKey);
         void syncCorrectedSubscriberBalance({
           stationId: state.station.stationId,
           subscriber: repairedSub,
@@ -367,16 +374,37 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           accountantId: accountant.id,
           accountantCode: accountant.activationCode,
           staffToken,
-        });
+        })
+          .then((ok) => {
+            if (ok) {
+              repairedBalancesRef.current.add(syncKey);
+            }
+          })
+          .finally(() => {
+            inFlightBalanceSyncRef.current.delete(syncKey);
+          });
       }
       return repairedSub;
     });
 
     if (changedLocally) {
-      onUpdateState({ ...state, subscribers: nextSubscribers });
+      onUpdateState({
+        ...state,
+        subscribers: nextSubscribers,
+        payments: mergePaymentLists(
+          payments.filter((p) => !p.isTest),
+          state.payments ?? [],
+        ),
+        ledger: mergeLedgerLists(
+          ledgerEntries.filter((l) => !l.isTest),
+          state.ledger ?? [],
+        ),
+      });
     }
   }, [
     subscriberBalanceMap,
+    payments,
+    ledgerEntries,
     state,
     useTestLedger,
     officialStarted,
@@ -532,7 +560,12 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               }
             : s,
         );
-        onUpdateState({ ...state, subscribers: nextSubs });
+        onUpdateState({
+          ...state,
+          subscribers: nextSubs,
+          payments: mergePaymentLists([result.payment], state.payments ?? []),
+          ledger: mergeLedgerLists([result.ledgerEntry], state.ledger ?? []),
+        });
         if (result.payment.syncStatus === 'pending' && isOnline) {
           onTriggerSilentSync?.();
         }
@@ -655,7 +688,12 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               }
             : s,
         );
-        onUpdateState({ ...state, subscribers: nextSubs });
+        onUpdateState({
+          ...state,
+          subscribers: nextSubs,
+          payments: mergePaymentLists([res.reversalPayment], state.payments ?? []),
+          ledger: mergeLedgerLists([res.ledgerEntry], state.ledger ?? []),
+        });
         if (res.reversalPayment.syncStatus === 'pending' && isOnline) {
           onTriggerSilentSync?.();
         }

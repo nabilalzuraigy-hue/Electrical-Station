@@ -7,6 +7,8 @@ import {
   deleteAccessCodeFromFirestore,
   deleteStationSubscriberFromFirestore,
   loadAdminStoreFromFirestore,
+  loadStationCloudActivityFromFirestore,
+  loadStationSubscribersFromFirestore,
   mergeCloudActivityIntoAdminBackup,
   saveAccessCodeToFirestore,
   saveAdminStoreToFirestore,
@@ -17,7 +19,7 @@ import {
 import {
   mergeAlertLists,
   mergeSubscriberRecords,
-  reconcileSubscribersWithActivity,
+  reconcileSubscribersWithFullLedger,
 } from './reconcileStation';
 import { idbDel, idbGet, idbSet } from './indexedDbCache';
 import type {
@@ -25,10 +27,12 @@ import type {
   CollectorLocationRecord,
   CollectorPermissions,
   DieselExpenseEntry,
+  LedgerEntry,
   ManagerAlert,
   MeterReading,
   PaymentReceipt,
   StationConfig,
+  StationPaymentRecord,
   Subscriber,
 } from '../types/station';
 
@@ -42,6 +46,8 @@ export interface CloudStationBucket {
   alerts: Record<string, ManagerAlert>;
   expenses: Record<string, DieselExpenseEntry>;
   collectorLocations: Record<string, CollectorLocationRecord>;
+  payments: Record<string, StationPaymentRecord>;
+  ledger: Record<string, LedgerEntry>;
 }
 
 export interface CloudAdminVault {
@@ -87,6 +93,8 @@ function emptyBucket(): CloudStationBucket {
     alerts: {},
     expenses: {},
     collectorLocations: {},
+    payments: {},
+    ledger: {},
   };
 }
 
@@ -102,6 +110,8 @@ function normalizeBucket(raw: unknown): CloudStationBucket {
       b.collectorLocations && typeof b.collectorLocations === 'object'
         ? { ...b.collectorLocations }
         : {},
+    payments: b.payments && typeof b.payments === 'object' ? { ...b.payments } : {},
+    ledger: b.ledger && typeof b.ledger === 'object' ? { ...b.ledger } : {},
   };
 }
 
@@ -544,10 +554,41 @@ export async function cloudAdminFetchStationSubscribers(
 ): Promise<Subscriber[]> {
   const vault = await loadCloudVault(true);
   const bucket = vault.stationData[stationId] ?? emptyBucket();
-  return Object.values(bucket.subscribers).map((s) => ({
-    ...s,
-    syncStatus: 'synced' as const,
-  }));
+  let liveSubs: Subscriber[] = [];
+  let liveActivity: Awaited<ReturnType<typeof loadStationCloudActivityFromFirestore>> | null = null;
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    [liveSubs, liveActivity] = await Promise.all([
+      loadStationSubscribersFromFirestore(stationId).catch(() => []),
+      loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+    ]);
+  }
+  const mergedMap: Record<string, Subscriber> = { ...bucket.subscribers };
+  for (const s of liveSubs) {
+    mergedMap[s.id] = mergeSubscriberRecords(mergedMap[s.id], s);
+  }
+  const readingsMap: Record<string, MeterReading> = { ...bucket.readings };
+  for (const r of liveActivity?.readings ?? []) readingsMap[r.id] = r;
+  const receiptsMap: Record<string, PaymentReceipt> = { ...bucket.receipts };
+  for (const rc of liveActivity?.receipts ?? []) receiptsMap[rc.id] = rc;
+  const paymentsMap: Record<string, StationPaymentRecord> = { ...bucket.payments };
+  for (const p of liveActivity?.payments ?? []) {
+    if (!p.isTest) paymentsMap[p.id] = p;
+  }
+  const ledgerMap: Record<string, LedgerEntry> = { ...bucket.ledger };
+  for (const l of liveActivity?.ledger ?? []) {
+    if (!l.isTest) ledgerMap[l.id] = l;
+  }
+
+  return reconcileSubscribersWithFullLedger({
+    subscribers: Object.values(mergedMap).map((s) => ({
+      ...s,
+      syncStatus: 'synced' as const,
+    })),
+    readings: Object.values(readingsMap),
+    receipts: Object.values(receiptsMap),
+    payments: Object.values(paymentsMap),
+    ledgerEntries: Object.values(ledgerMap),
+  });
 }
 
 export async function cloudAdminCreateManualSubscriber(params: {
@@ -761,11 +802,16 @@ export async function cloudAdminRestoreBackup(
     const mergedAlerts: Record<string, ManagerAlert> = {};
     for (const al of mergedAlertsArr) mergedAlerts[al.id] = al;
 
-    const reconciledSubsList = reconcileSubscribersWithActivity(
-      Object.values(mergedSubs),
-      Object.values(mergedReadings),
-      Object.values(mergedReceipts),
-    );
+    const mergedPayments = { ...cur.payments, ...b.payments };
+    const mergedLedger = { ...cur.ledger, ...b.ledger };
+
+    const reconciledSubsList = reconcileSubscribersWithFullLedger({
+      subscribers: Object.values(mergedSubs),
+      readings: Object.values(mergedReadings),
+      receipts: Object.values(mergedReceipts),
+      payments: Object.values(mergedPayments),
+      ledgerEntries: Object.values(mergedLedger),
+    });
     const finalSubs: Record<string, Subscriber> = {};
     for (const s of reconciledSubsList) finalSubs[s.id] = s;
 
@@ -776,6 +822,8 @@ export async function cloudAdminRestoreBackup(
       alerts: mergedAlerts,
       expenses: { ...cur.expenses, ...b.expenses },
       collectorLocations: { ...cur.collectorLocations, ...b.collectorLocations },
+      payments: mergedPayments,
+      ledger: mergedLedger,
     };
   }
 

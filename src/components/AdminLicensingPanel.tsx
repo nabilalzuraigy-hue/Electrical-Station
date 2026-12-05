@@ -51,8 +51,10 @@ import {
 import { isCloudAdminToken } from '../lib/cloudAdminStore';
 import { saveDeveloperSession } from '../lib/devicePinAuth';
 import {
+  loadStationSubscribersFromFirestore,
   loadStationTariffSettingsFromFirestore,
   saveAdminStoreToFirestore,
+  saveStationSubscriberToFirestore,
 } from '../lib/firestoreBackup';
 import {
   GLOBAL_APP_FREEZE_MESSAGE,
@@ -236,6 +238,27 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       try {
         const list = await fetchStationSubscribersAdmin(adminToken, stationId);
         setStationSubscribers(list);
+        if (isAuthorizedAdminUser(auth.currentUser) && list.length > 0) {
+          void loadStationSubscribersFromFirestore(stationId)
+            .then(async (fsList) => {
+              const fsById = new Map(fsList.map((s) => [s.id, s]));
+              const toHeal = list.filter((sub) => {
+                const raw = fsById.get(sub.id);
+                if (!raw) return false;
+                return (
+                  Math.abs((Number(raw.previousDebtYer) || 0) - (Number(sub.previousDebtYer) || 0)) > 0.5 ||
+                  Math.abs((Number(raw.creditBalanceYer) || 0) - (Number(sub.creditBalanceYer) || 0)) > 0.5
+                );
+              });
+              for (const sub of toHeal) {
+                await saveStationSubscriberToFirestore({
+                  stationId,
+                  subscriber: { ...sub, pendingAction: 'balance' },
+                }).catch(() => false);
+              }
+            })
+            .catch(() => {});
+        }
       } catch {
         setStationSubscribers([]);
       } finally {
@@ -290,7 +313,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
     if (adminToken && manualSubStationId) {
       void loadStationSubscribers(manualSubStationId);
     }
-  }, [adminToken, manualSubStationId, loadStationSubscribers]);
+  }, [adminToken, manualSubStationId, cloudSyncTick, loadStationSubscribers]);
 
   useEffect(() => {
     if (adminToken && inspectStationId) {

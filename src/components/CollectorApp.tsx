@@ -49,15 +49,24 @@ import {
   getWhatsAppInvoiceUrl,
 } from '../lib/formatters';
 import {
+  fetchStationAccountingInitial,
+  mergeLedgerLists,
+  mergePaymentLists,
+  subscribeAccountingRealtime,
+} from '../lib/accountant';
+import { reconcileSubscribersWithFullLedger } from '../lib/reconcileStation';
+import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
   type AccessCodeRecord,
   type CollectorPermissions,
   type CollectorProfile,
+  type LedgerEntry,
   type LowerReadingReason,
   type ManagerAlert,
   type MeterReading,
   type PaymentReceipt,
+  type StationPaymentRecord,
   type Subscriber,
 } from '../types/station';
 
@@ -270,6 +279,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     isClosedHouseZero: boolean;
   } | null>(null);
 
+  const [collectorPayments, setCollectorPayments] = useState<StationPaymentRecord[]>([]);
+  const [collectorLedger, setCollectorLedger] = useState<LedgerEntry[]>([]);
+
   const onUpdateStateRef = useRef(onUpdateState);
   onUpdateStateRef.current = onUpdateState;
   const stateRef = useRef(state);
@@ -320,6 +332,28 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       staffToken,
     });
   }, [isOnline, isManagerPreview, state.station.stationId, staffToken]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchStationAccountingInitial(state.station.stationId, staffToken).then((res) => {
+      if (!active) return;
+      setCollectorPayments(res.payments);
+      setCollectorLedger(res.ledger);
+    });
+    const unsubAcc = subscribeAccountingRealtime({
+      stationId: state.station.stationId,
+      onPayments: (next) => {
+        if (active) setCollectorPayments(next);
+      },
+      onLedger: (next) => {
+        if (active) setCollectorLedger(next);
+      },
+    });
+    return () => {
+      active = false;
+      unsubAcc();
+    };
+  }, [state.station.stationId, staffToken, isOnline]);
 
 
   const resolvedCollectorName =
@@ -407,9 +441,83 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     ? []
     : (activeCollector?.assignedZones ?? collectorAccess?.assignedZones ?? []);
 
+  const mergedCollectorPayments = useMemo(
+    () =>
+      mergePaymentLists(collectorPayments, state.payments ?? []).filter(
+        (p) => !p.isTest,
+      ),
+    [collectorPayments, state.payments],
+  );
+
+  const mergedCollectorLedger = useMemo(
+    () =>
+      mergeLedgerLists(collectorLedger, state.ledger ?? []).filter(
+        (l) => !l.isTest,
+      ),
+    [collectorLedger, state.ledger],
+  );
+
+  const effectiveSubscribers = useMemo(() => {
+    if (mergedCollectorPayments.length === 0 && mergedCollectorLedger.length === 0) {
+      return state.subscribers;
+    }
+    return reconcileSubscribersWithFullLedger({
+      subscribers: state.subscribers,
+      readings: state.readings,
+      receipts: state.receipts,
+      payments: mergedCollectorPayments,
+      ledgerEntries: mergedCollectorLedger,
+    });
+  }, [
+    state.subscribers,
+    state.readings,
+    state.receipts,
+    mergedCollectorPayments,
+    mergedCollectorLedger,
+  ]);
+
+  stateRef.current = {
+    ...state,
+    subscribers: effectiveSubscribers,
+    payments: mergedCollectorPayments,
+    ledger: mergedCollectorLedger,
+  };
+
+  useEffect(() => {
+    if (mergedCollectorPayments.length === 0 && mergedCollectorLedger.length === 0) return;
+    let changed = false;
+    for (let i = 0; i < effectiveSubscribers.length; i++) {
+      const rec = effectiveSubscribers[i];
+      const orig = state.subscribers[i];
+      if (!orig || orig.id !== rec.id) continue;
+      if (
+        Math.abs((Number(rec.previousDebtYer) || 0) - (Number(orig.previousDebtYer) || 0)) > 0.5 ||
+        Math.abs((Number(rec.creditBalanceYer) || 0) - (Number(orig.creditBalanceYer) || 0)) > 0.5
+      ) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      const next = {
+        ...state,
+        subscribers: effectiveSubscribers,
+        payments: mergedCollectorPayments,
+        ledger: mergedCollectorLedger,
+      };
+      onUpdateStateRef.current(next);
+      void saveStationLocalState(next);
+    }
+  }, [
+    effectiveSubscribers,
+    mergedCollectorPayments,
+    mergedCollectorLedger,
+    state,
+  ]);
+
   const zones = useMemo(() => {
     const s = new Set<string>();
-    state.subscribers.forEach((sub) => {
+    effectiveSubscribers.forEach((sub) => {
       if (
         subscriberMatchesAssignedZones(
           sub.zoneStreet,
@@ -421,11 +529,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       }
     });
     return Array.from(s);
-  }, [state.subscribers, assignedZones]);
+  }, [effectiveSubscribers, assignedZones]);
 
   const routeSubscribers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return state.subscribers.filter((sub) => {
+    return effectiveSubscribers.filter((sub) => {
       if (
         !subscriberMatchesAssignedZones(
           sub.zoneStreet,
@@ -447,7 +555,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         sub.phone.includes(q)
       );
     });
-  }, [state.subscribers, searchTerm, selectedZone, assignedZones]);
+  }, [effectiveSubscribers, searchTerm, selectedZone, assignedZones]);
 
   const selectedSubscriber: Subscriber | undefined = useMemo(
     () => routeSubscribers.find((s) => s.id === selectedSubscriberId),
@@ -461,12 +569,12 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     const rc = state.receipts.filter(
       (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
     ).length;
-    const s = state.subscribers.filter((x) => x.syncStatus === 'pending').length;
+    const s = effectiveSubscribers.filter((x) => x.syncStatus === 'pending').length;
     const al = (state.alerts ?? []).filter(
       (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
     ).length;
     return r + rc + s + al;
-  }, [state]);
+  }, [state, effectiveSubscribers]);
 
   const currentLocalPhotoEntry = useMemo(() => {
     if (currentPhotoEntryId) {

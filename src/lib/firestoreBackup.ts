@@ -26,8 +26,12 @@ import {
 } from './firebase';
 import {
   mergeSubscriberRecords,
-  reconcileSubscribersWithActivity,
+  reconcileSubscribersWithFullLedger,
 } from './reconcileStation';
+import {
+  mapFirestoreLedgerDoc,
+  mapFirestorePaymentDoc,
+} from './accountant';
 import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
@@ -37,10 +41,12 @@ import {
   type CollectorPermissions,
   type CollectorProfile,
   type DieselExpenseEntry,
+  type LedgerEntry,
   type ManagerAlert,
   type MeterReading,
   type PaymentReceipt,
   type StationConfig,
+  type StationPaymentRecord,
   type StationTariffSettings,
   type Subscriber,
 } from '../types/station';
@@ -71,6 +77,8 @@ export interface StaffVaultPayload {
   alerts: ManagerAlert[];
   expenses: DieselExpenseEntry[];
   collectorLocations: CollectorLocationRecord[];
+  payments?: StationPaymentRecord[];
+  ledger?: LedgerEntry[];
 }
 
 const MAX_CHUNK_CHARS = 380000;
@@ -138,6 +146,8 @@ interface RawStationBucket {
   alerts?: Record<string, ManagerAlert>;
   expenses?: Record<string, DieselExpenseEntry>;
   collectorLocations?: Record<string, CollectorLocationRecord>;
+  payments?: Record<string, StationPaymentRecord>;
+  ledger?: Record<string, LedgerEntry>;
 }
 
 function stripPhotosFromStationBucket(bucket: unknown): RawStationBucket {
@@ -626,19 +636,24 @@ export async function syncStaffCachesToFirestore(
               const safeSubId = sanitizeVaultDocId(sub.id);
               const curFs = existingMap.get(safeSubId);
               const curHasName = Boolean(curFs && String(curFs.subscriberName ?? '').trim().length >= 2);
-              if (curHasName) return;
+              const targetDebt = Math.max(0, Math.round(Number(sub.previousDebtYer) || 0));
+              const targetCredit = Math.max(0, Math.round(Number(sub.creditBalanceYer) || 0));
+              if (curHasName) {
+                const fsDebt = Math.max(0, Math.round(Number(curFs?.previousDebtYer) || 0));
+                const fsCredit = Math.max(0, Math.round(Number(curFs?.creditBalanceYer) || 0));
+                if (Math.abs(targetDebt - fsDebt) > 0.5 || Math.abs(targetCredit - fsCredit) > 0.5) {
+                  await updateDoc(doc(db, 'stations', safeStationId, 'subscribers', safeSubId), {
+                    previousDebtYer: targetDebt,
+                    creditBalanceYer: targetCredit,
+                    updatedAt: serverTimestamp(),
+                  }).catch(() => {});
+                }
+                return;
+              }
 
               const subNum = String(sub.subscriberNumber || sub.id.replace(/^sub_/, '')).trim().slice(0, 40);
               const prevRd = Math.max(0, Number(sub.previousReading) || 0);
               const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
-              const debt =
-                curFs && typeof curFs.previousDebtYer === 'number'
-                  ? Math.max(0, Number(curFs.previousDebtYer))
-                  : Math.max(0, Number(sub.previousDebtYer) || 0);
-              const credit =
-                curFs && typeof curFs.creditBalanceYer === 'number'
-                  ? Math.max(0, Number(curFs.creditBalanceYer))
-                  : Math.max(0, Number(sub.creditBalanceYer) || 0);
 
               await setDoc(doc(db, 'stations', safeStationId, 'subscribers', safeSubId), {
                 ...(subNum ? { subscriberNumber: subNum } : {}),
@@ -652,8 +667,8 @@ export async function syncStaffCachesToFirestore(
                 phone: String(sub.phone ?? '').trim().slice(0, 25),
                 previousReading: prevRd,
                 currentReading: curRd,
-                previousDebtYer: debt,
-                creditBalanceYer: credit,
+                previousDebtYer: targetDebt,
+                creditBalanceYer: targetCredit,
                 zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
                 sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
                 ...(mgrCode ? { managerCode: normalizeCodeForHash(mgrCode) } : {}),
@@ -999,6 +1014,8 @@ export async function loadStaffVaultFromFirestore(
         alerts: [],
         expenses: [],
         collectorLocations: [],
+        payments: [],
+        ledger: [],
       };
     }
 
@@ -1036,7 +1053,7 @@ export async function loadStaffVaultFromFirestore(
       data.stationDataJson || '{}',
     ) as RawStationBucket;
 
-    const subscribers = Object.values(bucket.subscribers ?? {});
+    const rawSubscribers = Object.values(bucket.subscribers ?? {});
     const readings = Object.values(bucket.readings ?? {}).sort((a, b) =>
       String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
     );
@@ -1056,6 +1073,19 @@ export async function loadStaffVaultFromFirestore(
     ).sort((a, b) =>
       String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')),
     );
+    const payments = Object.values(bucket.payments ?? {})
+      .filter((p) => !p.isTest)
+      .sort((a, b) => String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')));
+    const ledger = Object.values(bucket.ledger ?? {})
+      .filter((l) => !l.isTest)
+      .sort((a, b) => String(b.date || b.createdAt || '').localeCompare(String(a.date || a.createdAt || '')));
+    const subscribers = reconcileSubscribersWithFullLedger({
+      subscribers: rawSubscribers,
+      readings,
+      receipts,
+      payments,
+      ledgerEntries: ledger,
+    });
 
     return {
       access,
@@ -1067,6 +1097,8 @@ export async function loadStaffVaultFromFirestore(
       alerts,
       expenses,
       collectorLocations,
+      payments,
+      ledger,
     };
   } catch {
     return null;
@@ -1379,6 +1411,8 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
   receipts: PaymentReceipt[];
   alerts: ManagerAlert[];
   collectorLocations: CollectorLocationRecord[];
+  payments: StationPaymentRecord[];
+  ledger: LedgerEntry[];
 }> {
   const safeId = sanitizeVaultDocId(stationId);
   const fetchCol = async (subName: string) => {
@@ -1393,11 +1427,13 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
     }
   };
 
-  const [rdSnap, rcSnap, alSnap, locSnap] = await Promise.all([
+  const [rdSnap, rcSnap, alSnap, locSnap, paySnap, ledSnap] = await Promise.all([
     fetchCol('readings'),
     fetchCol('receipts'),
     fetchCol('alerts'),
     fetchCol('collectorLocations'),
+    fetchCol('payments'),
+    fetchCol('ledger'),
   ]);
 
   const readings: MeterReading[] = [];
@@ -1518,12 +1554,30 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
     });
   });
 
+  const payments: StationPaymentRecord[] = [];
+  paySnap?.forEach((d) => {
+    const mapped = mapFirestorePaymentDoc(d.id, safeId, d.data() as Record<string, unknown>);
+    if (!mapped.isTest) {
+      payments.push(mapped);
+    }
+  });
+
+  const ledger: LedgerEntry[] = [];
+  ledSnap?.forEach((d) => {
+    const mapped = mapFirestoreLedgerDoc(d.id, safeId, d.data() as Record<string, unknown>);
+    if (!mapped.isTest) {
+      ledger.push(mapped);
+    }
+  });
+
   readings.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
   receipts.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
   alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   collectorLocations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  payments.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+  ledger.sort((a, b) => String(b.date || b.createdAt).localeCompare(String(a.date || a.createdAt)));
 
-  return { readings, receipts, alerts, collectorLocations };
+  return { readings, receipts, alerts, collectorLocations, payments, ledger };
 }
 
 export async function mergeCloudActivityIntoAdminBackup(
@@ -1663,12 +1717,34 @@ export async function mergeCloudActivityIntoAdminBackup(
           }
         }
 
+        const paymentsMap: Record<string, StationPaymentRecord> = {};
+        for (const [k, v] of Object.entries(rawBucket.payments ?? {})) {
+          if (v && !v.isTest) paymentsMap[k] = v;
+        }
+        for (const p of activity.payments) {
+          if (!p.isTest) {
+            paymentsMap[p.id] = { ...p, syncStatus: 'synced' };
+          }
+        }
+
+        const ledgerMap: Record<string, LedgerEntry> = {};
+        for (const [k, v] of Object.entries(rawBucket.ledger ?? {})) {
+          if (v && !v.isTest) ledgerMap[k] = v;
+        }
+        for (const l of activity.ledger) {
+          if (!l.isTest) {
+            ledgerMap[l.id] = { ...l, syncStatus: 'synced' };
+          }
+        }
+
         const subsList = Object.values(baseSubsMap);
-        const reconciledSubs = reconcileSubscribersWithActivity(
-          subsList,
-          Object.values(readingsMap),
-          Object.values(receiptsMap),
-        );
+        const reconciledSubs = reconcileSubscribersWithFullLedger({
+          subscribers: subsList,
+          readings: Object.values(readingsMap),
+          receipts: Object.values(receiptsMap),
+          payments: Object.values(paymentsMap),
+          ledgerEntries: Object.values(ledgerMap),
+        });
         const subscribersMap: Record<string, Subscriber> = {};
         for (const s of reconciledSubs) {
           subscribersMap[s.id] = s;
@@ -1681,6 +1757,8 @@ export async function mergeCloudActivityIntoAdminBackup(
           receipts: receiptsMap,
           alerts: alertsMap,
           collectorLocations: locsMap,
+          payments: paymentsMap,
+          ledger: ledgerMap,
         };
       } catch {
         // Keep original station bucket if Firestore subcollection fetch fails
@@ -2054,9 +2132,27 @@ export async function saveStationSubscriberToFirestore(params: {
         meterNumber: cleanMeter,
         needsMeterNumberCompletion: !cleanMeter,
         needsMeterReview: Boolean(params.subscriber.needsMeterReview),
-        ...(mgrCode ? { managerCode: mgrCode } : {}),
-        ...(params.accountantId ? { accountantId: params.accountantId } : {}),
-        ...(accCode ? { accountantCode: accCode } : {}),
+        ...(mgrCode
+          ? { managerCode: mgrCode }
+          : {
+              ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+              ...(accCode ? { accountantCode: accCode } : {}),
+            }),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    }
+
+    if (hasValidExisting && params.subscriber.pendingAction === 'balance') {
+      await updateDoc(subRef, {
+        previousDebtYer: Math.max(0, Math.round(Number(params.subscriber.previousDebtYer) || 0)),
+        creditBalanceYer: Math.max(0, Math.round(Number(params.subscriber.creditBalanceYer) || 0)),
+        ...(mgrCode
+          ? { managerCode: mgrCode }
+          : {
+              ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+              ...(accCode ? { accountantCode: accCode } : {}),
+            }),
         updatedAt: serverTimestamp(),
       });
       return true;
@@ -2334,6 +2430,8 @@ export interface RealtimeSyncSubscriptionParams {
     collectors?: CollectorProfile[];
     subscribers?: Subscriber[];
     station?: StationConfig;
+    payments?: StationPaymentRecord[];
+    ledger?: LedgerEntry[];
   }) => void;
   onCollectorAccessUpdate?: (update: {
     active: boolean;
@@ -2557,6 +2655,55 @@ export function subscribeRoleRealtimeSync(
         });
         runGuarded(() => {
           params.onActivityUpdate?.({ subscribers });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  // 6c. Payments & Ledger live listeners (reflects reversals and manual payments across all panels)
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'payments'),
+      (snap) => {
+        const payments: StationPaymentRecord[] = [];
+        snap.forEach((d) => {
+          const mapped = mapFirestorePaymentDoc(
+            d.id,
+            safeStationId,
+            d.data() as Record<string, unknown>,
+          );
+          if (!mapped.isTest) {
+            payments.push(mapped);
+          }
+        });
+        payments.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+        runGuarded(() => {
+          params.onActivityUpdate?.({ payments });
+        });
+      },
+      () => {},
+    ),
+  );
+
+  unsubscribers.push(
+    onSnapshot(
+      collection(db, 'stations', safeStationId, 'ledger'),
+      (snap) => {
+        const ledger: LedgerEntry[] = [];
+        snap.forEach((d) => {
+          const mapped = mapFirestoreLedgerDoc(
+            d.id,
+            safeStationId,
+            d.data() as Record<string, unknown>,
+          );
+          if (!mapped.isTest) {
+            ledger.push(mapped);
+          }
+        });
+        ledger.sort((a, b) => String(b.date || b.createdAt).localeCompare(String(a.date || a.createdAt)));
+        runGuarded(() => {
+          params.onActivityUpdate?.({ ledger });
         });
       },
       () => {},

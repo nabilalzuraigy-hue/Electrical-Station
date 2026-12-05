@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -38,8 +38,12 @@ import {
 import { isTestSubscriberNumber } from '../lib/testMode';
 import {
   fetchStationAccountingInitial,
+  mergeLedgerLists,
+  mergePaymentLists,
   subscribeAccountingRealtime,
+  syncCorrectedSubscriberBalance,
 } from '../lib/accountant';
+import { reconcileSubscribersWithFullLedger } from '../lib/reconcileStation';
 import { CollectorTrackingMap } from './CollectorTrackingMap';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import {
@@ -52,6 +56,7 @@ import {
   resolveCollectorPermissionMode,
   type CollectorPermissionMode,
   type CollectorProfile,
+  type LedgerEntry,
   type LowerReadingReason,
   type ManagerAlert,
   type MeterMatchRecord,
@@ -147,6 +152,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [matchFilter, setMatchFilter] = useState<'all' | 'mismatches'>('all');
   const [reviewingMatchId, setReviewingMatchId] = useState<string | null>(null);
   const [stationPayments, setStationPayments] = useState<StationPaymentRecord[]>([]);
+  const [stationLedger, setStationLedger] = useState<LedgerEntry[]>([]);
 
   const [stationName, setStationName] = useState(state.station.stationName);
   const [kwhPrice, setKwhPrice] = useState(String(state.station.kwhPriceYer));
@@ -210,14 +216,18 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   useEffect(() => {
     let active = true;
     void fetchStationAccountingInitial(state.station.stationId, staffToken).then((res) => {
-      if (active) setStationPayments(res.payments);
+      if (!active) return;
+      setStationPayments(res.payments);
+      setStationLedger(res.ledger);
     });
     const unsubAcc = subscribeAccountingRealtime({
       stationId: state.station.stationId,
       onPayments: (next) => {
         if (active) setStationPayments(next);
       },
-      onLedger: () => {},
+      onLedger: (next) => {
+        if (active) setStationLedger(next);
+      },
     });
     return () => {
       active = false;
@@ -225,14 +235,113 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     };
   }, [state.station.stationId, isOnline, staffToken, state.station.updatedAt]);
 
+  const mergedPayments = useMemo(
+    () =>
+      mergePaymentLists(stationPayments, state.payments ?? []).filter(
+        (p) => !p.isTest,
+      ),
+    [stationPayments, state.payments],
+  );
+
+  const mergedLedger = useMemo(
+    () =>
+      mergeLedgerLists(stationLedger, state.ledger ?? []).filter(
+        (l) => !l.isTest,
+      ),
+    [stationLedger, state.ledger],
+  );
+
+  const reconciledSubscribers = useMemo(() => {
+    if (mergedPayments.length === 0 && mergedLedger.length === 0) {
+      return state.subscribers;
+    }
+    return reconcileSubscribersWithFullLedger({
+      subscribers: state.subscribers,
+      readings: state.readings,
+      receipts: state.receipts,
+      payments: mergedPayments,
+      ledgerEntries: mergedLedger,
+    });
+  }, [
+    state.subscribers,
+    state.readings,
+    state.receipts,
+    mergedPayments,
+    mergedLedger,
+  ]);
+
+  const repairedManagerBalancesRef = useRef<Set<string>>(new Set());
+  const inFlightManagerSyncRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (mergedPayments.length === 0 && mergedLedger.length === 0) return;
+    const effectiveMgrCode = (managerCode || state.station.licenseCode || '').trim();
+    let changed = false;
+    for (let i = 0; i < reconciledSubscribers.length; i++) {
+      const rec = reconciledSubscribers[i];
+      const orig = state.subscribers[i];
+      if (!orig || orig.id !== rec.id) continue;
+      const debtDiff = Math.abs(
+        (Number(rec.previousDebtYer) || 0) - (Number(orig.previousDebtYer) || 0),
+      );
+      const creditDiff = Math.abs(
+        (Number(rec.creditBalanceYer) || 0) - (Number(orig.creditBalanceYer) || 0),
+      );
+      if (debtDiff > 0.5 || creditDiff > 0.5) {
+        changed = true;
+        const syncKey = `${rec.id}:${rec.previousDebtYer}:${rec.creditBalanceYer ?? 0}`;
+        if (
+          isOnline &&
+          !repairedManagerBalancesRef.current.has(syncKey) &&
+          !inFlightManagerSyncRef.current.has(syncKey)
+        ) {
+          inFlightManagerSyncRef.current.add(syncKey);
+          void syncCorrectedSubscriberBalance({
+            stationId: state.station.stationId,
+            subscriber: rec,
+            previousDebtYer: rec.previousDebtYer,
+            creditBalanceYer: rec.creditBalanceYer ?? 0,
+            ...(effectiveMgrCode ? { managerCode: effectiveMgrCode } : {}),
+            staffToken,
+          })
+            .then((ok) => {
+              if (ok) {
+                repairedManagerBalancesRef.current.add(syncKey);
+              }
+            })
+            .finally(() => {
+              inFlightManagerSyncRef.current.delete(syncKey);
+            });
+        }
+      }
+    }
+    if (changed) {
+      onUpdateState({
+        ...state,
+        subscribers: reconciledSubscribers,
+        payments: mergedPayments,
+        ledger: mergedLedger,
+      });
+    }
+  }, [
+    reconciledSubscribers,
+    mergedPayments,
+    mergedLedger,
+    state,
+    isOnline,
+    managerCode,
+    staffToken,
+    onUpdateState,
+  ]);
+
   const officialSubscribers = useMemo(
     () =>
-      state.subscribers.filter((s) => {
+      reconciledSubscribers.filter((s) => {
         if (s.id.startsWith('test_')) return false;
         const num = s.subscriberNumber || s.id.replace(/^sub_/, '');
         return !isTestSubscriberNumber(num);
       }),
-    [state.subscribers],
+    [reconciledSubscribers],
   );
 
   const metrics = useMemo(() => {
@@ -262,17 +371,17 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       (sum, rc) => sum + rc.amountPaidYer,
       0,
     );
-    const accountantCollectedCash = stationPayments
+    const accountantCollectedCash = mergedPayments
       .filter((p) => !p.isTest && p.recordedByRole !== 'collector')
       .reduce((sum, p) => sum + (Number(p.amountPaidYer) || 0), 0);
     const totalCollectedCash = collectorCollectedCash + accountantCollectedCash;
 
-    const totalUnpaidDebts = state.subscribers.reduce(
+    const totalUnpaidDebts = reconciledSubscribers.reduce(
       (sum, s) => sum + s.previousDebtYer,
       0,
     );
     const pendingSyncCount =
-      state.subscribers.filter((s) => s.syncStatus === 'pending').length +
+      reconciledSubscribers.filter((s) => s.syncStatus === 'pending').length +
       state.readings.filter((r) => r.syncStatus === 'pending').length +
       state.receipts.filter((rc) => rc.syncStatus === 'pending').length;
 
@@ -288,19 +397,19 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       totalUnpaidDebts,
       pendingSyncCount,
     };
-  }, [state, officialSubscribers.length, stationPayments]);
+  }, [state, officialSubscribers.length, mergedPayments, reconciledSubscribers]);
 
   const zones = useMemo(() => {
     const set = new Set<string>();
-    state.subscribers.forEach((s) => set.add(s.zoneStreet || 'عام'));
+    reconciledSubscribers.forEach((s) => set.add(s.zoneStreet || 'عام'));
     return Array.from(set);
-  }, [state.subscribers]);
+  }, [reconciledSubscribers]);
 
   const zoneLossRows = useMemo(() => {
     const subsByZone = new Map<string, number>();
     const subToZone = new Map<string, string>();
 
-    state.subscribers.forEach((sub) => {
+    reconciledSubscribers.forEach((sub) => {
       const z = sub.zoneStreet?.trim() || 'عام';
       subToZone.set(sub.id, z);
       subsByZone.set(z, (subsByZone.get(z) ?? 0) + 1);
@@ -410,7 +519,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       return (b.lossPercent ?? -1) - (a.lossPercent ?? -1);
     });
   }, [
-    state.subscribers,
+    reconciledSubscribers,
     state.readings,
     state.station.mainGeneratorKwh,
     state.station.zoneGeneratorKwh,
@@ -435,7 +544,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   const filteredSubscribers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return state.subscribers.filter((sub) => {
+    return reconciledSubscribers.filter((sub) => {
       if (zoneFilter !== 'all' && sub.zoneStreet !== zoneFilter) return false;
       if (!q) return true;
       const subNum = (sub.subscriberNumber || sub.id.replace(/^sub_/, '')).toLowerCase();
@@ -446,7 +555,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         sub.zoneStreet.toLowerCase().includes(q)
       );
     });
-  }, [state.subscribers, searchQuery, zoneFilter]);
+  }, [reconciledSubscribers, searchQuery, zoneFilter]);
 
   const sortedAlerts = useMemo(() => {
     const all = [...(state.alerts ?? [])].sort((a, b) =>
@@ -1127,7 +1236,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             }`}
           />
           <span className="leading-snug">
-            سجل المشتركين ({state.subscribers.length})
+            سجل المشتركين ({reconciledSubscribers.length})
           </span>
         </button>
       </nav>
