@@ -7,7 +7,7 @@ import {
   type StationPaymentRecord,
   type Subscriber,
   type TestSubscriberRecord,
-} from '../types/station';
+} from '../types/station.ts';
 
 function dedupeStrings(items: string[] | undefined): string[] {
   if (!items || items.length === 0) return [];
