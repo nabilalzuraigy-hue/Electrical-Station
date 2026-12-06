@@ -235,6 +235,28 @@ export async function cloudAdminOverview(forceServer = false): Promise<{
   return { stations, codes };
 }
 
+export async function cloudAdminLookupAccessCode(codeInput: string): Promise<{
+  access: AccessCodeRecord;
+  station: StationConfig;
+  collectors: AccessCodeRecord[];
+  bucket: CloudStationBucket;
+} | null> {
+  const code = normalizeCode(codeInput);
+  if (code.length < 4) return null;
+  const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY);
+  if (!cached) return null;
+  const vault = normalizeVault(cached);
+  const access = vault.codes[code];
+  if (!access) return null;
+  const station = vault.stations[access.stationId];
+  if (!station) return null;
+  const collectors = Object.values(vault.codes).filter(
+    (c) => c.stationId === station.stationId && c.role === 'collector',
+  );
+  const bucket = vault.stationData[station.stationId] ?? emptyBucket();
+  return { access, station, collectors, bucket };
+}
+
 export async function cloudAdminCreateStation(params: {
   stationName: string;
   kwhPriceYer?: number;

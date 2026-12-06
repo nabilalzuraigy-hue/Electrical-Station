@@ -56,6 +56,7 @@ import {
   cloudAdminFetchStationDetails,
   cloudAdminFetchStationSubscribers,
   cloudAdminGenerateAccessCode,
+  cloudAdminLookupAccessCode,
   cloudAdminOverview,
   cloudAdminResetCodePin,
   cloudAdminRestoreBackup,
@@ -180,6 +181,16 @@ async function withCloudAdmin<T>(
 // ============================================================
 // Developer Admin API (Server-verified scrypt / Cloud Firestore Admin)
 // ============================================================
+
+export async function hasLiveExpressBackend(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/admin/status');
+    const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+    return res.ok && contentType.includes('application/json');
+  } catch {
+    return false;
+  }
+}
 
 export async function getAdminStatus(): Promise<{ configured: boolean }> {
   try {
@@ -1651,6 +1662,73 @@ export async function loginUnified(
           state: merged,
         };
       }
+      const localVaultMatch = await cloudAdminLookupAccessCode(codeCand);
+      if (localVaultMatch) {
+        if (!localVaultMatch.access.active) {
+          throw new Error(
+            localVaultMatch.access.role === 'collector' ||
+              localVaultMatch.access.role === 'accountant'
+              ? 'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة'
+              : 'هذا الكود موقوف حالياً من الإدارة.',
+          );
+        }
+        if (localVaultMatch.station.licenseStatus !== 'active') {
+          throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
+        }
+        const stationId = localVaultMatch.station.stationId;
+        const localAcc = await loadStationAccountingLocal(stationId).catch(() => ({
+          payments: [],
+          ledger: [],
+        }));
+        const cloudState = mapServerState({
+          station: localVaultMatch.station,
+          collectors: localVaultMatch.collectors,
+          subscribers: Object.values(localVaultMatch.bucket.subscribers),
+          readings: Object.values(localVaultMatch.bucket.readings),
+          receipts: Object.values(localVaultMatch.bucket.receipts),
+          alerts: Object.values(localVaultMatch.bucket.alerts),
+          expenses: Object.values(localVaultMatch.bucket.expenses),
+          collectorLocations: Object.values(localVaultMatch.bucket.collectorLocations),
+          payments: mergePaymentLists(
+            Object.values(localVaultMatch.bucket.payments),
+            localAcc.payments,
+          ),
+          ledger: mergeLedgerLists(
+            Object.values(localVaultMatch.bucket.ledger),
+            localAcc.ledger,
+          ),
+        });
+        const local = await loadStationLocalState(stationId);
+        const merged = mergeLocalPendingWithCloud(local, cloudState);
+        await saveStationLocalState(merged);
+        if (localVaultMatch.access.role === 'accountant') {
+          const accProfile: AccountantProfile = {
+            id: localVaultMatch.access.accountantId || `acc_code_${codeCand}`,
+            stationId: cloudState.station.stationId,
+            stationName: cloudState.station.stationName,
+            name: localVaultMatch.access.name || 'محاسب المحطة',
+            phone: localVaultMatch.access.phone || '',
+            active: true,
+            activationCode: codeCand,
+            createdBy: localVaultMatch.access.createdBy,
+            createdAt: localVaultMatch.access.createdAt,
+            updatedAt: localVaultMatch.access.updatedAt,
+          };
+          return {
+            kind: 'accountant',
+            token: `cloud_${codeCand}`,
+            access: localVaultMatch.access,
+            accountant: accProfile,
+            state: merged,
+          };
+        }
+        return {
+          kind: 'staff',
+          token: `cloud_${codeCand}`,
+          access: localVaultMatch.access,
+          state: merged,
+        };
+      }
     }
 
     if (primaryErr instanceof StaticHostingNoBackendError) {
@@ -1859,6 +1937,77 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         state: merged,
       };
     }
+    const localVaultMatch = await cloudAdminLookupAccessCode(code);
+    if (localVaultMatch) {
+      const effectiveActive = cloudCodeDoc
+        ? cloudCodeDoc.active
+        : localVaultMatch.access.active;
+      if (!effectiveActive) {
+        throw new Error(
+          localVaultMatch.access.role === 'collector' ||
+            localVaultMatch.access.role === 'accountant'
+            ? 'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة'
+            : 'تم إلغاء تفعيل هذا الكود من الإدارة.',
+        );
+      }
+      if (localVaultMatch.station.licenseStatus !== 'active') {
+        throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
+      }
+      const stationId = localVaultMatch.station.stationId;
+      const localAcc = await loadStationAccountingLocal(stationId).catch(() => ({
+        payments: [],
+        ledger: [],
+      }));
+      const cloudState = mapServerState({
+        station: localVaultMatch.station,
+        collectors: localVaultMatch.collectors,
+        subscribers: Object.values(localVaultMatch.bucket.subscribers),
+        readings: Object.values(localVaultMatch.bucket.readings),
+        receipts: Object.values(localVaultMatch.bucket.receipts),
+        alerts: Object.values(localVaultMatch.bucket.alerts),
+        expenses: Object.values(localVaultMatch.bucket.expenses),
+        collectorLocations: Object.values(localVaultMatch.bucket.collectorLocations),
+        payments: mergePaymentLists(
+          Object.values(localVaultMatch.bucket.payments),
+          localAcc.payments,
+        ),
+        ledger: mergeLedgerLists(
+          Object.values(localVaultMatch.bucket.ledger),
+          localAcc.ledger,
+        ),
+      });
+      const local = await loadStationLocalState(stationId);
+      const merged = mergeLocalPendingWithCloud(local, cloudState);
+      await saveStationLocalState(merged);
+      const accessOut: AccessCodeRecord = {
+        ...localVaultMatch.access,
+        active: effectiveActive,
+        pinResetAt:
+          cloudCodeDoc?.pinResetAt ?? localVaultMatch.access.pinResetAt ?? null,
+      };
+      const accountantOut: AccountantProfile | undefined =
+        accessOut.role === 'accountant'
+          ? {
+              id: accessOut.accountantId || `acc_code_${code}`,
+              stationId: cloudState.station.stationId,
+              stationName: cloudState.station.stationName,
+              name: accessOut.name || 'محاسب المحطة',
+              phone: accessOut.phone || '',
+              active: true,
+              activationCode: code,
+              createdBy: accessOut.createdBy,
+              createdAt: accessOut.createdAt,
+              updatedAt: accessOut.updatedAt,
+            }
+          : undefined;
+      return {
+        token: `cloud_${code}`,
+        access: accessOut,
+        ...(accountantOut ? { accountant: accountantOut } : {}),
+        state: merged,
+      };
+    }
+
     if (err instanceof StaticHostingNoBackendError) {
       throw new Error('كود التفعيل غير صحيح أو غير محفوظ بعد في السحابة.');
     }

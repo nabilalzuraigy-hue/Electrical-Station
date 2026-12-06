@@ -37,6 +37,7 @@ import {
   applyTariffSettingsToState,
   clearSilentSyncRetryTimer,
   fetchCloudAutoBackup,
+  hasLiveExpressBackend,
   mergeRealtimeActivityIntoState,
   refreshStationState,
   restoreCloudAutoBackup,
@@ -152,8 +153,12 @@ function StationWorkspace() {
         const savedDev = await loadDeveloperSession();
         if (!active) return;
         if (savedDev?.token) {
-          setAdminToken(savedDev.token);
-          setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
+          if (isCloudAdminToken(savedDev.token) && (await hasLiveExpressBackend())) {
+            await clearDeveloperSession();
+          } else {
+            setAdminToken(savedDev.token);
+            setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
+          }
         }
       } catch {
         // Non-blocking on startup
