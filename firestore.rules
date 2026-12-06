@@ -57,6 +57,17 @@ service cloud.firestore {
         get(/databases/$(database)/documents/codes/$(code)).data.role == 'accountant';
     }
 
+    function isActiveCollectorCodeForStation(code, stationId) {
+      return isActiveCodeForStation(code, stationId) &&
+        get(/databases/$(database)/documents/codes/$(code)).data.role == 'collector';
+    }
+
+    function collectorCodeHasPermission(code, stationId, permKey) {
+      return isActiveCollectorCodeForStation(code, stationId) &&
+        (!('permissions' in get(/databases/$(database)/documents/codes/$(code)).data) ||
+         get(/databases/$(database)/documents/codes/$(code)).data.permissions[permKey] == true);
+    }
+
     function isStationActive(stationId) {
       return exists(/databases/$(database)/documents/stations/$(stationId)) &&
         get(/databases/$(database)/documents/stations/$(stationId)).data.licenseStatus == 'active';
@@ -269,7 +280,7 @@ service cloud.firestore {
 
     function isValidSubscriber(data) {
       return data.keys().hasAll(['meterNumber', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'updatedAt'])
-        && data.keys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'managerCode', 'accountantId', 'accountantCode', 'updatedAt'])
+        && data.keys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'managerCode', 'accountantId', 'accountantCode', 'collectorCode', 'updatedAt'])
         && (!('subscriberNumber' in data) || (data.subscriberNumber is string && data.subscriberNumber.size() >= 1 && data.subscriberNumber.size() <= 40))
         && data.meterNumber is string && data.meterNumber.size() <= 40
         && (!('needsMeterNumberCompletion' in data) || data.needsMeterNumberCompletion is bool)
@@ -287,6 +298,7 @@ service cloud.firestore {
         && (!('managerCode' in data) || isValidCode(data.managerCode))
         && (!('accountantId' in data) || isValidId(data.accountantId))
         && (!('accountantCode' in data) || isValidCode(data.accountantCode))
+        && (!('collectorCode' in data) || isValidCode(data.collectorCode))
         && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
@@ -819,8 +831,8 @@ service cloud.firestore {
           && (
             ((isAdmin() || isStationOwner(stationId) || ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))) && incoming().diff(existing()).affectedKeys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'managerCode', 'updatedAt'])) ||
             ((('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId)) || ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))) && incoming().diff(existing()).affectedKeys().hasOnly(['meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousDebtYer', 'creditBalanceYer', 'accountantId', 'accountantCode', 'updatedAt'])) ||
-            (collectorHasPermission(stationId, 'canRecordReadings') && incoming().diff(existing()).affectedKeys().hasOnly(['previousReading', 'currentReading', 'previousDebtYer', 'updatedAt'])) ||
-            (collectorHasPermission(stationId, 'canCollectCash') && incoming().diff(existing()).affectedKeys().hasOnly(['previousDebtYer', 'updatedAt']))
+            ((collectorHasPermission(stationId, 'canRecordReadings') || ('collectorCode' in incoming() && collectorCodeHasPermission(incoming().collectorCode, stationId, 'canRecordReadings'))) && incoming().diff(existing()).affectedKeys().hasOnly(['previousReading', 'currentReading', 'previousReadingDate', 'previousDebtYer', 'collectorCode', 'updatedAt'])) ||
+            ((collectorHasPermission(stationId, 'canCollectCash') || ('collectorCode' in incoming() && collectorCodeHasPermission(incoming().collectorCode, stationId, 'canCollectCash'))) && incoming().diff(existing()).affectedKeys().hasOnly(['previousDebtYer', 'collectorCode', 'updatedAt']))
           );
         allow delete: if isValidId(subscriberId) && (
           isAdmin() ||
@@ -951,15 +963,9 @@ service cloud.firestore {
       }
 
       match /collectorLocations/{collectorCode} {
-        allow get: if isValidId(collectorCode) && (isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId)));
-        allow list: if isAdmin() || isStationStaff(stationId) || (isValidId(stationId) && isStationActive(stationId));
-        allow create, update: if isValidId(collectorCode) && isValidId(stationId) && isValidCollectorLocation(incoming())
-          && incoming().collectorCode == collectorCode
-          && (
-            isAdmin() ||
-            isStationStaff(stationId) ||
-            isActiveCodeForStation(collectorCode, stationId)
-          );
+        allow get: if isValidId(collectorCode) && (isAdmin() || isStationStaff(stationId));
+        allow list: if isAdmin() || isStationStaff(stationId);
+        allow create, update: if false;
         allow delete: if isValidId(collectorCode) && isAdmin();
       }
 

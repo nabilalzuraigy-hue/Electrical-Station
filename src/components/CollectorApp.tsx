@@ -4,8 +4,6 @@ import {
   Camera,
   Copy,
   Download,
-  MapPin,
-  MessageCircle,
   MessageSquare,
   RotateCcw,
   ScanLine,
@@ -24,7 +22,6 @@ import {
   getSubscriberPreviousBaseline,
   sanitizeFirestoreId,
   saveStationLocalState,
-  sendCollectorLocationInCloud,
   sendInstantManagerAlert,
   type StationLocalState,
 } from '../lib/offlineDb';
@@ -257,15 +254,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [ocrHint, setOcrHint] = useState<string | null>(null);
   const [cashPaidInput, setCashPaidInput] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [savedInvoiceText, setSavedInvoiceText] = useState<string | null>(null);
+  const [selectedSmsType, setSelectedSmsType] = useState<'reading' | 'payment' | 'reminder'>('reading');
   const [copiedInvoice, setCopiedInvoice] = useState(false);
-  const [gpsEnabled, setGpsEnabled] = useState(false);
-  const [gpsPosition, setGpsPosition] = useState<{
-    lat: number;
-    lng: number;
-    accuracy?: number;
-  } | null>(null);
-  const [gpsStatusText, setGpsStatusText] = useState<string | null>(null);
   const [approvedReadingSession, setApprovedReadingSession] = useState<{
     subscriberId: string;
     readingId: string;
@@ -361,58 +351,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     (isManagerPreview ? 'مدير المحطة' : 'المحصّل الميداني');
   const resolvedCollectorCode =
     collectorAccess?.code || activeCollector?.code || activeCollector?.id || '';
-
-  useEffect(() => {
-    if (!gpsEnabled || isManagerPreview) {
-      if (!gpsEnabled) setGpsStatusText(null);
-      return;
-    }
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGpsStatusText('المتصفح أو الجهاز لا يدعم تحديد الموقع GPS.');
-      return;
-    }
-    setGpsStatusText('جاري تحديد موقعك الحالي عبر GPS...');
-    let lastSentAt = 0;
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const coords = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: Math.round(pos.coords.accuracy || 0),
-        };
-        setGpsPosition(coords);
-        setGpsStatusText(
-          `مشاركة الموقع نشطة (${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)} · دقة ±${coords.accuracy} م)`,
-        );
-        const nowMs = Date.now();
-        if (isOnline && staffToken && nowMs - lastSentAt > 20000) {
-          lastSentAt = nowMs;
-          void sendCollectorLocationInCloud({
-            staffToken,
-            stationId: state.station.stationId,
-            collectorCode: resolvedCollectorCode || undefined,
-            collectorName: resolvedCollectorName,
-            lat: coords.lat,
-            lng: coords.lng,
-            accuracy: coords.accuracy,
-          }).catch(() => {});
-        }
-      },
-      () => {
-        setGpsStatusText('تعذر الوصول إلى GPS — تأكد من تفعيل الموقع ومنح الإذن للمتصفح.');
-      },
-      { enableHighAccuracy: true, maximumAge: 15000, timeout: 15000 },
-    );
-    return () => navigator.geolocation.clearWatch(watchId);
-  }, [
-    gpsEnabled,
-    isManagerPreview,
-    isOnline,
-    staffToken,
-    state.station.stationId,
-    resolvedCollectorCode,
-    resolvedCollectorName,
-  ]);
 
   const resolvedCollectorMode = isManagerPreview
     ? 'full'
@@ -561,6 +499,70 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     [routeSubscribers, selectedSubscriberId],
   );
 
+  const latestReadingBySub = useMemo(() => {
+    const map = new Map<string, MeterReading>();
+    const sorted = [...state.readings]
+      .filter(
+        (r) =>
+          r.approvalStatus !== 'rejected' &&
+          r.approvalStatus !== 'pending_manager',
+      )
+      .sort((a, b) =>
+        String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+      );
+    for (const r of sorted) {
+      if (r.subscriberId && !map.has(r.subscriberId)) {
+        map.set(r.subscriberId, r);
+      }
+      if (r.meterNumber && !map.has(`meter:${r.meterNumber}`)) {
+        map.set(`meter:${r.meterNumber}`, r);
+      }
+    }
+    return map;
+  }, [state.readings]);
+
+  const paidSinceLatestReadingBySub = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const sub of effectiveSubscribers) {
+      const latestRd =
+        latestReadingBySub.get(sub.id) ??
+        (sub.meterNumber ? latestReadingBySub.get(`meter:${sub.meterNumber}`) : undefined);
+      if (!latestRd) continue;
+      const rdTs = String(latestRd.recordedAt ?? '');
+      const subNum = String(
+        sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
+      ).trim();
+      const seenIds = new Set<string>();
+      let paid = 0;
+
+      for (const rc of state.receipts) {
+        const matches =
+          rc.subscriberId === sub.id ||
+          (Boolean(sub.meterNumber) && rc.meterNumber === sub.meterNumber);
+        if (!matches || seenIds.has(rc.id)) continue;
+        if (rc.readingId === latestRd.id || String(rc.paidAt ?? '') >= rdTs) {
+          seenIds.add(rc.id);
+          paid += Math.max(0, Number(rc.amountPaidYer) || 0);
+        }
+      }
+
+      for (const p of mergedCollectorPayments) {
+        if (p.isReversal || p.isTest || seenIds.has(p.id)) continue;
+        const matches =
+          p.subscriberId === sub.id ||
+          (Boolean(subNum) && p.subscriberNumber === subNum);
+        if (!matches) continue;
+        if (String(p.paidAt ?? '') >= rdTs) {
+          seenIds.add(p.id);
+          paid += Math.max(0, Number(p.amountPaidYer) || 0);
+        }
+      }
+
+      map.set(sub.id, Math.round(paid));
+    }
+    return map;
+  }, [effectiveSubscribers, latestReadingBySub, state.receipts, mergedCollectorPayments]);
+
   const pendingCount = useMemo(() => {
     const r = state.readings.filter(
       (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
@@ -633,7 +635,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setNoPhotoReasonInput('');
     setOcrHint(null);
     setValidationError(null);
-    setSavedInvoiceText(null);
+    setSelectedSmsType('reading');
     setApprovedReadingSession(null);
     setLowerModalOpen(false);
     setNewMeterNumberInput('');
@@ -973,6 +975,21 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       ? approvedReadingSession
       : null;
 
+  const latestApprovedForSelected = useMemo(() => {
+    if (!selectedSubscriber) return null;
+    return (
+      latestReadingBySub.get(selectedSubscriber.id) ??
+      (selectedSubscriber.meterNumber
+        ? latestReadingBySub.get(`meter:${selectedSubscriber.meterNumber}`)
+        : undefined) ??
+      null
+    );
+  }, [selectedSubscriber, latestReadingBySub]);
+
+  const alreadyPaidOnLatestYer = selectedSubscriber
+    ? paidSinceLatestReadingBySub.get(selectedSubscriber.id) ?? 0
+    : 0;
+
   const prevReading = activeApprovedSession
     ? activeApprovedSession.previousReading
     : selectedSubscriber
@@ -1027,6 +1044,56 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     ? Math.max(0, Number(cashPaidInput) || 0)
     : 0;
   const netTotalDueYer = Math.max(0, totalBeforeCashYer - cashPaidYer);
+
+  const isViewingLatestSavedReading =
+    !activeApprovedSession &&
+    activeFinalReading === null &&
+    Boolean(latestApprovedForSelected);
+
+  const smsPrevReading = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.previousReading
+    : prevReading;
+  const smsCurrReading = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.currentReading
+    : (activeApprovedSession?.currentReading ?? activeFinalReading ?? prevReading);
+  const smsConsumptionKwh = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.consumptionKwh
+    : consumptionKwh;
+  const smsKwhPriceYer = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.kwhPriceYer
+    : effectiveKwhPrice;
+  const smsCurrentBillYer = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.currentBillYer
+    : currentBillYer;
+  const smsArrearsBeforeReadingYer = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.previousDebtYer
+    : previousDebtYer;
+  const smsReadingTotalDueYer = isViewingLatestSavedReading
+    ? latestApprovedForSelected!.totalDueYer
+    : totalBeforeCashYer;
+  const smsTotalPaidYer = isViewingLatestSavedReading
+    ? alreadyPaidOnLatestYer + cashPaidYer
+    : cashPaidYer;
+  const smsRemainingBalanceYer = netTotalDueYer;
+  const smsMessageText = selectedSubscriber
+    ? buildArabicInvoiceMessage({
+        subscriberName: selectedSubscriber.subscriberName,
+        meterNumber: selectedSubscriber.meterNumber,
+        previousReading: smsPrevReading,
+        currentReading: smsCurrReading,
+        consumptionKwh: smsConsumptionKwh,
+        currentBillYer: smsCurrentBillYer,
+        previousDebtYer: smsArrearsBeforeReadingYer,
+        totalDueYer:
+          selectedSmsType === 'reminder'
+            ? smsRemainingBalanceYer
+            : smsReadingTotalDueYer,
+        paidYer: selectedSmsType === 'payment' ? smsTotalPaidYer : undefined,
+        remainingBalanceYer: smsRemainingBalanceYer,
+        stationName: state.station.stationName,
+        messageType: selectedSmsType,
+      })
+    : '';
 
   const persistCashReceiptOnly = (options?: {
     closeImmediately?: boolean;
@@ -1117,21 +1184,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     } else {
       setCashPaidInput('');
       setValidationError(null);
-    }
-
-    if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
-      void sendCollectorLocationInCloud({
-        staffToken,
-        stationId: currentState.station.stationId,
-        collectorCode: resolvedCollectorCode || undefined,
-        collectorName,
-        lat: gpsPosition.lat,
-        lng: gpsPosition.lng,
-        accuracy: gpsPosition.accuracy,
-        lastSubscriberName: targetSub.subscriberName,
-        lastMeterNumber: targetSub.meterNumber,
-        zoneStreet: targetSub.zoneStreet,
-      }).catch(() => {});
     }
 
     // Silent background queue dispatch with 10s -> 30s retry on failure
@@ -1277,15 +1329,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       highConsumptionWarning:
         avg3MonthsKwh > 0 && computedConsumption > avg3MonthsKwh * 3,
       aiVerificationStatus,
-      ...(gpsPosition
-        ? {
-            gpsLat: gpsPosition.lat,
-            gpsLng: gpsPosition.lng,
-            ...(typeof gpsPosition.accuracy === 'number'
-              ? { gpsAccuracy: Math.round(gpsPosition.accuracy) }
-              : {}),
-          }
-        : {}),
       collectorUid,
       collectorName,
       recordedAt: now,
@@ -1426,8 +1469,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         : s.appliedReceiptIds;
       return {
         ...s,
-        previousReading: enteredReadingVal,
+        previousReading: currentBaseline,
         currentReading: enteredReadingVal,
+        previousReadingDate: now,
         previousDebtYer: effectiveRemainingAfterSave,
         appliedReadingIds: nextAppliedRd,
         ...(nextAppliedRc ? { appliedReceiptIds: nextAppliedRc } : {}),
@@ -1476,39 +1520,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         isClosedHouseZero: enteredReadingVal === currentBaseline,
       });
       if (permissions.canSendInvoices) {
-        const invoiceMsg = buildArabicInvoiceMessage({
-          subscriberName: targetSub.subscriberName,
-          meterNumber: targetSub.meterNumber,
-          previousReading: currentBaseline,
-          currentReading: enteredReadingVal,
-          consumptionKwh: computedConsumption,
-          currentBillYer: computedBill,
-          previousDebtYer: debtBeforeReading,
-          totalDueYer: computedTotalDue,
-          paidYer: cashToApply > 0 ? cashToApply : undefined,
-          remainingBalanceYer: effectiveRemainingAfterSave,
-          stationName: nextLocalState.station.stationName,
-          messageType: cashToApply > 0 ? 'payment' : 'reading',
-        });
-        setSavedInvoiceText(invoiceMsg);
+        setSelectedSmsType(cashToApply > 0 ? 'payment' : 'reading');
       }
     } else {
       closeSubscriberWorkspace();
-    }
-
-    if (gpsEnabled && gpsPosition && isOnline && staffToken && !isManagerPreview) {
-      void sendCollectorLocationInCloud({
-        staffToken,
-        stationId: nextLocalState.station.stationId,
-        collectorCode: resolvedCollectorCode || undefined,
-        collectorName,
-        lat: gpsPosition.lat,
-        lng: gpsPosition.lng,
-        accuracy: gpsPosition.accuracy,
-        lastSubscriberName: targetSub.subscriberName,
-        lastMeterNumber: targetSub.meterNumber,
-        zoneStreet: targetSub.zoneStreet,
-      }).catch(() => {});
     }
 
     if (isOnline && staffToken && alertsToQueue.length > 0) {
@@ -1673,7 +1688,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       (!permissions.canRecordReadings ||
         (!hasPhotoOrManualReason && activeFinalReading === null))
     ) {
-      persistCashReceiptOnly({ closeImmediately: true });
+      persistCashReceiptOnly({
+        closeImmediately: true,
+        linkedReadingId: latestApprovedForSelected?.id,
+      });
       return;
     }
 
@@ -1750,8 +1768,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   };
 
   const copyInvoice = async () => {
-    if (!savedInvoiceText) return;
-    await navigator.clipboard.writeText(savedInvoiceText);
+    if (!smsMessageText) return;
+    await navigator.clipboard.writeText(smsMessageText);
     setCopiedInvoice(true);
     setTimeout(() => setCopiedInvoice(false), 2000);
   };
@@ -1789,23 +1807,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {!isManagerPreview && (
-              <button
-                type="button"
-                onClick={() => setGpsEnabled((prev) => !prev)}
-                className={`min-h-[44px] px-3.5 py-2 text-xs font-bold rounded-lg border transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
-                  gpsEnabled
-                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
-                    : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
-                }`}
-              >
-                <MapPin
-                  className={`w-4 h-4 ${gpsEnabled ? 'text-emerald-700' : 'text-slate-600'}`}
-                />
-                {gpsEnabled ? 'إيقاف مشاركة GPS' : 'تفعيل تتبع GPS'}
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() =>
@@ -1818,13 +1819,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             </button>
           </div>
         </div>
-
-        {gpsStatusText && (
-          <div className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex items-center gap-2">
-            <MapPin className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-            <span>{gpsStatusText}</span>
-          </div>
-        )}
       </div>
 
       {/* Main 2-Column Field Workspace */}
@@ -1873,10 +1867,39 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto">
             {routeSubscribers.map((sub) => {
               const active = selectedSubscriber?.id === sub.id;
+              const latestRd =
+                latestReadingBySub.get(sub.id) ??
+                (sub.meterNumber
+                  ? latestReadingBySub.get(`meter:${sub.meterNumber}`)
+                  : undefined);
               const subBaseline = getSubscriberPreviousBaseline(
                 sub,
                 state.readings,
               );
+              const paidSinceRd = paidSinceLatestReadingBySub.get(sub.id) ?? 0;
+              const remainingDebt = Math.max(0, Number(sub.previousDebtYer) || 0);
+              const hasRecordedReading = Boolean(latestRd);
+              const displayPrev = latestRd
+                ? latestRd.previousReading
+                : sub.previousReading;
+              const displayCurr = latestRd
+                ? latestRd.currentReading
+                : sub.currentReading;
+              const displayCons = latestRd
+                ? latestRd.consumptionKwh
+                : Math.max(0, Math.round((displayCurr - displayPrev) * 100) / 100);
+              const displayBill = latestRd
+                ? latestRd.currentBillYer
+                : 0;
+              const displayDate = latestRd?.recordedAt || sub.previousReadingDate || '';
+              const paymentStatusLabel = !hasRecordedReading
+                ? null
+                : remainingDebt === 0
+                  ? 'مسدد كلياً'
+                  : paidSinceRd > 0
+                    ? `سدد ${formatCompactYer(paidSinceRd)}`
+                    : 'غير مسدد';
+
               return (
                 <button
                   key={sub.id}
@@ -1891,7 +1914,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                       className={`min-w-[2.5rem] h-9 px-1.5 rounded-lg flex items-center justify-center text-xs font-bold font-mono-nums shrink-0 ${
                         active
                           ? 'bg-teal-700 text-white'
-                          : 'bg-slate-100 text-slate-700'
+                          : hasRecordedReading
+                            ? 'bg-emerald-100 text-emerald-900'
+                            : 'bg-slate-100 text-slate-700'
                       }`}
                     >
                       {sub.subscriberNumber || sub.id.replace(/^sub_/, '')}
@@ -1905,11 +1930,45 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                         <span className="font-mono-nums">
                           {sub.meterNumber || 'بدون عداد'}
                         </span>{' '}
-                        · {sub.zoneStreet} · السابقة{' '}
-                        <span className="font-mono-nums">
-                          {subBaseline}
-                        </span>
+                        · {sub.zoneStreet} ·{' '}
+                        {hasRecordedReading ? (
+                          <span className="font-mono-nums font-semibold text-teal-800">
+                            {displayPrev} ← {displayCurr} ({displayCons} ك.و)
+                          </span>
+                        ) : (
+                          <>
+                            السابقة{' '}
+                            <span className="font-mono-nums">{subBaseline}</span>
+                          </>
+                        )}
                       </div>
+                      {hasRecordedReading && (
+                        <div className="text-[11px] text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
+                          {displayDate && (
+                            <span>
+                              {new Date(displayDate).toLocaleDateString('ar-YE')}
+                            </span>
+                          )}
+                          {displayBill > 0 && (
+                            <span className="font-mono-nums text-slate-700">
+                              · قيمة الاستهلاك: {formatCompactYer(displayBill)}
+                            </span>
+                          )}
+                          {paymentStatusLabel && (
+                            <span
+                              className={`font-bold ${
+                                remainingDebt === 0
+                                  ? 'text-emerald-700'
+                                  : paidSinceRd > 0
+                                    ? 'text-sky-700'
+                                    : 'text-amber-700'
+                              }`}
+                            >
+                              · {paymentStatusLabel}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1959,10 +2018,32 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     <span className="font-mono-nums font-semibold">
                       {selectedSubscriber.meterNumber}
                     </span>{' '}
-                    · {selectedSubscriber.zoneStreet} · القراءة السابقة{' '}
-                    <span className="font-mono-nums font-semibold">
-                      {prevReading}
-                    </span>
+                    · {selectedSubscriber.zoneStreet} ·{' '}
+                    {latestApprovedForSelected ? (
+                      <>
+                        آخر قراءة مسجلة:{' '}
+                        <span className="font-mono-nums font-semibold text-teal-800">
+                          {latestApprovedForSelected.previousReading} ←{' '}
+                          {latestApprovedForSelected.currentReading} (
+                          {latestApprovedForSelected.consumptionKwh} ك.و)
+                        </span>{' '}
+                        بتاريخ{' '}
+                        {new Date(
+                          latestApprovedForSelected.recordedAt,
+                        ).toLocaleDateString('ar-YE')}{' '}
+                        · القراءة السابقة للقادمة:{' '}
+                        <span className="font-mono-nums font-semibold">
+                          {prevReading}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        القراءة السابقة{' '}
+                        <span className="font-mono-nums font-semibold">
+                          {prevReading}
+                        </span>
+                      </>
+                    )}
                     {avg3MonthsKwh > 0 && (
                       <>
                         {' '}
@@ -2420,36 +2501,61 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
                   {/* 5-8: الاستهلاك المحسوب، مبلغ الاستهلاك، المتأخرات السابقة، الإجمالي المستحق */}
                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+                    {isViewingLatestSavedReading && latestApprovedForSelected && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 text-xs font-bold text-teal-900">
+                        <span>
+                          آخر قراءة محفوظة: {latestApprovedForSelected.previousReading} ←{' '}
+                          {latestApprovedForSelected.currentReading}
+                        </span>
+                        <span className="text-slate-600 font-medium">
+                          {new Date(latestApprovedForSelected.recordedAt).toLocaleString('ar-YE')}
+                        </span>
+                      </div>
+                    )}
                     {/* 5. الاستهلاك المحسوب */}
                     <div className="flex justify-between">
                       <span className="text-slate-600">الاستهلاك المحسوب</span>
                       <span className="font-mono-nums font-semibold text-slate-900">
-                        {isClosedHouseZero
-                          ? '0 ك.و.س (بيت مغلق)'
-                          : formatKwh(consumptionKwh)}
+                        {isViewingLatestSavedReading
+                          ? latestApprovedForSelected!.isClosedHouseZero
+                            ? '0 ك.و.س (بيت مغلق)'
+                            : formatKwh(smsConsumptionKwh)
+                          : isClosedHouseZero
+                            ? '0 ك.و.س (بيت مغلق)'
+                            : formatKwh(smsConsumptionKwh)}
                       </span>
                     </div>
                     {/* 6. مبلغ الاستهلاك */}
                     <div className="flex justify-between">
                       <span className="text-slate-600">
                         مبلغ الاستهلاك (
-                        {formatCompactYer(effectiveKwhPrice)} / ك.و.س)
+                        {formatCompactYer(smsKwhPriceYer)} / ك.و.س)
                       </span>
                       <span className="font-mono-nums font-semibold text-slate-900">
-                        {formatYer(currentBillYer)}
+                        {formatYer(smsCurrentBillYer)}
                       </span>
                     </div>
-                    {(permissions.canViewDebts || cashPaidYer > 0) && (
+                    {(permissions.canViewDebts || cashPaidYer > 0 || alreadyPaidOnLatestYer > 0) && (
                       <>
                         {/* 7. المتأخرات السابقة */}
                         <div className="flex justify-between">
                           <span className="text-slate-600">
-                            المتأخرات السابقة
+                            {isViewingLatestSavedReading
+                              ? 'المتأخرات قبل القراءة'
+                              : 'المتأخرات السابقة'}
                           </span>
                           <span className="font-mono-nums text-slate-800">
-                            {formatYer(previousDebtYer)}
+                            {formatYer(smsArrearsBeforeReadingYer)}
                           </span>
                         </div>
+                        {isViewingLatestSavedReading && alreadyPaidOnLatestYer > 0 && (
+                          <div className="flex justify-between text-sm font-semibold text-emerald-700">
+                            <span>المدفوع مسبقاً بعد القراءة</span>
+                            <span className="font-mono-nums" dir="ltr">
+                              - {formatYer(alreadyPaidOnLatestYer)}
+                            </span>
+                          </div>
+                        )}
                         {permissions.canCollectCash && cashPaidYer > 0 && (
                           <div className="flex justify-between text-sm font-bold text-emerald-700">
                             <span>المدفوع نقداً</span>
@@ -2464,7 +2570,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             الإجمالي المستحق
                           </span>
                           <span className="font-mono-nums text-teal-800">
-                            {formatYer(netTotalDueYer)}
+                            {formatYer(smsRemainingBalanceYer)}
                           </span>
                         </div>
                         {cashPaidYer > totalBeforeCashYer && (
@@ -2477,109 +2583,52 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                   </div>
 
                   {/* Invoice & SMS sharing */}
-                  {permissions.canSendInvoices && (() => {
-                    const totalDueYer = totalBeforeCashYer;
-                    return (
+                  {permissions.canSendInvoices && (
                     <div className="border border-teal-200 bg-teal-50/70 rounded-xl p-4 space-y-3">
                       <div className="flex flex-wrap items-center gap-1.5 pb-1">
                         <button
                           type="button"
-                          onClick={() => {
-                            const msg = buildArabicInvoiceMessage({
-                              subscriberName: selectedSubscriber.subscriberName,
-                              meterNumber: selectedSubscriber.meterNumber,
-                              previousReading: prevReading,
-                              currentReading: activeFinalReading ?? prevReading,
-                              consumptionKwh,
-                              currentBillYer,
-                              previousDebtYer,
-                              totalDueYer,
-                              stationName: state.station.stationName,
-                              messageType: 'reading',
-                            });
-                            setSavedInvoiceText(msg);
-                          }}
-                          className="px-2.5 py-1 text-[11px] font-bold bg-white border border-teal-300 text-teal-900 rounded-md hover:bg-teal-50 cursor-pointer"
+                          onClick={() => setSelectedSmsType('reading')}
+                          className={`px-2.5 py-1 text-[11px] font-bold border rounded-md cursor-pointer ${
+                            selectedSmsType === 'reading'
+                              ? 'bg-teal-700 border-teal-700 text-white'
+                              : 'bg-white border-teal-300 text-teal-900 hover:bg-teal-50'
+                          }`}
                         >
                           رسالة القراءة
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            const paid = cashPaidYer > 0 ? cashPaidYer : 0;
-                            const msg = buildArabicInvoiceMessage({
-                              subscriberName: selectedSubscriber.subscriberName,
-                              meterNumber: selectedSubscriber.meterNumber,
-                              previousReading: prevReading,
-                              currentReading: activeFinalReading ?? prevReading,
-                              consumptionKwh,
-                              currentBillYer,
-                              previousDebtYer,
-                              totalDueYer,
-                              paidYer: paid > 0 ? paid : undefined,
-                              remainingBalanceYer: Math.max(0, totalDueYer - paid),
-                              stationName: state.station.stationName,
-                              messageType: 'payment',
-                            });
-                            setSavedInvoiceText(msg);
-                          }}
-                          className="px-2.5 py-1 text-[11px] font-bold bg-white border border-teal-300 text-teal-900 rounded-md hover:bg-teal-50 cursor-pointer"
+                          onClick={() => setSelectedSmsType('payment')}
+                          className={`px-2.5 py-1 text-[11px] font-bold border rounded-md cursor-pointer ${
+                            selectedSmsType === 'payment'
+                              ? 'bg-teal-700 border-teal-700 text-white'
+                              : 'bg-white border-teal-300 text-teal-900 hover:bg-teal-50'
+                          }`}
                         >
                           رسالة السداد
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            const msg = buildArabicInvoiceMessage({
-                              subscriberName: selectedSubscriber.subscriberName,
-                              meterNumber: selectedSubscriber.meterNumber,
-                              previousReading: prevReading,
-                              currentReading: activeFinalReading ?? prevReading,
-                              consumptionKwh,
-                              currentBillYer,
-                              previousDebtYer,
-                              totalDueYer,
-                              stationName: state.station.stationName,
-                              messageType: 'reminder',
-                            });
-                            setSavedInvoiceText(msg);
-                          }}
-                          className="px-2.5 py-1 text-[11px] font-bold bg-white border border-amber-300 text-amber-900 rounded-md hover:bg-amber-50 cursor-pointer"
+                          onClick={() => setSelectedSmsType('reminder')}
+                          className={`px-2.5 py-1 text-[11px] font-bold border rounded-md cursor-pointer ${
+                            selectedSmsType === 'reminder'
+                              ? 'bg-amber-600 border-amber-600 text-white'
+                              : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-50'
+                          }`}
                         >
                           تنبيه السداد المتأخر
                         </button>
                       </div>
 
                       <p className="text-xs text-slate-800 leading-relaxed bg-white border border-teal-100 rounded-lg p-3 whitespace-pre-line">
-                        {savedInvoiceText || buildArabicInvoiceMessage({
-                          subscriberName: selectedSubscriber.subscriberName,
-                          meterNumber: selectedSubscriber.meterNumber,
-                          previousReading: prevReading,
-                          currentReading: activeFinalReading ?? prevReading,
-                          consumptionKwh,
-                          currentBillYer,
-                          previousDebtYer,
-                          totalDueYer,
-                          stationName: state.station.stationName,
-                          messageType: 'reading',
-                        })}
+                        {smsMessageText}
                       </p>
                       <div className="flex flex-wrap items-center gap-2.5">
                         <a
                           href={getSmsInvoiceUrl(
                             selectedSubscriber.phone,
-                            savedInvoiceText || buildArabicInvoiceMessage({
-                              subscriberName: selectedSubscriber.subscriberName,
-                              meterNumber: selectedSubscriber.meterNumber,
-                              previousReading: prevReading,
-                              currentReading: activeFinalReading ?? prevReading,
-                              consumptionKwh,
-                              currentBillYer,
-                              previousDebtYer,
-                              totalDueYer,
-                              stationName: state.station.stationName,
-                              messageType: 'reading',
-                            }),
+                            smsMessageText,
                           )}
                           className="min-h-[44px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium rounded-lg inline-flex items-center gap-2"
                         >
@@ -2596,8 +2645,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                         </button>
                       </div>
                     </div>
-                  );
-                  })()}
+                  )}
 
                   {/* 9. الزر السفلي: حفظ السند وإغلاق */}
                   <button

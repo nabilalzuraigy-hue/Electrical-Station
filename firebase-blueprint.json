@@ -163,6 +163,7 @@
         "managerCode": { "type": "string", "maxLength": 40 },
         "accountantId": { "type": "string", "maxLength": 128 },
         "accountantCode": { "type": "string", "maxLength": 40 },
+        "collectorCode": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["meterNumber", "subscriberName", "phone", "previousReading", "currentReading", "previousDebtYer", "zoneStreet", "sequenceOrder", "updatedAt"]

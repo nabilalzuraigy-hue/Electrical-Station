@@ -8,7 +8,6 @@ import {
   Download,
   Flame,
   HardDrive,
-  MapPin,
   Search,
   ShieldAlert,
   Sparkles,
@@ -44,7 +43,6 @@ import {
   syncCorrectedSubscriberBalance,
 } from '../lib/accountant';
 import { reconcileSubscribersWithFullLedger } from '../lib/reconcileStation';
-import { CollectorTrackingMap } from './CollectorTrackingMap';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import {
   ManagerStaffManagementCard,
@@ -1194,13 +1192,13 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               : 'bg-white border-gray-200 text-black hover:bg-slate-50'
           }`}
         >
-          <MapPin
+          <Users
             className={`w-5 h-5 shrink-0 ${
               activeTab === 'collectors_map' ? 'text-white' : 'text-[#0F766E]'
             }`}
           />
           <span className="leading-snug">
-            المحصلون والتتبع المباشر ({state.collectors.length})
+            إدارة المحصّلين ({state.collectors.length})
           </span>
         </button>
 
@@ -2099,10 +2097,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Side-by-Side Collectors Supervision & Live GPS Map */}
+      {/* TAB 3: Collectors & Staff Supervision */}
       {activeTab === 'collectors_map' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <section className="xl:col-span-12 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
             <div>
               <h2 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
                 <Users className="w-5 h-5 text-teal-700" />
@@ -2190,14 +2188,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               onUpdateState={onUpdateState}
             />
           </section>
-
-          <div className="xl:col-span-7">
-            <CollectorTrackingMap
-              collectors={state.collectors}
-              collectorLocations={state.collectorLocations ?? []}
-              readings={state.readings}
-            />
-          </div>
         </div>
       )}
 
@@ -2283,13 +2273,23 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     latestRd.approvalStatus !== 'rejected' &&
                     latestRd.approvalStatus !== 'pending_manager' &&
                     (!sub.updatedAt ||
-                      String(latestRd.recordedAt ?? '') >= String(sub.updatedAt));
+                      String(latestRd.recordedAt ?? '') >= String(sub.updatedAt) ||
+                      Math.abs(
+                        (Number(sub.currentReading) || 0) -
+                          (Number(latestRd.currentReading) || 0),
+                      ) < 0.01);
                   const displayPrev = useLatestApproved
                     ? latestRd.previousReading
                     : sub.previousReading;
                   const displayCurr = useLatestApproved
                     ? latestRd.currentReading
                     : sub.currentReading;
+                  const displayConsumption = useLatestApproved
+                    ? latestRd.consumptionKwh
+                    : Math.max(0, Math.round((displayCurr - displayPrev) * 100) / 100);
+                  const displayDate = useLatestApproved
+                    ? latestRd.recordedAt
+                    : sub.previousReadingDate || '';
                   return (
                     <tr
                       key={sub.id}
@@ -2317,6 +2317,16 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </td>
                       <td className="py-3 px-4 font-mono-nums text-slate-900 font-medium">
                         <div>{displayCurr}</div>
+                        {displayConsumption > 0 && (
+                          <div className="text-[11px] font-sans text-teal-800 font-semibold">
+                            استهلاك: {formatKwh(displayConsumption)}
+                          </div>
+                        )}
+                        {displayDate && (
+                          <div className="text-[10px] font-sans text-slate-500">
+                            {new Date(displayDate).toLocaleDateString('ar-YE')}
+                          </div>
+                        )}
                         {latestRd?.isClosedHouseZero && (
                           <div className="text-[11px] font-sans text-sky-800 font-medium">
                             استهلاك صفر - بيت مغلق

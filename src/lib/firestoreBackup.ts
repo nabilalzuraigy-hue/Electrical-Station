@@ -2097,6 +2097,7 @@ export async function saveStationSubscriberToFirestore(params: {
   managerCode?: string;
   accountantId?: string;
   accountantCode?: string;
+  collectorCode?: string;
 }): Promise<boolean> {
   const safeStationId = sanitizeVaultDocId(params.stationId);
   const subId = sanitizeVaultDocId(params.subscriber.id);
@@ -2114,6 +2115,9 @@ export async function saveStationSubscriberToFirestore(params: {
   const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
   const accCode = params.accountantCode
     ? normalizeCodeForHash(params.accountantCode)
+    : '';
+  const colCode = (params.collectorCode || params.subscriber.collectorCode || '')
+    ? normalizeCodeForHash(params.collectorCode || params.subscriber.collectorCode || '')
     : '';
 
   const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
@@ -2149,10 +2153,28 @@ export async function saveStationSubscriberToFirestore(params: {
         creditBalanceYer: Math.max(0, Math.round(Number(params.subscriber.creditBalanceYer) || 0)),
         ...(mgrCode
           ? { managerCode: mgrCode }
-          : {
-              ...(params.accountantId ? { accountantId: params.accountantId } : {}),
-              ...(accCode ? { accountantCode: accCode } : {}),
-            }),
+          : colCode
+            ? { collectorCode: colCode }
+            : {
+                ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+                ...(accCode ? { accountantCode: accCode } : {}),
+              }),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    }
+
+    if (hasValidExisting && params.subscriber.pendingAction === 'reading') {
+      await updateDoc(subRef, {
+        previousReading: prevRd,
+        currentReading: curRd,
+        ...(typeof params.subscriber.previousReadingDate === 'string' &&
+        params.subscriber.previousReadingDate
+          ? { previousReadingDate: params.subscriber.previousReadingDate.slice(0, 40) }
+          : {}),
+        previousDebtYer: Math.max(0, Math.round(Number(params.subscriber.previousDebtYer) || 0)),
+        ...(mgrCode ? { managerCode: mgrCode } : {}),
+        ...(colCode ? { collectorCode: colCode } : {}),
         updatedAt: serverTimestamp(),
       });
       return true;
@@ -2185,6 +2207,7 @@ export async function saveStationSubscriberToFirestore(params: {
       ...(mgrCode ? { managerCode: mgrCode } : {}),
       ...(params.accountantId ? { accountantId: params.accountantId } : {}),
       ...(accCode ? { accountantCode: accCode } : {}),
+      ...(colCode ? { collectorCode: colCode } : {}),
       updatedAt: serverTimestamp(),
     };
     await setDoc(subRef, payload, { merge: true });

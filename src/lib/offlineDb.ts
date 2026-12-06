@@ -2656,14 +2656,10 @@ export function getSubscriberPreviousBaseline(
 
   const subPrev = Math.max(0, Number(subscriber.previousReading) || 0);
   const subCurr = Math.max(0, Number(subscriber.currentReading) || 0);
-  const baseFromSub = subPrev >= subCurr ? subPrev : Math.max(subPrev, subCurr);
+  const baseFromSub = Math.max(subPrev, subCurr);
 
-  if (
-    latestApproved &&
-    (!subscriber.updatedAt ||
-      String(latestApproved.recordedAt ?? '') >= String(subscriber.updatedAt))
-  ) {
-    return Math.max(baseFromSub, latestApproved.currentReading);
+  if (latestApproved) {
+    return Math.max(baseFromSub, Number(latestApproved.currentReading) || 0);
   }
   return baseFromSub;
 }
@@ -2845,6 +2841,7 @@ export async function resolveManagerAlert(params: {
               : {}),
             previousReading: nextPrevOnApprove,
             currentReading: updatedReading.currentReading,
+            previousReadingDate: updatedReading.recordedAt,
             previousDebtYer: updatedReading.totalDueYer,
             updatedAt: now,
           }
@@ -3064,6 +3061,9 @@ export async function syncStationPendingBatches(params: {
               managerCode: params.managerCode || working.station.licenseCode,
               accountantId: params.accountantId,
               accountantCode: params.accountantCode,
+              ...(params.role === 'collector' && params.staffToken.startsWith('cloud_')
+                ? { collectorCode: normalizeActivationCode(params.staffToken.slice('cloud_'.length)) }
+                : {}),
             }),
       ),
     );
@@ -3394,6 +3394,15 @@ export async function dispatchReadingToCloudBackground(params: {
     }
   }
 
+  const fallbackCode = params.staffToken.startsWith('cloud_')
+    ? normalizeActivationCode(params.staffToken.slice('cloud_'.length))
+    : '';
+  const collectorCodeForSub =
+    fallbackCode ||
+    (params.reading.collectorUid && /^[A-Z0-9-]+$/.test(params.reading.collectorUid)
+      ? params.reading.collectorUid
+      : '');
+
   const [readingOk, receiptOk] = await Promise.all([
     saveCollectorReadingTextToFirestore({
       stationId: params.stationId,
@@ -3403,6 +3412,20 @@ export async function dispatchReadingToCloudBackground(params: {
       ? saveCollectorReceiptTextToFirestore({
           stationId: params.stationId,
           receipt: params.receipt,
+        })
+      : Promise.resolve(true),
+    params.subscriber && collectorCodeForSub
+      ? saveStationSubscriberToFirestore({
+          stationId: params.stationId,
+          subscriber: {
+            ...params.subscriber,
+            pendingAction:
+              params.reading.approvalStatus === 'pending_manager'
+                ? 'balance'
+                : 'reading',
+            collectorCode: collectorCodeForSub,
+          },
+          collectorCode: collectorCodeForSub,
         })
       : Promise.resolve(true),
     ...(params.alerts ?? []).map((al) =>
@@ -3450,6 +3473,11 @@ export async function dispatchReceiptToCloudBackground(params: {
     fallbackCode && !/^[A-Z0-9-]+$/.test(params.receipt.collectorUid || '')
       ? { ...params.receipt, collectorUid: fallbackCode }
       : params.receipt;
+  const collectorCodeForSub =
+    fallbackCode ||
+    (safeReceipt.collectorUid && /^[A-Z0-9-]+$/.test(safeReceipt.collectorUid)
+      ? safeReceipt.collectorUid
+      : '');
 
   let serverSynced = false;
   if (!isCloudOnly) {
@@ -3472,10 +3500,23 @@ export async function dispatchReceiptToCloudBackground(params: {
     }
   }
 
-  const firestoreSynced = await saveCollectorReceiptTextToFirestore({
-    stationId: params.stationId,
-    receipt: safeReceipt,
-  });
+  const [firestoreSynced] = await Promise.all([
+    saveCollectorReceiptTextToFirestore({
+      stationId: params.stationId,
+      receipt: safeReceipt,
+    }),
+    params.subscriber && collectorCodeForSub
+      ? saveStationSubscriberToFirestore({
+          stationId: params.stationId,
+          subscriber: {
+            ...params.subscriber,
+            pendingAction: 'balance',
+            collectorCode: collectorCodeForSub,
+          },
+          collectorCode: collectorCodeForSub,
+        })
+      : Promise.resolve(true),
+  ]);
 
   return {
     synced: isCloudOnly ? firestoreSynced : serverSynced || firestoreSynced,

@@ -40,12 +40,13 @@ import {
   saveLocalTestModeBundle,
   subscribeTestSubscribersRealtime,
 } from '../lib/testMode';
-import { formatCompactYer, formatYer } from '../lib/formatters';
+import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import { formatFirestoreUserMessage } from '../lib/firebase';
 import {
   PAYMENT_METHOD_LABELS,
   type AccountantProfile,
   type LedgerEntry,
+  type MeterReading,
   type PaymentMethod,
   type StationPaymentRecord,
   type Subscriber,
@@ -414,6 +415,29 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     staffToken,
     onUpdateState,
   ]);
+
+  const latestApprovedReadingBySub = useMemo(() => {
+    const map = new Map<string, MeterReading>();
+    if (useTestLedger && !officialStarted) return map;
+    const sorted = [...state.readings]
+      .filter(
+        (r) =>
+          r.approvalStatus !== 'rejected' &&
+          r.approvalStatus !== 'pending_manager',
+      )
+      .sort((a, b) =>
+        String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+      );
+    for (const r of sorted) {
+      if (r.subscriberId && !map.has(r.subscriberId)) {
+        map.set(r.subscriberId, r);
+      }
+      if (r.meterNumber && !map.has(`meter:${r.meterNumber}`)) {
+        map.set(`meter:${r.meterNumber}`, r);
+      }
+    }
+    return map;
+  }, [state.readings, useTestLedger, officialStarted]);
 
   const filteredSubscribers = useMemo(() => {
     return activeSubscribersSource.filter((sub) => {
@@ -1129,7 +1153,53 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         <div className="text-slate-400 font-mono-nums">ترتيب {sub.sequenceOrder}</div>
                       </td>
                       <td className="py-3 px-3 font-mono-nums text-xs">
-                        {sub.previousReading} ← <strong>{sub.currentReading}</strong>
+                        {(() => {
+                          const latestRd =
+                            latestApprovedReadingBySub.get(sub.id) ??
+                            (sub.meterNumber
+                              ? latestApprovedReadingBySub.get(`meter:${sub.meterNumber}`)
+                              : undefined);
+                          const useLatestRd =
+                            Boolean(latestRd) &&
+                            (!sub.updatedAt ||
+                              String(latestRd!.recordedAt ?? '') >= String(sub.updatedAt) ||
+                              Math.abs(
+                                (Number(sub.currentReading) || 0) -
+                                  (Number(latestRd!.currentReading) || 0),
+                              ) < 0.01);
+                          const displayPrev = useLatestRd
+                            ? latestRd!.previousReading
+                            : sub.previousReading;
+                          const displayCurr = useLatestRd
+                            ? latestRd!.currentReading
+                            : sub.currentReading;
+                          const displayConsumption = useLatestRd
+                            ? latestRd!.consumptionKwh
+                            : Math.max(
+                                0,
+                                Math.round((displayCurr - displayPrev) * 100) / 100,
+                              );
+                          const displayDate = useLatestRd
+                            ? latestRd!.recordedAt
+                            : (sub as Subscriber).previousReadingDate || '';
+                          return (
+                            <div className="space-y-0.5">
+                              <div>
+                                {displayPrev} ← <strong>{displayCurr}</strong>
+                              </div>
+                              {displayConsumption > 0 && (
+                                <div className="text-[11px] font-sans font-semibold text-teal-800">
+                                  استهلاك: {formatKwh(displayConsumption)}
+                                </div>
+                              )}
+                              {displayDate && (
+                                <div className="text-[10px] font-sans text-slate-500">
+                                  {new Date(displayDate).toLocaleDateString('ar-YE')}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-extrabold text-rose-700">
                         {formatYer(subscriberBalanceMap.get(sub.id)?.debtYer ?? sub.previousDebtYer)}

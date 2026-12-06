@@ -284,7 +284,8 @@ export interface Subscriber {
   importedLocally?: boolean;
   appliedReadingIds?: string[];
   appliedReceiptIds?: string[];
-  pendingAction?: 'create' | 'meter' | 'balance';
+  pendingAction?: 'create' | 'meter' | 'balance' | 'reading';
+  collectorCode?: string;
   syncStatus: SyncStatus;
   serverSynced?: boolean;
   firestoreSynced?: boolean;

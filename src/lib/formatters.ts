@@ -46,6 +46,16 @@ export function buildArabicInvoiceMessage(params: {
     return `يرجى سرعة سداد ${Math.round(params.totalDueYer)} ريال لتفادي فصل التيار`;
   }
 
+  if (params.messageType === 'payment') {
+    if (remaining === 0) {
+      return `تم سداد مبلغ الفاتورة، المتبقي صفر`;
+    }
+    if (paidAmount > 0) {
+      return `تم سداد ${paidAmount} ريال / عليكم ${remaining} ريال`;
+    }
+    return `لم يتم سداد مبلغ بعد / عليكم ${remaining} ريال`;
+  }
+
   if (paidAmount > 0) {
     if (remaining === 0) {
       return `تم سداد مبلغ الفاتورة، المتبقي صفر`;

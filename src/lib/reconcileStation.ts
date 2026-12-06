@@ -188,6 +188,7 @@ export function reconcileSubscribersWithActivity(
 
     let nextPrev = Number(sub.previousReading) || 0;
     let nextCurr = Number(sub.currentReading) || 0;
+    let nextPrevDate = String(sub.previousReadingDate ?? '');
     let nextDebt = Math.max(0, Number(sub.previousDebtYer) || 0);
     let nextUpdatedAt = String(sub.updatedAt ?? '');
     let changed = false;
@@ -212,6 +213,10 @@ export function reconcileSubscribersWithActivity(
           Math.abs(nextPrev - rd.previousReading) < 0.01;
 
         if (alreadyMatchesLegacy) {
+          if (!nextPrevDate && rdTs) {
+            nextPrevDate = rdTs;
+            changed = true;
+          }
           appliedRd.add(rd.id);
           continue;
         }
@@ -223,8 +228,11 @@ export function reconcileSubscribersWithActivity(
             rd.currentReading >= nextCurr);
 
         if (canApplyReading) {
-          nextPrev = Number(rd.currentReading) || 0;
-          nextCurr = Number(rd.currentReading) || 0;
+          nextPrev = Number(rd.previousReading) || 0;
+          nextCurr = Math.max(nextPrev, Number(rd.currentReading) || 0);
+          if (rdTs) {
+            nextPrevDate = rdTs;
+          }
           if (Math.abs(nextDebt - (Number(rd.previousDebtYer) || 0)) < 0.5) {
             nextDebt = Math.max(0, Number(rd.totalDueYer) || 0);
           } else {
@@ -278,6 +286,23 @@ export function reconcileSubscribersWithActivity(
       }
     }
 
+    // Heal existing records where currentReading was previously copied into previousReading or date was missing
+    if (
+      latestApprovedReading &&
+      Math.abs(nextCurr - (Number(latestApprovedReading.currentReading) || 0)) < 0.01
+    ) {
+      const expectedPrev = Number(latestApprovedReading.previousReading) || 0;
+      const expectedDate = String(latestApprovedReading.recordedAt ?? '');
+      if (Math.abs(nextPrev - expectedPrev) >= 0.01) {
+        nextPrev = expectedPrev;
+        changed = true;
+      }
+      if (expectedDate && nextPrevDate !== expectedDate) {
+        nextPrevDate = expectedDate;
+        changed = true;
+      }
+    }
+
     const nextAppliedRdArr = Array.from(appliedRd);
     const nextAppliedRcArr = Array.from(appliedRc);
     const trackingChanged =
@@ -292,6 +317,7 @@ export function reconcileSubscribersWithActivity(
       ...sub,
       previousReading: nextPrev,
       currentReading: nextCurr,
+      ...(nextPrevDate ? { previousReadingDate: nextPrevDate } : {}),
       previousDebtYer: nextDebt,
       appliedReadingIds: nextAppliedRdArr,
       appliedReceiptIds: nextAppliedRcArr,
