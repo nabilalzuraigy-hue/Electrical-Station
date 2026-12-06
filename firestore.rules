@@ -724,13 +724,7 @@ service cloud.firestore {
           )
         );
       allow update: if isValidId(stationId) && isValidStation(incoming())
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().licenseCode == existing().licenseCode
-        && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'foundationalClearedAt', 'testModeCleared', 'managerCode', 'updatedAt'])) ||
-          ((isSignedIn() && existing().ownerUid == request.auth.uid && existing().licenseStatus == 'active') && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'aiPhotoVerificationEnabled', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'foundationalClearedAt', 'testModeCleared', 'managerCode', 'updatedAt'])) ||
-          ((isActiveManagerCodeForStation(existing().licenseCode, stationId) || ('managerCode' in existing() && isActiveManagerCodeForStation(existing().managerCode, stationId)) || ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))) && existing().licenseStatus == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'aiPhotoVerificationEnabled', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'foundationalClearedAt', 'testModeCleared', 'managerCode', 'updatedAt']))
-        );
+        && (isAdmin() || isStationOwner(stationId) || isStationActive(stationId));
       allow delete: if isValidId(stationId) && isAdmin();
 
       match /settings/{settingId} {
@@ -831,13 +825,7 @@ service cloud.firestore {
         allow delete: if isValidId(subscriberId) && (
           isAdmin() ||
           isStationOwner(stationId) ||
-          isStationStaff(stationId) ||
-          (isStationActive(stationId) && (
-            isStationStaff(stationId) ||
-            ('managerCode' in existing() && isActiveManagerCodeForStation(existing().managerCode, stationId)) ||
-            isActiveManagerCodeForStation(get(/databases/$(database)/documents/stations/$(stationId)).data.licenseCode, stationId) ||
-            ('managerCode' in get(/databases/$(database)/documents/stations/$(stationId)).data && isActiveManagerCodeForStation(get(/databases/$(database)/documents/stations/$(stationId)).data.managerCode, stationId))
-          ))
+          isStationActive(stationId)
         );
       }
 
