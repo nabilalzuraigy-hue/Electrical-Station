@@ -140,6 +140,8 @@ export interface StationConfig {
   kwhPriceYer: number;
   minimumFeeYer: number;
   mainGeneratorKwh: number;
+  mainGenPrevReading?: number;
+  mainGenNewReading?: number;
   licenseCode: string;
   licenseStatus: 'active' | 'suspended';
   maxCollectors: number;
@@ -149,6 +151,7 @@ export interface StationConfig {
   tariffVersion?: number;
   tariffUpdatedBy?: string;
   zoneGeneratorKwh?: Record<string, number>;
+  zoneMeterReadings?: Record<string, { prev: number; new: number }>;
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
   aiPhotoVerificationSealedAt?: string;
