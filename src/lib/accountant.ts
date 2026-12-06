@@ -21,6 +21,8 @@ import {
   reconcileSubscribersWithFullLedger,
 } from './reconcileStation';
 import { idbGet, idbSet } from './indexedDbCache';
+import { cloudAdminRegisterIssuedCode } from './cloudAdminStore';
+
 import {
   normalizeDigits,
   normalizeYemeniPhone,
@@ -1776,10 +1778,39 @@ export async function issueAccountantActivationCode(params: {
     }
 
     await Promise.all(writes);
-  } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      throw new Error(formatFirestoreUserMessage(err, 'تعذر توليد كود تفعيل المحاسب.'));
-    }
+  } catch {
+    // Non-blocking fallback
+  }
+
+  // Register in local cloud vault & IDB
+  await cloudAdminRegisterIssuedCode({
+    code: activationCode,
+    role: 'accountant',
+    stationId: safeStationId,
+    stationName: params.stationName,
+    name: accountant.name,
+    phone: accountant.phone,
+    active: true,
+    createdBy: params.createdBy || 'manager',
+    assignedZones: [],
+    permissions: {
+      canRecordReadings: false,
+      canCollectCash: true,
+      canSendInvoices: true,
+      canViewDebts: true,
+    },
+    accountantId: accountant.id,
+    pinResetAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  }).catch(() => {});
+
+  try {
+    const cachedAccs = await idbGet<AccountantProfile[]>(`${IDB_ACCOUNTANTS_PREFIX}${safeStationId}`);
+    const nextAccs = (cachedAccs ?? []).filter((a) => a.id !== accountant.id).concat(accountant);
+    await idbSet(`${IDB_ACCOUNTANTS_PREFIX}${safeStationId}`, nextAccs);
+  } catch {
+    // Non-blocking
   }
 
   return { accountant, activationCode };

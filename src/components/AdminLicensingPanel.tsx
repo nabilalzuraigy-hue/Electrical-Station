@@ -115,7 +115,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
   // Manual code generation state
   const [personName, setPersonName] = useState('');
-  const [personRole, setPersonRole] = useState<'manager' | 'collector'>('manager');
+  const [personRole, setPersonRole] = useState<'manager' | 'collector' | 'accountant'>('manager');
   const [targetStationId, setTargetStationId] = useState('');
   const [newStationName, setNewStationName] = useState('');
   const [personPhone, setPersonPhone] = useState('');
@@ -856,27 +856,8 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </div>
       </div>
 
-      {isCloudAdminToken(adminToken) && !isAuthorizedAdminUser(auth.currentUser) && (
-        <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-4 text-xs sm:text-sm font-semibold leading-relaxed flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-            <div>
-              أنت تعمل الآن في <strong>الوضع المحلي فقط</strong>. الأكواد والمحطات المُنشأة هنا تُحفظ على هذا الجهاز وتعمل فوراً عبر الكود المولد. لتفعيل المزامنة السحابية عبر أجهزة متعددة، انقر زر المزامنة أدناه:
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={syncingCloud}
-            onClick={handleCloudSync}
-            className="px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
-          >
-            {syncingCloud ? 'جاري المزامنة...' : 'ربط المزامنة السحابية (Google)'}
-          </button>
-        </div>
-      )}
-
       {/* Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs text-slate-500">المحطات المستقلة</div>
           <div className="text-xl sm:text-2xl font-bold text-slate-900 font-mono-nums mt-2">
@@ -890,13 +871,19 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
+          <div className="text-xs text-slate-500">أكواد المحاسبين</div>
+          <div className="text-xl sm:text-2xl font-bold text-purple-700 font-mono-nums mt-2">
+            {codes.filter((c) => c.role === 'accountant').length}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs text-slate-500">أكواد المحصّلين</div>
           <div className="text-xl sm:text-2xl font-bold text-slate-900 font-mono-nums mt-2">
             {codes.filter((c) => c.role === 'collector').length}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
-          <div className="text-xs text-slate-500">إجمالي المشتركين المرفوعين</div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 col-span-2 lg:col-span-1">
+          <div className="text-xs text-slate-500">إجمالي المشتركين</div>
           <div className="text-xl sm:text-2xl font-bold text-slate-900 font-mono-nums mt-2">
             {stations.reduce((sum, s) => sum + (s.subscriberCount ?? 0), 0)}
           </div>
@@ -1013,12 +1000,13 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                   value={personRole}
                   onChange={(e) =>
                     setPersonRole(
-                      e.target.value === 'collector' ? 'collector' : 'manager',
+                      e.target.value as 'manager' | 'collector' | 'accountant',
                     )
                   }
                   className="w-full min-h-[46px] px-3 py-2 text-base font-bold border border-slate-300 rounded-lg bg-white"
                 >
                   <option value="manager">مدير محطة</option>
+                  <option value="accountant">محاسب محطة</option>
                   <option value="collector">محصّل ميداني</option>
                 </select>
               </div>
@@ -1083,7 +1071,11 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                   value={customCode}
                   onChange={(e) => setCustomCode(e.target.value.toUpperCase())}
                   placeholder={
-                    personRole === 'manager' ? 'MGR-XXXX-XXXX' : 'COL-XXXX-XXXX'
+                    personRole === 'manager'
+                      ? 'MGR-XXXX-XXXX'
+                      : personRole === 'accountant'
+                        ? 'ACC-XXXX-XXXX'
+                        : 'COL-XXXX-XXXX'
                   }
                   className="w-full min-h-[46px] px-3.5 py-2 text-base sm:text-lg font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg"
                 />
@@ -1683,6 +1675,8 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                   <td className="py-3 px-4 text-xs font-semibold">
                     {rec.role === 'manager' ? (
                       <span className="text-teal-800">مدير محطة</span>
+                    ) : rec.role === 'accountant' ? (
+                      <span className="text-purple-700 font-bold">محاسب محطة</span>
                     ) : (
                       <span className="text-slate-700">محصّل ميداني</span>
                     )}

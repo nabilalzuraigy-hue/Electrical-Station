@@ -2034,7 +2034,7 @@ async function startServer() {
 
   app.post('/api/admin/codes', requireAdmin, (req, res) => {
     const name = String(req.body?.name ?? '').trim();
-    const role = req.body?.role === 'collector' ? 'collector' : 'manager';
+    const role = req.body?.role === 'collector' ? 'collector' : req.body?.role === 'accountant' ? 'accountant' : 'manager';
     const phone = String(req.body?.phone ?? '').trim();
     let stationId = String(req.body?.stationId ?? '').trim();
     const newStationName = String(req.body?.newStationName ?? '').trim();
@@ -2082,6 +2082,13 @@ async function startServer() {
       role === 'manager'
         ? {
             canRecordReadings: true,
+            canCollectCash: true,
+            canSendInvoices: true,
+            canViewDebts: true,
+          }
+        : role === 'accountant'
+        ? {
+            canRecordReadings: false,
             canCollectCash: true,
             canSendInvoices: true,
             canViewDebts: true,

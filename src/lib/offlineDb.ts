@@ -60,6 +60,7 @@ import {
   cloudAdminOverview,
   cloudAdminResetCodePin,
   cloudAdminRestoreBackup,
+  cloudAdminRegisterIssuedCode,
   cloudAdminToggleAccessCode,
   cloudAdminToggleAiVerification,
   cloudAdminToggleStationStatus,
@@ -399,7 +400,7 @@ export async function generateAccessCodeAdmin(
   adminToken: string,
   params: {
     name: string;
-    role: 'manager' | 'collector';
+    role: 'manager' | 'collector' | 'accountant';
     stationId?: string;
     newStationName?: string;
     phone?: string;
@@ -2621,10 +2622,12 @@ export async function issueCollectorCodeByManager(params: {
     await saveCollectorCodeByManagerToFirestore({
       codeRec,
       managerCode: derivedManagerCode,
-    });
+    }).catch(() => false);
   }
 
-  return {
+  await cloudAdminRegisterIssuedCode(codeRec).catch(() => {});
+
+  const newCollector: CollectorProfile = {
     id: codeRec.code,
     code: codeRec.code,
     name: codeRec.name,
@@ -2638,6 +2641,28 @@ export async function issueCollectorCodeByManager(params: {
     createdAt: codeRec.createdAt,
     updatedAt: codeRec.updatedAt,
   };
+
+  try {
+    const cachedState = await idbGet<{
+      station: StationConfig;
+      collectors?: CollectorProfile[];
+      [key: string]: unknown;
+    }>(`station_state_v3_${params.station.stationId}`);
+    if (cachedState) {
+      const existingCols = cachedState.collectors ?? [];
+      const updatedCols = existingCols
+        .filter((c) => c.code !== newCollector.code)
+        .concat(newCollector);
+      await idbSet(`station_state_v3_${params.station.stationId}`, {
+        ...cachedState,
+        collectors: updatedCols,
+      });
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  return newCollector;
 }
 
 export async function loadAccountantStationState(

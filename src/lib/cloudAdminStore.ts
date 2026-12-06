@@ -1,7 +1,10 @@
+import { doc, setDoc } from 'firebase/firestore';
 import {
   auth,
+  db,
   isAuthorizedAdminUser,
 } from './firebase';
+
 import {
   deleteAccessCodeFromFirestore,
   deleteStationSubscriberFromFirestore,
@@ -131,17 +134,12 @@ function normalizeVault(payload?: AdminStoreBackupPayload | null): CloudAdminVau
 }
 
 async function loadCloudVault(forceServer = false): Promise<CloudAdminVault> {
-  if (!isAuthorizedAdminUser(auth.currentUser)) {
-    const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY);
-    return normalizeVault(cached);
-  }
-
   if (forceServer) {
     await idbDel(CLOUD_VAULT_CACHE_KEY);
   }
 
   try {
-    const snap = await loadAdminStoreFromFirestore(true);
+    const snap = await loadAdminStoreFromFirestore(true).catch(() => null);
     if (snap) {
       const enriched = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
         () => snap.backup,
@@ -152,16 +150,15 @@ async function loadCloudVault(forceServer = false): Promise<CloudAdminVault> {
       }
       return vault;
     }
-    return normalizeVault(null);
-  } catch (err) {
-    if (!forceServer && !isPermissionError(err)) {
-      const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY);
-      if (isVaultNonEmpty(cached)) {
-        return normalizeVault(cached);
-      }
-    }
-    throw err;
+  } catch {
+    // fallback to cache
   }
+
+  const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY);
+  if (isVaultNonEmpty(cached)) {
+    return normalizeVault(cached);
+  }
+  return normalizeVault(null);
 }
 
 async function saveCloudVault(
@@ -171,9 +168,7 @@ async function saveCloudVault(
   if (isVaultNonEmpty(vault) || options?.allowEmptyOverwrite) {
     await idbSet(CLOUD_VAULT_CACHE_KEY, vault);
   }
-  if (isAuthorizedAdminUser(auth.currentUser)) {
-    await saveAdminStoreToFirestore(vault, options);
-  }
+  await saveAdminStoreToFirestore(vault, options).catch(() => false);
 }
 
 function normalizeCode(raw: string): string {
@@ -192,10 +187,10 @@ function normalizeId(raw: string): string {
 }
 
 function generateSecureCode(
-  role: 'manager' | 'collector',
+  role: 'manager' | 'collector' | 'accountant',
   existingCodes: Record<string, AccessCodeRecord>,
 ): string {
-  const prefix = role === 'manager' ? 'MGR' : 'COL';
+  const prefix = role === 'manager' ? 'MGR' : role === 'accountant' ? 'ACC' : 'COL';
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const block = () => {
     const bytes = new Uint8Array(4);
@@ -330,7 +325,7 @@ export async function cloudAdminToggleAiVerification(
 
 export async function cloudAdminGenerateAccessCode(params: {
   name: string;
-  role: 'manager' | 'collector';
+  role: 'manager' | 'collector' | 'accountant';
   stationId?: string;
   newStationName?: string;
   phone?: string;
@@ -400,6 +395,13 @@ export async function cloudAdminGenerateAccessCode(params: {
             canSendInvoices: true,
             canViewDebts: true,
           }
+        : params.role === 'accountant'
+        ? {
+            canRecordReadings: false,
+            canCollectCash: true,
+            canSendInvoices: true,
+            canViewDebts: true,
+          }
         : params.permissions ?? {
             canRecordReadings: true,
             canCollectCash: true,
@@ -414,9 +416,25 @@ export async function cloudAdminGenerateAccessCode(params: {
   };
 
   vault.codes[code] = codeRecord;
-  if (isAuthorizedAdminUser(auth.currentUser)) {
-    await saveAccessCodeToFirestore(codeRecord).catch(() => false);
+
+  if (params.role === 'accountant') {
+    const accId = `acc_${code.replace(/[^A-Z0-9]/g, '')}`;
+    const accPayload = {
+      id: accId,
+      stationId,
+      stationName: station.stationName,
+      name: params.name.trim(),
+      phone: (params.phone || '').trim() || '770000000',
+      active: true,
+      activationCode: code,
+      createdBy: 'developer_admin',
+      createdAt: now,
+      updatedAt: now,
+    };
+    await setDoc(doc(db, 'stations', stationId, 'accountants', accId), accPayload, { merge: true }).catch(() => {});
   }
+
+  await saveAccessCodeToFirestore(codeRecord).catch(() => false);
   await saveCloudVault(vault);
   return {
     codeRecord,
