@@ -1427,7 +1427,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         : s.appliedReceiptIds;
       return {
         ...s,
-        previousReading: currentBaseline,
+        previousReading: enteredReadingVal,
         currentReading: enteredReadingVal,
         previousDebtYer: effectiveRemainingAfterSave,
         appliedReadingIds: nextAppliedRd,

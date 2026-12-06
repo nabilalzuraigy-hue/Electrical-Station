@@ -41,8 +41,15 @@ service cloud.firestore {
     }
 
     function isActiveManagerCodeForStation(code, stationId) {
-      return isActiveCodeForStation(code, stationId) &&
-        get(/databases/$(database)/documents/codes/$(code)).data.role == 'manager';
+      return isValidCode(code) && (
+        (exists(/databases/$(database)/documents/codes/$(code)) &&
+         get(/databases/$(database)/documents/codes/$(code)).data.active == true &&
+         get(/databases/$(database)/documents/codes/$(code)).data.stationId == stationId &&
+         get(/databases/$(database)/documents/codes/$(code)).data.role == 'manager') ||
+        (exists(/databases/$(database)/documents/stations/$(stationId)) &&
+         (get(/databases/$(database)/documents/stations/$(stationId)).data.licenseCode == code ||
+          get(/databases/$(database)/documents/stations/$(stationId)).data.managerCode == code))
+      );
     }
 
     function isActiveAccountantCodeForStation(code, stationId) {
@@ -824,7 +831,9 @@ service cloud.firestore {
         allow delete: if isValidId(subscriberId) && (
           isAdmin() ||
           isStationOwner(stationId) ||
+          isStationStaff(stationId) ||
           (isStationActive(stationId) && (
+            isStationStaff(stationId) ||
             ('managerCode' in existing() && isActiveManagerCodeForStation(existing().managerCode, stationId)) ||
             isActiveManagerCodeForStation(get(/databases/$(database)/documents/stations/$(stationId)).data.licenseCode, stationId) ||
             ('managerCode' in get(/databases/$(database)/documents/stations/$(stationId)).data && isActiveManagerCodeForStation(get(/databases/$(database)/documents/stations/$(stationId)).data.managerCode, stationId))

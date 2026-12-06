@@ -2654,14 +2654,18 @@ export function getSubscriberPreviousBaseline(
       String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
     )[0];
 
+  const subPrev = Math.max(0, Number(subscriber.previousReading) || 0);
+  const subCurr = Math.max(0, Number(subscriber.currentReading) || 0);
+  const baseFromSub = subPrev >= subCurr ? subPrev : Math.max(subPrev, subCurr);
+
   if (
     latestApproved &&
     (!subscriber.updatedAt ||
       String(latestApproved.recordedAt ?? '') >= String(subscriber.updatedAt))
   ) {
-    return latestApproved.currentReading;
+    return Math.max(baseFromSub, latestApproved.currentReading);
   }
-  return subscriber.currentReading ?? subscriber.previousReading ?? 0;
+  return baseFromSub;
 }
 
 export interface GeminiPhotoVerificationResult {

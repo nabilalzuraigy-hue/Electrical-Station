@@ -223,7 +223,7 @@ export function reconcileSubscribersWithActivity(
             rd.currentReading >= nextCurr);
 
         if (canApplyReading) {
-          nextPrev = Number(rd.previousReading) || 0;
+          nextPrev = Number(rd.currentReading) || 0;
           nextCurr = Number(rd.currentReading) || 0;
           if (Math.abs(nextDebt - (Number(rd.previousDebtYer) || 0)) < 0.5) {
             nextDebt = Math.max(0, Number(rd.totalDueYer) || 0);
