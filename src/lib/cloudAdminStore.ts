@@ -869,3 +869,46 @@ export async function cloudAdminRestoreBackup(
     subscriberCount,
   };
 }
+
+export async function cloudAdminSyncStationState(params: {
+  station: StationConfig;
+  subscribers?: Subscriber[];
+  clearAllActivity?: boolean;
+}): Promise<void> {
+  const vault = await loadCloudVault();
+  const sid = params.station.stationId;
+  vault.stations[sid] = params.station;
+  const bucket = vault.stationData[sid] ?? emptyBucket();
+  if (params.subscribers) {
+    const subMap: Record<string, Subscriber> = {};
+    for (const s of params.subscribers) {
+      subMap[s.id || `sub_${s.subscriberNumber}`] = s;
+    }
+    bucket.subscribers = subMap;
+  }
+  if (params.clearAllActivity) {
+    bucket.readings = {};
+    bucket.receipts = {};
+    bucket.alerts = {};
+    bucket.expenses = {};
+    bucket.payments = {};
+    bucket.ledger = {};
+  }
+  vault.stationData[sid] = bucket;
+  await saveCloudVault(vault);
+}
+
+export async function cloudAdminRegisterIssuedCode(codeRec: AccessCodeRecord): Promise<void> {
+  const vault = await loadCloudVault();
+  const codeKey = normalizeCode(codeRec.code);
+  if (codeKey) {
+    vault.codes[codeKey] = codeRec;
+    await saveCloudVault(vault);
+  }
+}
+
+export async function cloudAdminHasStationInLocalVault(stationId: string): Promise<boolean> {
+  const vault = await loadCloudVault();
+  return Boolean(vault.stations[stationId]);
+}
+

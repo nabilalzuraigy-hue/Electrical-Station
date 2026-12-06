@@ -45,7 +45,9 @@ import {
   formatFirestoreUserMessage,
   isAuthorizedAdminUser,
 } from '../lib/firebase';
-import { isCloudAdminToken } from '../lib/cloudAdminStore';
+import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
+import { isCloudAdminToken, cloudAdminFetchBackup } from '../lib/cloudAdminStore';
+
 import { saveDeveloperSession } from '../lib/devicePinAuth';
 import {
   loadStationSubscribersFromFirestore,
@@ -158,6 +160,28 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [inspectExpenses, setInspectExpenses] = useState<DieselExpenseEntry[]>([]);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [deletingRecordKey, setDeletingRecordKey] = useState<string | null>(null);
+  const [syncingCloud, setSyncingCloud] = useState(false);
+
+  const handleCloudSync = async () => {
+    try {
+      setSyncingCloud(true);
+      const provider = new GoogleAuthProvider();
+      await signInWithPopup(auth, provider);
+      const backup = await cloudAdminFetchBackup();
+      await saveAdminStoreToFirestore(backup);
+      setFeedback('تمت مزامنة المحطات والأكواد مع السحابة بنجاح لتكون جاهزة عبر الأجهزة الأخرى.');
+      await loadAdminData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('unauthorized-domain')) {
+        setFeedback(`النطاق الحالي (${window.location.hostname}) غير مضاف في Firebase Authentication -> Authorized Domains.`);
+      } else {
+        setFeedback(formatFirestoreUserMessage(err, 'تعذر مزامنة السحابة. تأكد من اتصال الإنترنت وإعدادات النطاق.'));
+      }
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
 
   const syncBackupToFirestoreSilently = useCallback(async () => {
     if (!adminToken || !isAuthorizedAdminUser(auth.currentUser)) return;
@@ -833,11 +857,21 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       </div>
 
       {isCloudAdminToken(adminToken) && !isAuthorizedAdminUser(auth.currentUser) && (
-        <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-4 text-xs sm:text-sm font-semibold leading-relaxed flex items-start gap-2.5">
-          <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-          <div>
-            أنت تعمل الآن في <strong>الوضع المحلي فقط</strong> لعدم توفر خادم التطبيق الخلفي على هذا الرابط. الأكواد والمحطات المُنشأة هنا تُحفظ على هذا الجهاز فقط ولن تعمل من أجهزة أخرى في العمل الحقيقي إلا عبر رابط الخادم الرئيسي للتطبيق.
+        <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-4 text-xs sm:text-sm font-semibold leading-relaxed flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              أنت تعمل الآن في <strong>الوضع المحلي فقط</strong>. الأكواد والمحطات المُنشأة هنا تُحفظ على هذا الجهاز وتعمل فوراً عبر الكود المولد. لتفعيل المزامنة السحابية عبر أجهزة متعددة، انقر زر المزامنة أدناه:
+            </div>
           </div>
+          <button
+            type="button"
+            disabled={syncingCloud}
+            onClick={handleCloudSync}
+            className="px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
+          >
+            {syncingCloud ? 'جاري المزامنة...' : 'ربط المزامنة السحابية (Google)'}
+          </button>
         </div>
       )}
 

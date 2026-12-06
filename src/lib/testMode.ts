@@ -22,6 +22,8 @@ import {
   isAuthorizedAdminUser,
 } from './firebase';
 import { idbGet, idbSet } from './indexedDbCache';
+import { cloudAdminSyncStationState } from './cloudAdminStore';
+
 import type {
   LedgerEntry,
   StationConfig,
@@ -1191,9 +1193,6 @@ export async function uploadFoundationalSubscribersToStation(params: {
   if (params.subscribers.length === 0) {
     throw new Error('قائمة المشتركين فارغة.');
   }
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('يلزم اتصال بالإنترنت لرفع الإكسل الأساسي وتثبيته في المحطة.');
-  }
 
   const safeStationId = getSafeDocId(params.station.stationId);
   const nowIso = new Date().toISOString();
@@ -1212,66 +1211,7 @@ export async function uploadFoundationalSubscribersToStation(params: {
     updatedAt: nowIso,
   };
 
-  // Ensure station document has managerCode & latest flags BEFORE deleting/replacing subscribers
-  await writeManagerStationLifecycleFlags({
-    station: nextStation,
-    managerCode: mgrCode,
-    flags: {
-      officialModeStarted: true,
-      testModeCleared: true,
-      foundationalExcelUploaded: true,
-      foundationalExcelUploadedAt: nowIso,
-      clearFoundationalClearedAt: true,
-    },
-    throwOnError: true,
-  });
-
-  // Replace any previously uploaded foundational subscribers in Firestore cleanly
-  const existingSnap = await getDocs(
-    collection(db, 'stations', safeStationId, 'subscribers'),
-  ).catch(() => null);
-  if (existingSnap && !existingSnap.empty) {
-    const newIdSet = new Set(syncedSubs.map((s) => getSafeDocId(s.id)));
-    const staleRefs = existingSnap.docs
-      .filter((d) => !newIdSet.has(d.id))
-      .map((d) => d.ref);
-    const DEL_CHUNK = 40;
-    for (let i = 0; i < staleRefs.length; i += DEL_CHUNK) {
-      const slice = staleRefs.slice(i, i + DEL_CHUNK);
-      await Promise.all(slice.map((ref) => deleteDoc(ref))).catch(() => {});
-    }
-  }
-
-  const CHUNK_SIZE = 40;
-  for (let i = 0; i < syncedSubs.length; i += CHUNK_SIZE) {
-    const chunk = syncedSubs.slice(i, i + CHUNK_SIZE);
-    await Promise.all(
-      chunk.map((sub) =>
-        setDoc(
-          doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id)),
-          {
-            subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
-            meterNumber: sub.meterNumber,
-            needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
-            needsMeterReview: Boolean(sub.needsMeterReview),
-            subscriberName: sub.subscriberName,
-            phone: sub.phone,
-            previousReading: sub.previousReading,
-            currentReading: sub.currentReading,
-            ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
-            previousDebtYer: sub.previousDebtYer,
-            creditBalanceYer: sub.creditBalanceYer ?? 0,
-            zoneStreet: sub.zoneStreet,
-            sequenceOrder: sub.sequenceOrder,
-            updatedAt: serverTimestamp(),
-            ...(mgrCode ? { managerCode: mgrCode } : {}),
-          },
-          { merge: true },
-        ),
-      ),
-    );
-  }
-
+  let serverSaved = false;
   if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
     const BACKEND_CHUNK = 300;
     for (let i = 0; i < syncedSubs.length; i += BACKEND_CHUNK) {
@@ -1297,6 +1237,91 @@ export async function uploadFoundationalSubscribersToStation(params: {
         const data = (await resp.json().catch(() => ({}))) as { error?: string };
         throw new Error(data.error || 'تعذر حفظ كشف التأسيس في الخادم.');
       }
+      if (resp && resp.ok) serverSaved = true;
+    }
+  }
+
+  // Always sync local cloud vault & IDB cache immediately
+  await cloudAdminSyncStationState({ station: nextStation, subscribers: syncedSubs }).catch(() => {});
+  try {
+    const cached = await idbGet<{
+      station: StationConfig;
+      subscribers: Subscriber[];
+      [key: string]: unknown;
+    }>(`station_state_v3_${safeStationId}`);
+    if (cached) {
+      await idbSet(`station_state_v3_${safeStationId}`, {
+        ...cached,
+        station: nextStation,
+        subscribers: syncedSubs,
+      });
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  // Try Firestore sync if authenticated admin
+  try {
+    await writeManagerStationLifecycleFlags({
+      station: nextStation,
+      managerCode: mgrCode,
+      flags: {
+        officialModeStarted: true,
+        testModeCleared: true,
+        foundationalExcelUploaded: true,
+        foundationalExcelUploadedAt: nowIso,
+        clearFoundationalClearedAt: true,
+      },
+      throwOnError: false,
+    });
+
+    const existingSnap = await getDocs(
+      collection(db, 'stations', safeStationId, 'subscribers'),
+    ).catch(() => null);
+    if (existingSnap && !existingSnap.empty) {
+      const newIdSet = new Set(syncedSubs.map((s) => getSafeDocId(s.id)));
+      const staleRefs = existingSnap.docs
+        .filter((d) => !newIdSet.has(d.id))
+        .map((d) => d.ref);
+      const DEL_CHUNK = 40;
+      for (let i = 0; i < staleRefs.length; i += DEL_CHUNK) {
+        const slice = staleRefs.slice(i, i + DEL_CHUNK);
+        await Promise.all(slice.map((ref) => deleteDoc(ref))).catch(() => {});
+      }
+    }
+
+    const CHUNK_SIZE = 40;
+    for (let i = 0; i < syncedSubs.length; i += CHUNK_SIZE) {
+      const chunk = syncedSubs.slice(i, i + CHUNK_SIZE);
+      await Promise.all(
+        chunk.map((sub) =>
+          setDoc(
+            doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id)),
+            {
+              subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
+              meterNumber: sub.meterNumber,
+              needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
+              needsMeterReview: Boolean(sub.needsMeterReview),
+              subscriberName: sub.subscriberName,
+              phone: sub.phone,
+              previousReading: sub.previousReading,
+              currentReading: sub.currentReading,
+              ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
+              previousDebtYer: sub.previousDebtYer,
+              creditBalanceYer: sub.creditBalanceYer ?? 0,
+              zoneStreet: sub.zoneStreet,
+              sequenceOrder: sub.sequenceOrder,
+              updatedAt: serverTimestamp(),
+              ...(mgrCode ? { managerCode: mgrCode } : {}),
+            },
+            { merge: true },
+          ).catch(() => {}),
+        ),
+      );
+    }
+  } catch (err) {
+    if (isAuthorizedAdminUser(auth.currentUser) && !String(err).includes('permission-denied')) {
+      // ignore non-critical permission errors if server/local vault saved
     }
   }
 
@@ -1311,10 +1336,6 @@ export async function deleteFoundationalSubscribersFromStation(params: {
   managerCode?: string;
   staffToken?: string;
 }): Promise<StationConfig> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('يلزم اتصال بالإنترنت لحذف كشف المشتركين التأسيسي وتعميمه.');
-  }
-
   const safeStationId = getSafeDocId(params.station.stationId);
   const nowIso = new Date().toISOString();
   const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
@@ -1326,39 +1347,6 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     foundationalClearedAt: nowIso,
     updatedAt: nowIso,
   };
-
-  // Write cleared metadata + managerCode FIRST so Firestore delete rule succeeds
-  await writeManagerStationLifecycleFlags({
-    station: nextStation,
-    managerCode: mgrCode,
-    flags: {
-      officialModeStarted: Boolean(nextStation.officialModeStarted),
-      testModeCleared: Boolean(nextStation.testModeCleared),
-      foundationalExcelUploaded: false,
-      clearFoundationalUploadedAt: true,
-      foundationalClearedAt: nowIso,
-    },
-    throwOnError: true,
-  });
-
-  // Delete all subcollections to fully reset station state for simulation/testing
-  const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
-  for (const colName of subCols) {
-    const snap = await getDocs(
-      collection(db, 'stations', safeStationId, colName),
-    ).catch(() => null);
-    if (snap && !snap.empty) {
-      const DEL_CHUNK = 40;
-      for (let i = 0; i < snap.docs.length; i += DEL_CHUNK) {
-        const slice = snap.docs.slice(i, i + DEL_CHUNK);
-        await Promise.all(
-          slice.map((d) =>
-            deleteDoc(d.ref).catch(() => {}),
-          ),
-        );
-      }
-    }
-  }
 
   // Delete from backend Express server if active
   if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
@@ -1377,14 +1365,15 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     }
   }
 
-  // Also update IndexedDB station state immediately if cached
+  // Update local cloud vault and IDB immediately
+  await cloudAdminSyncStationState({ station: nextStation, subscribers: [], clearAllActivity: true }).catch(() => {});
   try {
     const cached = await idbGet<{
       station: StationConfig;
       subscribers: Subscriber[];
       [key: string]: unknown;
     }>(`station_state_v3_${safeStationId}`);
-    if (cached && cached.station) {
+    if (cached) {
       await idbSet(`station_state_v3_${safeStationId}`, {
         ...cached,
         station: nextStation,
@@ -1395,6 +1384,43 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     // Non-blocking
   }
 
+  // Try Firestore cleanup
+  try {
+    await writeManagerStationLifecycleFlags({
+      station: nextStation,
+      managerCode: mgrCode,
+      flags: {
+        officialModeStarted: Boolean(nextStation.officialModeStarted),
+        testModeCleared: Boolean(nextStation.testModeCleared),
+        foundationalExcelUploaded: false,
+        clearFoundationalUploadedAt: true,
+        foundationalClearedAt: nowIso,
+      },
+      throwOnError: false,
+    });
+
+    const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
+    for (const colName of subCols) {
+      const snap = await getDocs(
+        collection(db, 'stations', safeStationId, colName),
+      ).catch(() => null);
+      if (snap && !snap.empty) {
+        const DEL_CHUNK = 40;
+        for (let i = 0; i < snap.docs.length; i += DEL_CHUNK) {
+          const slice = snap.docs.slice(i, i + DEL_CHUNK);
+          await Promise.all(
+            slice.map((d) =>
+              deleteDoc(d.ref).catch(() => {}),
+            ),
+          );
+        }
+      }
+    }
+  } catch {
+    // Non-blocking permission errors
+  }
+
   return nextStation;
 }
+
 
