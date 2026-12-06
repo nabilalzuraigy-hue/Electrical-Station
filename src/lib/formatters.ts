@@ -35,34 +35,31 @@ export function buildArabicInvoiceMessage(params: {
   paidYer?: number;
   remainingBalanceYer?: number;
   stationName: string;
+  messageType?: 'reading' | 'payment' | 'reminder';
 }): string {
-  const paidPart =
-    typeof params.paidYer === 'number' && params.paidYer > 0
-      ? `المدفوع نقداً ${Math.round(params.paidYer)} ريال، المتبقي ${Math.round(
-          params.remainingBalanceYer ?? Math.max(0, params.totalDueYer - params.paidYer),
-        )} ريال. `
-      : '';
-  return (
-    `عزيزي المشترك ${params.subscriberName}، قراءة عدادك رقم ${params.meterNumber}: ` +
-    `السابقة ${Math.round(params.previousReading)}، ` +
-    `الحالية ${Math.round(params.currentReading)}، ` +
-    `الاستهلاك ${params.consumptionKwh.toFixed(1)} كيلو، ` +
-    `مبلغ الاستهلاك ${Math.round(params.currentBillYer)} ريال، ` +
-    `المتأخرات ${Math.round(params.previousDebtYer)} ريال، ` +
-    `الإجمالي المستحق: ${Math.round(params.totalDueYer)} ريال. ` +
-    paidPart +
-    `محطة ${params.stationName}`
-  );
-}
+  const paidAmount = typeof params.paidYer === 'number' ? Math.round(params.paidYer) : 0;
+  const remaining = typeof params.remainingBalanceYer === 'number'
+    ? Math.round(params.remainingBalanceYer)
+    : Math.max(0, Math.round(params.totalDueYer - paidAmount));
 
-export function getWhatsAppInvoiceUrl(phone: string, message: string): string {
-  const normalized = normalizeYemenPhone(phone);
-  return `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
+  if (params.messageType === 'reminder') {
+    return `يرجى سرعة سداد ${Math.round(params.totalDueYer)} ريال لتفادي فصل التيار`;
+  }
+
+  if (paidAmount > 0) {
+    if (remaining === 0) {
+      return `تم سداد مبلغ الفاتورة، المتبقي صفر`;
+    }
+    return `تم سداد ${paidAmount} ريال / عليكم ${remaining} ريال`;
+  }
+
+  return `استهلكت ${params.consumptionKwh.toFixed(0)} ك للقراءة ${Math.round(params.currentReading)} المتأخرات ${Math.round(params.previousDebtYer)} ريال الرصيد عليكم ${Math.round(params.totalDueYer)} ريال`;
 }
 
 export function getSmsInvoiceUrl(phone: string, message: string): string {
-  const normalized = normalizeYemenPhone(phone);
-  return `sms:+${normalized}?body=${encodeURIComponent(message)}`;
+  const digits = (phone || '').replace(/[^0-9]/g, '');
+  const cleanPhone = digits.startsWith('967') && digits.length > 9 ? digits.slice(3) : digits;
+  return `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
 }
 
 export async function compressImageUnder150Kb(
