@@ -686,9 +686,14 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
         ...state,
         station: nextStation,
         subscribers: [],
+        readings: [],
+        receipts: [],
+        payments: [],
+        ledger: [],
+        alerts: [],
       });
       setConfirmDeleteFoundational(false);
-      setSuccessMsg('تم حذف كشف المشتركين التأسيسي بنجاح. يمكنك الآن تعديل الملف وإعادة رفعه في أي وقت.');
+      setSuccessMsg('تم حذف كشف المشتركين التأسيسي وتصفير كافة البيانات بنجاح. يمكنك الآن تعديل الملف وإعادة رفعه في أي وقت.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر حذف كشف المشتركين التأسيسي.');
     } finally {

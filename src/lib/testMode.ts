@@ -1341,28 +1341,22 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     throwOnError: true,
   });
 
-  // Delete all real subscribers in Firestore `stations/{id}/subscribers`
-  const subSnap = await getDocs(
-    collection(db, 'stations', safeStationId, 'subscribers'),
-  ).catch((err) => {
-    handleFirestoreError(err, OperationType.LIST, `stations/${safeStationId}/subscribers`);
-    return null;
-  });
-  if (subSnap && !subSnap.empty) {
-    const DEL_CHUNK = 40;
-    for (let i = 0; i < subSnap.docs.length; i += DEL_CHUNK) {
-      const slice = subSnap.docs.slice(i, i + DEL_CHUNK);
-      await Promise.all(
-        slice.map((d) =>
-          deleteDoc(d.ref).catch((err) => {
-            handleFirestoreError(
-              err,
-              OperationType.DELETE,
-              `stations/${safeStationId}/subscribers/${d.id}`,
-            );
-          }),
-        ),
-      );
+  // Delete all subcollections to fully reset station state for simulation/testing
+  const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
+  for (const colName of subCols) {
+    const snap = await getDocs(
+      collection(db, 'stations', safeStationId, colName),
+    ).catch(() => null);
+    if (snap && !snap.empty) {
+      const DEL_CHUNK = 40;
+      for (let i = 0; i < snap.docs.length; i += DEL_CHUNK) {
+        const slice = snap.docs.slice(i, i + DEL_CHUNK);
+        await Promise.all(
+          slice.map((d) =>
+            deleteDoc(d.ref).catch(() => {}),
+          ),
+        );
+      }
     }
   }
 

@@ -775,12 +775,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     setTariffError(null);
     setTariffSaved(null);
     const parsedPrice = parseTariffInput(kwhPrice);
-    const parsedMin = parseTariffInput(minFee);
-    const parsedGen = parseTariffInput(mainGenKwh);
-    if (parsedPrice === null || parsedMin === null || parsedGen === null) {
-      setTariffError('يرجى إدخال أرقام صحيحة للتعرفة والحد الأدنى وتوليد المولد.');
+    if (parsedPrice === null || parsedPrice <= 0) {
+      setTariffError('يرجى إدخال سعر صحيح للكيلووات.');
       return;
     }
+    const parsedMin = minFee.trim() === '' ? 0 : (parseTariffInput(minFee) ?? 0);
+    const parsedGen = mainGenKwh.trim() === '' ? 0 : (parseTariffInput(mainGenKwh) ?? 0);
 
     setSavingTariff(true);
     const nextVersion = Math.max(1, (state.station.tariffVersion ?? 0) + 1);
