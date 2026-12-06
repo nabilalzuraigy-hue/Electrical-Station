@@ -3230,7 +3230,7 @@ export async function syncStationPendingBatches(params: {
     const syncedSubIds = new Set<string>();
     batch.forEach((sub, idx) => {
       const fsOk = Boolean(fsResults[idx]);
-      const overallOk = isCloudOnly ? fsOk : serverOk && fsOk;
+      const overallOk = isCloudOnly ? fsOk : serverOk || fsOk;
       subStatusMap.set(sub.id, {
         synced: overallOk,
         serverSynced: isCloudOnly ? sub.serverSynced : serverOk,

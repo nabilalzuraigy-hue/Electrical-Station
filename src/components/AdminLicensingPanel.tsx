@@ -832,6 +832,15 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         </div>
       </div>
 
+      {isCloudAdminToken(adminToken) && !isAuthorizedAdminUser(auth.currentUser) && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-4 text-xs sm:text-sm font-semibold leading-relaxed flex items-start gap-2.5">
+          <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            أنت تعمل الآن في <strong>الوضع المحلي فقط</strong> لعدم توفر خادم التطبيق الخلفي على هذا الرابط. الأكواد والمحطات المُنشأة هنا تُحفظ على هذا الجهاز فقط ولن تعمل من أجهزة أخرى في العمل الحقيقي إلا عبر رابط الخادم الرئيسي للتطبيق.
+          </div>
+        </div>
+      )}
+
       {/* Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
