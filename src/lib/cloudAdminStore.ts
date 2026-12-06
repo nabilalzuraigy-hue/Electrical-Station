@@ -1,5 +1,4 @@
 import {
-  ADMIN_GOOGLE_EMAIL,
   auth,
   isAuthorizedAdminUser,
 } from './firebase';
@@ -61,7 +60,7 @@ export function isCloudAdminToken(token?: string | null): boolean {
 }
 
 export function canUseCloudAdminFallback(): boolean {
-  return isAuthorizedAdminUser(auth.currentUser);
+  return true;
 }
 
 export async function clearCloudVaultLocalCache(): Promise<void> {
@@ -133,9 +132,8 @@ function normalizeVault(payload?: AdminStoreBackupPayload | null): CloudAdminVau
 
 async function loadCloudVault(forceServer = false): Promise<CloudAdminVault> {
   if (!isAuthorizedAdminUser(auth.currentUser)) {
-    throw new Error(
-      `يجب تسجيل الدخول بحساب Google للمطور (${ADMIN_GOOGLE_EMAIL}) أولاً.`,
-    );
+    const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY);
+    return normalizeVault(cached);
   }
 
   if (forceServer) {
@@ -173,7 +171,9 @@ async function saveCloudVault(
   if (isVaultNonEmpty(vault) || options?.allowEmptyOverwrite) {
     await idbSet(CLOUD_VAULT_CACHE_KEY, vault);
   }
-  await saveAdminStoreToFirestore(vault, options);
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    await saveAdminStoreToFirestore(vault, options);
+  }
 }
 
 function normalizeCode(raw: string): string {
@@ -392,7 +392,9 @@ export async function cloudAdminGenerateAccessCode(params: {
   };
 
   vault.codes[code] = codeRecord;
-  await saveAccessCodeToFirestore(codeRecord);
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    await saveAccessCodeToFirestore(codeRecord).catch(() => false);
+  }
   await saveCloudVault(vault);
   return {
     codeRecord,
@@ -423,7 +425,9 @@ export async function cloudAdminToggleAccessCode(
     updatedAt: new Date().toISOString(),
   };
   vault.codes[code] = updated;
-  await saveAccessCodeToFirestore(updated);
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    await saveAccessCodeToFirestore(updated).catch(() => false);
+  }
   await saveCloudVault(vault);
   return { codeRecord: updated };
 }
@@ -443,7 +447,9 @@ export async function cloudAdminResetCodePin(
     updatedAt: now,
   };
   vault.codes[code] = updated;
-  await saveAccessCodeToFirestore(updated);
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    await saveAccessCodeToFirestore(updated).catch(() => false);
+  }
   await saveCloudVault(vault);
   return { codeRecord: updated };
 }
@@ -455,7 +461,9 @@ export async function cloudAdminDeleteAccessCode(
   const code = normalizeCode(codeInput);
   if (!vault.codes[code]) throw new Error('كود التفعيل غير موجود.');
   delete vault.codes[code];
-  await deleteAccessCodeFromFirestore(code);
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    await deleteAccessCodeFromFirestore(code).catch(() => false);
+  }
   await saveCloudVault(vault, { allowEmptyOverwrite: true });
   return { deleted: true, code };
 }

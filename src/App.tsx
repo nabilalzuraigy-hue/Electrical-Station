@@ -13,7 +13,6 @@ import {
   auth,
   isAuthorizedAdminUser,
   signOutUser,
-  subscribeToAuth,
   testFirestoreConnection,
 } from './lib/firebase';
 import { isCloudAdminToken } from './lib/cloudAdminStore';
@@ -21,7 +20,6 @@ import {
   clearDeveloperSession,
   clearDeviceBinding,
   loadDeveloperSession,
-  saveDeveloperSession,
 } from './lib/devicePinAuth';
 import {
   loadAdminStoreFromFirestore,
@@ -39,7 +37,6 @@ import {
   applyTariffSettingsToState,
   clearSilentSyncRetryTimer,
   fetchCloudAutoBackup,
-  loginAdminWithGoogle,
   mergeRealtimeActivityIntoState,
   refreshStationState,
   restoreCloudAutoBackup,
@@ -150,42 +147,23 @@ function StationWorkspace() {
 
   useEffect(() => {
     let active = true;
-    const unsubscribe = subscribeToAuth((user) => {
-      void (async () => {
-        try {
-          if (isAuthorizedAdminUser(user) && user) {
-            const idToken = await user.getIdToken();
-            const res = await loginAdminWithGoogle(idToken);
-            if (!active) return;
-            await saveDeveloperSession({ token: res.token, name: res.name });
-            setAdminToken(res.token);
-            setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
-          } else if (active) {
-            const savedDev = await loadDeveloperSession();
-            if (!active) return;
-            if (savedDev?.token && !isCloudAdminToken(savedDev.token)) {
-              setAdminToken(savedDev.token);
-              setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
-            } else {
-              setAdminToken((prev) =>
-                prev && !isCloudAdminToken(prev) ? prev : null,
-              );
-              if (savedDev?.token && isCloudAdminToken(savedDev.token)) {
-                await clearDeveloperSession();
-              }
-            }
-          }
-        } catch {
-          // Non-blocking on startup
-        } finally {
-          if (active) setAuthInitialized(true);
+    (async () => {
+      try {
+        const savedDev = await loadDeveloperSession();
+        if (!active) return;
+        if (savedDev?.token) {
+          setAdminToken(savedDev.token);
+          setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
         }
-      })();
-    });
+      } catch {
+        // Non-blocking on startup
+      } finally {
+        if (active) setAuthInitialized(true);
+      }
+    })();
 
     return () => {
       active = false;
-      unsubscribe();
     };
   }, []);
 

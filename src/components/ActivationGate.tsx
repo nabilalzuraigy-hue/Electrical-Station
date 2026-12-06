@@ -13,19 +13,11 @@ import {
   checkBoundCodeStatus,
   loadStationLocalState,
   loginAdminPasscode,
-  loginAdminWithGoogle,
   loginWithAccessCode,
   saveStationLocalState,
   type StationLocalState,
   type UnifiedLoginResult,
 } from '../lib/offlineDb';
-import { isCloudAdminToken } from '../lib/cloudAdminStore';
-import {
-  auth,
-  formatAuthError,
-  isAuthorizedAdminUser,
-  signInWithGooglePopup,
-} from '../lib/firebase';
 import {
   clearDevicePinForReset,
   getDeviceBinding,
@@ -89,7 +81,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
   // 3. Hidden Developer Admin passcode login (5 taps on app icon)
   const [devPasscode, setDevPasscode] = useState('');
   const [showDevPasscode, setShowDevPasscode] = useState(false);
-  const [needsCloudGoogleLink, setNeedsCloudGoogleLink] = useState(false);
   const brandTapRef = useRef<{ count: number; lastTapAt: number }>({
     count: 0,
     lastTapAt: 0,
@@ -171,7 +162,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       setError(null);
       setInfoNotice(null);
       setDevPasscode('');
-      setNeedsCloudGoogleLink(false);
       setMode('developer_login');
     }
   };
@@ -488,11 +478,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
     setInfoNotice(null);
     try {
       const res = await loginAdminPasscode(cleaned);
-      if (isCloudAdminToken(res.token) && !isAuthorizedAdminUser(auth.currentUser)) {
-        setNeedsCloudGoogleLink(true);
-        setInfoNotice('تم التحقق من كلمة المرور. أكمل ربط حساب Google للسحابة مرة واحدة.');
-        return;
-      }
       await saveDeveloperSession({ token: res.token, name: res.name });
       onAuthenticated({
         kind: 'admin',
@@ -503,27 +488,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       setError(
         err instanceof Error ? err.message : 'كلمة مرور الأدمن المطور غير صحيحة.',
       );
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleDeveloperGoogleLogin = async () => {
-    setSubmitting(true);
-    setError(null);
-    setInfoNotice(null);
-    try {
-      const user = await signInWithGooglePopup();
-      const idToken = await user.getIdToken();
-      const res = await loginAdminWithGoogle(idToken);
-      await saveDeveloperSession({ token: res.token, name: res.name });
-      onAuthenticated({
-        kind: 'admin',
-        token: res.token,
-        name: res.name,
-      });
-    } catch (err) {
-      setError(formatAuthError(err));
     } finally {
       setSubmitting(false);
     }
@@ -868,26 +832,14 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               </div>
             )}
 
-            {!needsCloudGoogleLink ? (
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full min-h-[52px] py-3 px-6 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
-              >
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                {submitting ? 'جاري التحقق...' : 'دخول لوحة المطور'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleDeveloperGoogleLogin()}
-                className="w-full min-h-[52px] py-3 px-6 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 text-white text-sm sm:text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
-              >
-                <ShieldCheck className="w-4 h-4" />
-                {submitting ? 'جاري الربط...' : 'المتابعة بحساب Google للسحابة'}
-              </button>
-            )}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full min-h-[52px] py-3 px-6 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
+            >
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              {submitting ? 'جاري التحقق...' : 'دخول لوحة المطور'}
+            </button>
 
             <div className="pt-1 text-center">
               <button
@@ -895,7 +847,6 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
                 onClick={() => {
                   setError(null);
                   setInfoNotice(null);
-                  setNeedsCloudGoogleLink(false);
                   setMode(
                     binding
                       ? binding.pinHash

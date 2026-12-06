@@ -201,7 +201,7 @@ export async function claimAdminPasscode(
       body: JSON.stringify({ passcode }),
     });
   } catch (err) {
-    if (err instanceof StaticHostingNoBackendError) {
+    if (err instanceof StaticHostingNoBackendError || err instanceof TypeError) {
       const ok = await verifyDeveloperPasscodeStatic(passcode);
       if (ok) {
         return { token: CLOUD_ADMIN_TOKEN, name: 'الأدمن المطور' };
@@ -221,7 +221,7 @@ export async function loginAdminPasscode(
       body: JSON.stringify({ passcode }),
     });
   } catch (err) {
-    if (err instanceof StaticHostingNoBackendError) {
+    if (err instanceof StaticHostingNoBackendError || err instanceof TypeError) {
       const ok = await verifyDeveloperPasscodeStatic(passcode);
       if (ok) {
         return { token: CLOUD_ADMIN_TOKEN, name: 'الأدمن المطور' };
@@ -274,13 +274,14 @@ export async function refreshOverviewFromFirestoreAdmin(
   subscriberCount: number;
   updatedAtIso: string | null;
 }> {
-  await clearCloudVaultLocalCache();
-
   if (isCloudAdminToken(adminToken)) {
     const overview = await cloudAdminOverview(true);
-    void cloudAdminFetchBackup()
-      .then((backup) => syncStaffCachesToFirestore(backup))
-      .catch(() => {});
+    if (isAuthorizedAdminUser(auth.currentUser)) {
+      await clearCloudVaultLocalCache();
+      void cloudAdminFetchBackup()
+        .then((backup) => syncStaffCachesToFirestore(backup))
+        .catch(() => {});
+    }
     const subscriberCount = overview.stations.reduce(
       (sum, st) => sum + (st.subscriberCount ?? 0),
       0,
@@ -293,13 +294,18 @@ export async function refreshOverviewFromFirestoreAdmin(
     };
   }
 
-  const snap = await loadAdminStoreFromFirestore(true);
-  if (snap && (snap.stationCount > 0 || snap.codeCount > 0)) {
-    const enrichedBackup = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
-      () => snap.backup,
-    );
-    await restoreAdminBackup(adminToken, enrichedBackup, 'merge');
-    void syncStaffCachesToFirestore(enrichedBackup).catch(() => {});
+  let updatedAtIso: string | null = null;
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    await clearCloudVaultLocalCache();
+    const snap = await loadAdminStoreFromFirestore(true);
+    updatedAtIso = snap?.updatedAtIso ?? null;
+    if (snap && (snap.stationCount > 0 || snap.codeCount > 0)) {
+      const enrichedBackup = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
+        () => snap.backup,
+      );
+      await restoreAdminBackup(adminToken, enrichedBackup, 'merge');
+      void syncStaffCachesToFirestore(enrichedBackup).catch(() => {});
+    }
   }
   const overview = await fetchAdminOverview(adminToken);
   const subscriberCount = overview.stations.reduce(
@@ -310,7 +316,7 @@ export async function refreshOverviewFromFirestoreAdmin(
     stations: overview.stations,
     codes: overview.codes,
     subscriberCount,
-    updatedAtIso: snap?.updatedAtIso ?? null,
+    updatedAtIso,
   };
 }
 

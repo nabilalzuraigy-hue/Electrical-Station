@@ -31,7 +31,7 @@ import {
   fetchStationDetailsAdmin,
   fetchStationSubscribersAdmin,
   generateAccessCodeAdmin,
-  loginAdminWithGoogle,
+  loginAdminPasscode,
   parseSubscribersExcelFile,
   refreshOverviewFromFirestoreAdmin,
   resetCodePinAdmin,
@@ -41,12 +41,9 @@ import {
   uploadSubscribersChunkedAdmin,
 } from '../lib/offlineDb';
 import {
-  ADMIN_GOOGLE_EMAIL,
   auth,
-  formatAuthError,
   formatFirestoreUserMessage,
   isAuthorizedAdminUser,
-  signInWithGooglePopup,
 } from '../lib/firebase';
 import { isCloudAdminToken } from '../lib/cloudAdminStore';
 import { saveDeveloperSession } from '../lib/devicePinAuth';
@@ -91,6 +88,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [adminPassInput, setAdminPassInput] = useState('');
 
   const [stations, setStations] = useState<StationConfig[]>([]);
   const [codes, setCodes] = useState<AccessCodeRecord[]>([]);
@@ -304,9 +302,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       }
       return;
     }
-    if (!isCloudAdminToken(adminToken)) {
-      void loadAdminData();
-    }
+    void loadAdminData();
   }, [adminToken, cloudSyncTick, syncOverviewSilentlyOnMount, loadAdminData]);
 
   useEffect(() => {
@@ -332,7 +328,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
     try {
       const next = await setGlobalAppFreezeAdmin({
         appFrozen: targetFrozen,
-        updatedByEmail: auth.currentUser?.email || ADMIN_GOOGLE_EMAIL,
+        updatedByEmail: auth.currentUser?.email || 'developer_admin',
         adminSessionToken: adminToken,
       });
       setGlobalFreeze(next);
@@ -351,17 +347,24 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
     }
   };
 
-  const handleGoogleAdminLogin = async () => {
+  const handlePasswordAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = adminPassInput.trim();
+    if (!cleaned) {
+      setAuthError('يرجى إدخال كلمة مرور الأدمن المطور.');
+      return;
+    }
     setAuthSubmitting(true);
     setAuthError(null);
     try {
-      const user = await signInWithGooglePopup();
-      const idToken = await user.getIdToken();
-      const res = await loginAdminWithGoogle(idToken);
+      const res = await loginAdminPasscode(cleaned);
       await saveDeveloperSession({ token: res.token, name: res.name });
+      setAdminPassInput('');
       onAdminAuthenticated(res.token);
     } catch (err) {
-      setAuthError(formatAuthError(err));
+      setAuthError(
+        err instanceof Error ? err.message : 'كلمة مرور الأدمن المطور غير صحيحة.',
+      );
     } finally {
       setAuthSubmitting(false);
     }
@@ -737,22 +740,35 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
 
 
-  if (
-    !adminToken ||
-    (isCloudAdminToken(adminToken) && !isAuthorizedAdminUser(auth.currentUser))
-  ) {
+  if (!adminToken) {
     return (
       <div className="max-w-md mx-auto py-10">
-        <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-5">
+        <form
+          onSubmit={(e) => void handlePasswordAdminLogin(e)}
+          className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-5"
+        >
           <div className="space-y-1.5">
             <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
               <Lock className="w-5 h-5 text-teal-700" />
-              دخول الأدمن المطور (Google)
+              دخول الأدمن المطور
             </h1>
             <p className="text-xs text-slate-600 leading-relaxed">
-              سجّل الدخول بحساب Google المعتمد للمطور ({ADMIN_GOOGLE_EMAIL}) لجلب المحطات والأكواد والمشتركين من السحابة بأمان.
+              أدخل كلمة مرور الأدمن المطور للدخول إلى لوحة الإدارة.
             </p>
           </div>
+
+          <input
+            type="password"
+            dir="ltr"
+            autoFocus
+            value={adminPassInput}
+            onChange={(e) => {
+              setAdminPassInput(e.target.value);
+              if (authError) setAuthError(null);
+            }}
+            placeholder="••••••••••"
+            className="w-full min-h-[48px] px-4 py-2.5 text-center text-base font-bold font-mono-nums bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700 focus:bg-white"
+          />
 
           {authError && (
             <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-3">
@@ -761,17 +777,14 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
           )}
 
           <button
-            type="button"
+            type="submit"
             disabled={authSubmitting}
-            onClick={() => void handleGoogleAdminLogin()}
             className="w-full min-h-[48px] py-2.5 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-sm font-bold rounded-lg transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
           >
             <ShieldCheck className="w-4 h-4" />
-            {authSubmitting
-              ? 'جاري التحقق عبر Google...'
-              : 'دخول بحساب Google للمطور'}
+            {authSubmitting ? 'جاري التحقق...' : 'دخول لوحة المطور'}
           </button>
-        </div>
+        </form>
       </div>
     );
   }
@@ -787,8 +800,8 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
           </h1>
           <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
             توليد أكواد مديري المحطات والمحصّلين يدوياً، ورفع كشوفات Excel للمشتركين لكل محطة معزولة.{' '}
-            <span dir="ltr" className="font-mono-nums text-xs text-teal-700 font-semibold">
-              ({auth.currentUser?.email || 'جلسة الأدمن المطور'})
+            <span className="text-xs text-teal-700 font-semibold">
+              (جلسة الأدمن المطور)
             </span>
           </p>
         </div>
