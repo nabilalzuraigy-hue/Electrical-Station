@@ -664,7 +664,24 @@ function stripPhotosFromBucket(bucket: StationDataBucket): StationDataBucket {
   };
 }
 
-const FIREBASE_PROJECT_ID = 'electricity-station-f5a90';
+const FIREBASE_APPLET_CFG = (() => {
+  try {
+    const raw = fs.readFileSync(
+      path.join(process.cwd(), 'firebase-applet-config.json'),
+      'utf8',
+    );
+    return JSON.parse(raw) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
+  } catch {
+    return {};
+  }
+})();
+const FIREBASE_PROJECT_ID =
+  FIREBASE_APPLET_CFG.projectId || 'arcane-chimera-xc70r';
+const FIREBASE_DATABASE_ID =
+  FIREBASE_APPLET_CFG.firestoreDatabaseId || '(default)';
 const ADMIN_GOOGLE_EMAIL = 'nabilalzuraigy@gmail.com';
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -1263,7 +1280,7 @@ async function fetchFirestoreSubcollectionDocs(
   let pageToken = '';
   for (let page = 0; page < 4; page++) {
     const url =
-      `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}/${subcollection}?pageSize=500` +
+      `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(stationId)}/${subcollection}?pageSize=500` +
       (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
     const resp = await fetch(url);
     if (!resp.ok) break;
@@ -1486,7 +1503,7 @@ async function tryHydrateStaffCodeFromFirestore(
   if (normalized.length < 4) return false;
   try {
     const accessHash = sha256Hex(`staff:${normalized}`);
-    const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/staffVault/${accessHash}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/staffVault/${accessHash}`;
     const resp = await fetch(url);
     if (!resp.ok) return false;
     const docData = (await resp.json()) as {
@@ -1526,7 +1543,7 @@ async function tryHydrateStaffCodeFromFirestore(
       );
     }
     try {
-      const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(station.stationId)}/settings/tariff`;
+      const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(station.stationId)}/settings/tariff`;
       const tariffResp = await fetch(tariffUrl);
       if (tariffResp.ok) {
         const tariffDoc = (await tariffResp.json()) as {
@@ -1562,7 +1579,7 @@ async function tryHydrateStaffCodeFromFirestore(
 
     // Check top-level `codes/{normalized}` document for freshest `active` and `pinResetAt`
     try {
-      const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/codes/${encodeURIComponent(normalized)}`;
+      const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/codes/${encodeURIComponent(normalized)}`;
       const codeResp = await fetch(codeUrl);
       if (codeResp.ok) {
         const codeDoc = (await codeResp.json()) as {
@@ -1616,7 +1633,7 @@ async function tryHydrateStaffCodeFromFirestore(
   }
 
   try {
-    const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/codes/${encodeURIComponent(normalized)}`;
+    const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/codes/${encodeURIComponent(normalized)}`;
     const codeResp = await fetch(codeUrl);
     if (!codeResp.ok) return false;
     const codeDoc = (await codeResp.json()) as {
@@ -1635,8 +1652,8 @@ async function tryHydrateStaffCodeFromFirestore(
     }
 
     if (!store.stations[stationId]) {
-      const stUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}`;
-      const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/stations/${encodeURIComponent(stationId)}/settings/tariff`;
+      const stUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(stationId)}`;
+      const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(stationId)}/settings/tariff`;
       const [stResp, tariffResp] = await Promise.all([
         fetch(stUrl),
         fetch(tariffUrl).catch(() => null),

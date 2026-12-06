@@ -20,17 +20,13 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 
-export const FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyD4VX6i8bI67lfp8pXfNtAS3suXPolBVjY',
-  authDomain: 'electricity-station-f5a90.firebaseapp.com',
-  projectId: 'electricity-station-f5a90',
-  storageBucket: 'electricity-station-f5a90.firebasestorage.app',
-  messagingSenderId: '479970825408',
-  appId: '1:479970825408:web:ac783bf0eaad05bdeb4925',
-} as const;
+import firebaseConfig from '../../firebase-applet-config.json';
+
+export const FIREBASE_CONFIG = firebaseConfig;
 
 export const FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId;
-export const FIREBASE_DATABASE_ID = '(default)';
+export const FIREBASE_DATABASE_ID =
+  FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
 export const ADMIN_GOOGLE_EMAIL = 'nabilalzuraigy@gmail.com';
 export const ADMIN_DISPLAY_NAME = 'نبيل الزريقي';
 
@@ -46,15 +42,19 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 function createFirestoreClient(): Firestore {
   try {
-    return initializeFirestore(app, {
-      experimentalAutoDetectLongPolling: true,
-      ignoreUndefinedProperties: true,
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
-    });
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+        ignoreUndefinedProperties: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      FIREBASE_DATABASE_ID,
+    );
   } catch {
-    return getFirestore(app);
+    return getFirestore(app, FIREBASE_DATABASE_ID);
   }
 }
 

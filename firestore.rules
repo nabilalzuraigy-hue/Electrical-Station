@@ -716,7 +716,9 @@ service cloud.firestore {
       allow get: if isValidId(stationId) && (
         isAdmin() ||
         (isSignedIn() && (existing().ownerUid == request.auth.uid || isStationCollector(stationId))) ||
-        isActiveCodeForStation(existing().licenseCode, stationId)
+        existing().licenseStatus == 'active' ||
+        isActiveCodeForStation(existing().licenseCode, stationId) ||
+        ('managerCode' in existing() && isActiveCodeForStation(existing().managerCode, stationId))
       );
       allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
       allow create: if isValidId(stationId) && isValidStation(incoming())
@@ -831,8 +833,8 @@ service cloud.firestore {
           && (
             ((isAdmin() || isStationOwner(stationId) || ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId))) && incoming().diff(existing()).affectedKeys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'managerCode', 'updatedAt'])) ||
             ((('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId)) || ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))) && incoming().diff(existing()).affectedKeys().hasOnly(['meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousDebtYer', 'creditBalanceYer', 'accountantId', 'accountantCode', 'updatedAt'])) ||
-            ((collectorHasPermission(stationId, 'canRecordReadings') || ('collectorCode' in incoming() && collectorCodeHasPermission(incoming().collectorCode, stationId, 'canRecordReadings'))) && incoming().diff(existing()).affectedKeys().hasOnly(['previousReading', 'currentReading', 'previousReadingDate', 'previousDebtYer', 'collectorCode', 'updatedAt'])) ||
-            ((collectorHasPermission(stationId, 'canCollectCash') || ('collectorCode' in incoming() && collectorCodeHasPermission(incoming().collectorCode, stationId, 'canCollectCash'))) && incoming().diff(existing()).affectedKeys().hasOnly(['previousDebtYer', 'collectorCode', 'updatedAt']))
+            ((collectorHasPermission(stationId, 'canRecordReadings') || ('collectorCode' in incoming() && collectorCodeHasPermission(incoming().collectorCode, stationId, 'canRecordReadings'))) && incoming().diff(existing()).affectedKeys().hasOnly(['previousReading', 'currentReading', 'previousReadingDate', 'previousDebtYer', 'creditBalanceYer', 'collectorCode', 'updatedAt'])) ||
+            ((collectorHasPermission(stationId, 'canCollectCash') || ('collectorCode' in incoming() && collectorCodeHasPermission(incoming().collectorCode, stationId, 'canCollectCash'))) && incoming().diff(existing()).affectedKeys().hasOnly(['previousDebtYer', 'creditBalanceYer', 'collectorCode', 'updatedAt']))
           );
         allow delete: if isValidId(subscriberId) && (
           isAdmin() ||
