@@ -511,6 +511,12 @@ export function computeSubscriberStatement(params: {
     for (const rc of params.receipts) {
       if (!(Number(rc.amountPaidYer) > 0)) continue;
       if (paymentById.has(rc.id)) continue;
+      const alreadyCoveredByPayment = Array.from(paymentById.values()).some(
+        (p) =>
+          Math.abs(Number(p.amountPaidYer) - Number(rc.amountPaidYer)) <= 0.5 &&
+          Math.abs(new Date(p.paidAt).getTime() - new Date(rc.paidAt).getTime()) < 180000,
+      );
+      if (alreadyCoveredByPayment) continue;
       const matchesSub =
         rc.subscriberId === targetSubId ||
         (!rc.subscriberId && Boolean(subMeter) && rc.meterNumber === subMeter);
