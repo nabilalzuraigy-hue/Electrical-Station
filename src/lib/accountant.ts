@@ -1511,9 +1511,17 @@ export async function createOrUpdateAccountantInCloud(params: {
       }),
     ]);
   } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+    if (!params.staffToken && typeof navigator !== 'undefined' && navigator.onLine !== false) {
       throw new Error(formatFirestoreUserMessage(err, 'تعذر حفظ بيانات المحاسب في السحابة.'));
     }
+  }
+
+  try {
+    const cachedAccs = await idbGet<AccountantProfile[]>(`${IDB_ACCOUNTANTS_PREFIX}${safeStationId}`);
+    const nextAccs = (cachedAccs ?? []).filter((a) => a.id !== profile.id).concat(profile);
+    await idbSet(`${IDB_ACCOUNTANTS_PREFIX}${safeStationId}`, nextAccs);
+  } catch {
+    // Non-blocking
   }
 
   return profile;
@@ -1590,8 +1598,9 @@ export async function toggleAccountantActiveStatus(params: {
         );
       }
     }
-    if (updated.activationCode && params.managerCode) {
+    if (updated.activationCode) {
       const codeUpper = updated.activationCode.trim().toUpperCase();
+      const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
       const codeSnap = await getDoc(doc(db, 'codes', codeUpper)).catch(() => null);
       if (codeSnap?.exists()) {
         writes.push(
@@ -1600,19 +1609,51 @@ export async function toggleAccountantActiveStatus(params: {
             {
               ...codeSnap.data(),
               active: updated.active,
-              managerCode: params.managerCode.trim().toUpperCase(),
+              ...(mgrCode ? { managerCode: mgrCode } : {}),
               updatedAt: nowIso,
             },
             { merge: true },
           ),
         );
       }
+      await cloudAdminRegisterIssuedCode({
+        code: codeUpper,
+        role: 'accountant',
+        stationId: safeStationId,
+        stationName: updated.stationName || '',
+        name: updated.name,
+        phone: updated.phone,
+        active: updated.active,
+        createdBy: updated.createdBy || 'manager',
+        assignedZones: [],
+        permissions: {
+          canRecordReadings: false,
+          canCollectCash: true,
+          canSendInvoices: true,
+          canViewDebts: true,
+        },
+        accountantId: updated.id,
+        ...(mgrCode ? { managerCode: mgrCode } : {}),
+        pinResetAt: null,
+        createdAt: updated.createdAt || nowIso,
+        updatedAt: nowIso,
+      }).catch(() => {});
     }
     await Promise.all(writes);
   } catch (err) {
-    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+    if (!params.staffToken && typeof navigator !== 'undefined' && navigator.onLine !== false) {
       throw new Error(formatFirestoreUserMessage(err, 'تعذر تحديث حالة المحاسب.'));
     }
+  }
+
+  try {
+    const cachedAccs = await idbGet<AccountantProfile[]>(`${IDB_ACCOUNTANTS_PREFIX}${safeStationId}`);
+    if (cachedAccs) {
+      const nextAccs = cachedAccs.map((a) => (a.id === updated.id ? updated : a));
+      await idbSet(`${IDB_ACCOUNTANTS_PREFIX}${safeStationId}`, nextAccs);
+    }
+  } catch {
+    // Non-blocking
   }
 
   return updated;

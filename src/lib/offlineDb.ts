@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import { idbGet, idbSet } from './indexedDbCache';
-import { auth, isAuthorizedAdminUser } from './firebase';
 import {
+  deleteAccessCodeFromFirestore,
   deleteStationSubscriberFromFirestore,
   getRealtimeSyncActiveLock,
   loadAccessCodeFromFirestore,
@@ -288,8 +288,7 @@ export async function refreshOverviewFromFirestoreAdmin(
 }> {
   if (isCloudAdminToken(adminToken)) {
     const overview = await cloudAdminOverview(true);
-    if (isAuthorizedAdminUser(auth.currentUser)) {
-      await clearCloudVaultLocalCache();
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
       void cloudAdminFetchBackup()
         .then((backup) => syncStaffCachesToFirestore(backup))
         .catch(() => {});
@@ -307,9 +306,9 @@ export async function refreshOverviewFromFirestoreAdmin(
   }
 
   let updatedAtIso: string | null = null;
-  if (isAuthorizedAdminUser(auth.currentUser)) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     await clearCloudVaultLocalCache();
-    const snap = await loadAdminStoreFromFirestore(true);
+    const snap = await loadAdminStoreFromFirestore(true).catch(() => null);
     updatedAtIso = snap?.updatedAtIso ?? null;
     if (snap && (snap.stationCount > 0 || snap.codeCount > 0)) {
       const enrichedBackup = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
@@ -486,14 +485,17 @@ export async function deleteAccessCodeAdmin(
   return withCloudAdmin(
     adminToken,
     () => cloudAdminDeleteAccessCode(code),
-    () =>
-      apiRequest<{ deleted: boolean; code: string }>(
+    async () => {
+      const res = await apiRequest<{ deleted: boolean; code: string }>(
         `/api/admin/codes/${encodeURIComponent(code)}`,
         {
           method: 'DELETE',
         },
         adminToken,
-      ),
+      );
+      void deleteAccessCodeFromFirestore(code).catch(() => {});
+      return res;
+    },
   );
 }
 
@@ -535,7 +537,7 @@ export async function uploadSubscribersChunkedAdmin(
         params.onProgress?.(uploaded, params.subscribers.length);
       }
 
-      if (isAuthorizedAdminUser(auth.currentUser)) {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         await syncStationSubscribersBatchToFirestore({
           stationId: params.stationId,
           subscribers: params.subscribers,
@@ -628,7 +630,7 @@ export async function createManualSubscriberAdmin(
         adminToken,
       );
       const created: Subscriber = { ...res.subscriber, syncStatus: 'synced' };
-      if (isAuthorizedAdminUser(auth.currentUser)) {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         await saveStationSubscriberToFirestore({
           stationId: params.stationId,
           subscriber: created,
@@ -658,7 +660,7 @@ export async function deleteSubscriberAdmin(
         },
         adminToken,
       );
-      if (isAuthorizedAdminUser(auth.currentUser)) {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         await deleteStationSubscriberFromFirestore({
           stationId,
           subscriberId,

@@ -10,12 +10,10 @@ import { FlutterCodeExplorer } from './components/FlutterCodeExplorer';
 import { PWAInstallPrompt } from './components/PWAInstallPrompt';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
-  auth,
-  isAuthorizedAdminUser,
   signOutUser,
   testFirestoreConnection,
 } from './lib/firebase';
-import { isCloudAdminToken } from './lib/cloudAdminStore';
+import { cloudAdminFetchBackup, isCloudAdminToken } from './lib/cloudAdminStore';
 import {
   clearDeveloperSession,
   clearDeviceBinding,
@@ -103,12 +101,26 @@ function StationWorkspace() {
 
   const runSilentGlobalCloudSync = useCallback(async () => {
     if (autoSyncLockRef.current) return;
-    if (!adminToken || !isAuthorizedAdminUser(auth.currentUser)) return;
-    if (isCloudAdminToken(adminToken)) return;
+    if (!adminToken) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
     autoSyncLockRef.current = true;
     try {
+      if (isCloudAdminToken(adminToken)) {
+        const backup = await cloudAdminFetchBackup();
+        const enriched = await mergeCloudActivityIntoAdminBackup(backup).catch(
+          () => backup,
+        );
+        if (
+          Object.keys(enriched.stations ?? {}).length > 0 ||
+          Object.keys(enriched.codes ?? {}).length > 0
+        ) {
+          await saveAdminStoreToFirestore(enriched).catch(() => null);
+        }
+        setCloudSyncTick((t) => t + 1);
+        return;
+      }
+
       const [serverSnapshot, cloudSnap] = await Promise.all([
         fetchCloudAutoBackup({ adminToken }),
         loadAdminStoreFromFirestore(true).catch(() => null),
@@ -136,7 +148,7 @@ function StationWorkspace() {
           backup: enrichedMerged,
           mode: 'merge',
         }).catch(() => null);
-        await saveAdminStoreToFirestore(enrichedMerged);
+        await saveAdminStoreToFirestore(enrichedMerged).catch(() => null);
       }
       setCloudSyncTick((t) => t + 1);
     } catch {

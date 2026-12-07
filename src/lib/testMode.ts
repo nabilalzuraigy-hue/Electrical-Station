@@ -18,8 +18,6 @@ import {
   db,
   handleFirestoreError,
   OperationType,
-  auth,
-  isAuthorizedAdminUser,
 } from './firebase';
 import { idbGet, idbSet } from './indexedDbCache';
 import { cloudAdminSyncStationState } from './cloudAdminStore';
@@ -549,10 +547,8 @@ export async function clearAllTestModeData(params: {
       paySnap.forEach((d) => deletes.push(deleteDoc(d.ref)));
       ledSnap.forEach((d) => deletes.push(deleteDoc(d.ref)));
       await Promise.all(deletes);
-    } catch (err) {
-      if (isAuthorizedAdminUser(auth.currentUser)) {
-        handleFirestoreError(err, OperationType.DELETE, `stations/${safeStationId}/test_subscribers`);
-      }
+    } catch {
+      // Non-blocking Firestore test cleanup
     }
   }
 
@@ -1294,35 +1290,40 @@ export async function uploadFoundationalSubscribersToStation(params: {
     for (let i = 0; i < syncedSubs.length; i += CHUNK_SIZE) {
       const chunk = syncedSubs.slice(i, i + CHUNK_SIZE);
       await Promise.all(
-        chunk.map((sub) =>
-          setDoc(
+        chunk.map((sub) => {
+          const cleanName = String(sub.subscriberName ?? '').trim().slice(0, 120);
+          const safeName =
+            cleanName.length >= 2
+              ? cleanName
+              : (cleanName || `مشترك ${sub.subscriberNumber || ''}`).padEnd(2, '.');
+          const prevRd = Math.max(0, Number(sub.previousReading) || 0);
+          const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
+          return setDoc(
             doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id)),
             {
               subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
               meterNumber: sub.meterNumber,
               needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
               needsMeterReview: Boolean(sub.needsMeterReview),
-              subscriberName: sub.subscriberName,
+              subscriberName: safeName,
               phone: sub.phone,
-              previousReading: sub.previousReading,
-              currentReading: sub.currentReading,
+              previousReading: prevRd,
+              currentReading: curRd,
               ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
-              previousDebtYer: sub.previousDebtYer,
-              creditBalanceYer: sub.creditBalanceYer ?? 0,
-              zoneStreet: sub.zoneStreet,
-              sequenceOrder: sub.sequenceOrder,
+              previousDebtYer: Math.max(0, Number(sub.previousDebtYer) || 0),
+              creditBalanceYer: Math.max(0, Number(sub.creditBalanceYer) || 0),
+              zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
+              sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
               updatedAt: serverTimestamp(),
               ...(mgrCode ? { managerCode: mgrCode } : {}),
             },
             { merge: true },
-          ).catch(() => {}),
-        ),
+          ).catch(() => {});
+        }),
       );
     }
-  } catch (err) {
-    if (isAuthorizedAdminUser(auth.currentUser) && !String(err).includes('permission-denied')) {
-      // ignore non-critical permission errors if server/local vault saved
-    }
+  } catch {
+    // ignore non-critical Firestore sync errors if local/server vault saved
   }
 
   return {

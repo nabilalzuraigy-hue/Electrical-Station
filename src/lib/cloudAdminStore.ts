@@ -1,9 +1,5 @@
-import { doc, setDoc } from 'firebase/firestore';
-import {
-  auth,
-  db,
-  isAuthorizedAdminUser,
-} from './firebase';
+import { deleteDoc, doc, setDoc } from 'firebase/firestore';
+import { db } from './firebase';
 
 import {
   deleteAccessCodeFromFirestore,
@@ -379,6 +375,11 @@ export async function cloudAdminGenerateAccessCode(params: {
     vault.stations[stationId] = { ...station, updatedAt: now };
   }
 
+  const accId =
+    params.role === 'accountant'
+      ? `acc_code_${code}`
+      : undefined;
+
   const codeRecord: AccessCodeRecord = {
     code,
     role: params.role,
@@ -410,6 +411,7 @@ export async function cloudAdminGenerateAccessCode(params: {
           },
     active: true,
     createdBy: 'developer_admin',
+    ...(accId ? { accountantId: accId } : {}),
     pinResetAt: null,
     createdAt: now,
     updatedAt: now,
@@ -417,8 +419,7 @@ export async function cloudAdminGenerateAccessCode(params: {
 
   vault.codes[code] = codeRecord;
 
-  if (params.role === 'accountant') {
-    const accId = `acc_${code.replace(/[^A-Z0-9]/g, '')}`;
+  if (params.role === 'accountant' && accId) {
     const accPayload = {
       id: accId,
       stationId,
@@ -465,8 +466,13 @@ export async function cloudAdminToggleAccessCode(
     updatedAt: new Date().toISOString(),
   };
   vault.codes[code] = updated;
-  if (isAuthorizedAdminUser(auth.currentUser)) {
-    await saveAccessCodeToFirestore(updated).catch(() => false);
+  await saveAccessCodeToFirestore(updated).catch(() => false);
+  if (updated.role === 'accountant' && updated.accountantId) {
+    await setDoc(
+      doc(db, 'stations', updated.stationId, 'accountants', updated.accountantId),
+      { active: updated.active, updatedAt: updated.updatedAt },
+      { merge: true },
+    ).catch(() => {});
   }
   await saveCloudVault(vault);
   return { codeRecord: updated };
@@ -487,9 +493,7 @@ export async function cloudAdminResetCodePin(
     updatedAt: now,
   };
   vault.codes[code] = updated;
-  if (isAuthorizedAdminUser(auth.currentUser)) {
-    await saveAccessCodeToFirestore(updated).catch(() => false);
-  }
+  await saveAccessCodeToFirestore(updated).catch(() => false);
   await saveCloudVault(vault);
   return { codeRecord: updated };
 }
@@ -501,9 +505,7 @@ export async function cloudAdminDeleteAccessCode(
   const code = normalizeCode(codeInput);
   if (!vault.codes[code]) throw new Error('كود التفعيل غير موجود.');
   delete vault.codes[code];
-  if (isAuthorizedAdminUser(auth.currentUser)) {
-    await deleteAccessCodeFromFirestore(code).catch(() => false);
-  }
+  await deleteAccessCodeFromFirestore(code).catch(() => false);
   await saveCloudVault(vault, { allowEmptyOverwrite: true });
   return { deleted: true, code };
 }
@@ -748,13 +750,19 @@ export async function cloudAdminDeleteStation(
   if (!vault.stations[stationId]) {
     throw new Error('المحطة غير موجودة.');
   }
+  const codesToDelete: string[] = [];
   delete vault.stations[stationId];
   delete vault.stationData[stationId];
   for (const [code, rec] of Object.entries(vault.codes)) {
     if (rec.stationId === stationId) {
+      codesToDelete.push(code);
       delete vault.codes[code];
     }
   }
+  await Promise.all([
+    ...codesToDelete.map((c) => deleteAccessCodeFromFirestore(c).catch(() => false)),
+    deleteDoc(doc(db, 'stations', normalizeId(stationId))).catch(() => {}),
+  ]);
   await saveCloudVault(vault, { allowEmptyOverwrite: true });
   return { deleted: true, stationId };
 }

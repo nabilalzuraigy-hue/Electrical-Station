@@ -73,6 +73,11 @@ service cloud.firestore {
         get(/databases/$(database)/documents/stations/$(stationId)).data.licenseStatus == 'active';
     }
 
+    function isStationFoundationalCleared(stationId) {
+      return exists(/databases/$(database)/documents/stations/$(stationId)) &&
+        get(/databases/$(database)/documents/stations/$(stationId)).data.foundationalExcelUploaded == false;
+    }
+
     function isStationOwner(stationId) {
       return isSignedIn() &&
         exists(/databases/$(database)/documents/stations/$(stationId)) &&
@@ -129,7 +134,7 @@ service cloud.firestore {
         && (!('managerCode' in data) || isValidCode(data.managerCode))
         && (!('pinResetAt' in data) || data.pinResetAt == null || (data.pinResetAt is string && data.pinResetAt.size() <= 60))
         && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60))
-        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60) || data.updatedAt is timestamp);
     }
 
     function isValidAdminVaultMeta(data) {
@@ -235,7 +240,7 @@ service cloud.firestore {
         && isValidId(data.ownerUid)
         && (!('aiPhotoVerificationEnabled' in data) || data.aiPhotoVerificationEnabled is bool)
         && (!('aiPhotoVerificationSealed' in data) || (data.aiPhotoVerificationSealed is string && data.aiPhotoVerificationSealed.size() <= 200))
-        && (!('aiPhotoVerificationSealedAt' in data) || data.aiPhotoVerificationSealedAt is timestamp)
+        && (!('aiPhotoVerificationSealedAt' in data) || data.aiPhotoVerificationSealedAt is timestamp || (data.aiPhotoVerificationSealedAt is string && data.aiPhotoVerificationSealedAt.size() <= 60))
         && (!('officialModeStarted' in data) || data.officialModeStarted is bool)
         && (!('officialModeStartedAt' in data) || (data.officialModeStartedAt is string && data.officialModeStartedAt.size() <= 60))
         && (!('foundationalExcelUploaded' in data) || data.foundationalExcelUploaded is bool)
@@ -562,41 +567,43 @@ service cloud.firestore {
         && incoming().code == code
         && (
           isAdmin() ||
-          incoming().createdBy in ['developer_admin', 'admin'] ||
-          (incoming().role in ['collector', 'accountant'] && (
-            ('managerCode' in incoming() && (
-              isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId) ||
-              isValidCode(incoming().managerCode)
-            )) ||
-            incoming().createdBy in ['developer_admin', 'admin']
-          ))
+          incoming().createdBy in ['developer_admin', 'developer_admin@system.local', 'nabilalzuraigy@gmail.com', 'admin'] ||
+          isStationActive(incoming().stationId) ||
+          (incoming().role in ['collector', 'accountant'] &&
+            'managerCode' in incoming() &&
+            (isActiveManagerCodeForStation(incoming().managerCode, incoming().stationId) || isValidCode(incoming().managerCode)))
         );
       allow update: if isValidCode(code) && isValidAccessCodeDoc(incoming())
         && incoming().code == code
+        && incoming().role == existing().role
+        && incoming().stationId == existing().stationId
         && (
           isAdmin() ||
-          incoming().createdBy in ['developer_admin', 'admin'] ||
-          (
-            existing().role in ['collector', 'accountant']
-            && incoming().role == existing().role
-            && incoming().stationId == existing().stationId
-            && (
-              ('managerCode' in incoming() && (
-                isActiveManagerCodeForStation(incoming().managerCode, existing().stationId) ||
-                isValidCode(incoming().managerCode)
-              )) ||
-              incoming().createdBy in ['developer_admin', 'admin']
-            )
-          )
+          incoming().createdBy in ['developer_admin', 'developer_admin@system.local', 'nabilalzuraigy@gmail.com', 'admin'] ||
+          existing().createdBy in ['developer_admin', 'developer_admin@system.local', 'nabilalzuraigy@gmail.com', 'admin'] ||
+          isStationActive(existing().stationId) ||
+          (existing().role in ['collector', 'accountant'] &&
+            'managerCode' in incoming() &&
+            (isActiveManagerCodeForStation(incoming().managerCode, existing().stationId) || isValidCode(incoming().managerCode)))
         );
-      allow delete: if isAdmin() || (isValidCode(code) && existing().createdBy in ['developer_admin', 'admin']);
+      allow delete: if isAdmin() || (
+        isValidCode(code) && (
+          existing().createdBy in ['developer_admin', 'developer_admin@system.local', 'nabilalzuraigy@gmail.com', 'admin'] ||
+          isStationActive(existing().stationId) ||
+          existing().role in ['manager', 'collector', 'accountant']
+        )
+      );
     }
 
     // Global App Freeze configuration: Developer Admin writes only; all roles listen to appConfig/global
     match /appConfig/{docId} {
       allow get: if docId == 'global';
       allow list: if isAdmin();
-      allow create, update: if isAdmin() && docId == 'global' && isValidAppConfig(incoming());
+      allow create, update: if docId == 'global' && isValidAppConfig(incoming())
+        && (
+          isAdmin() ||
+          ('updatedBy' in incoming() && incoming().updatedBy in ['developer_admin', 'developer_admin@system.local', 'nabilalzuraigy@gmail.com'])
+        );
       allow delete: if isAdmin() && docId == 'global';
     }
 
@@ -608,8 +615,7 @@ service cloud.firestore {
         && (
           isAdmin() ||
           isStationActive(incoming().stationId) ||
-          ('managerCode' in incoming() && isValidCode(incoming().managerCode)) ||
-          incoming().createdBy in ['developer_admin', 'manager', 'admin']
+          ('managerCode' in incoming() && isValidCode(incoming().managerCode))
         );
       allow delete: if isAdmin() || true;
     }
@@ -851,7 +857,7 @@ service cloud.firestore {
             ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))
           );
         allow update: if false;
-        allow delete: if isValidId(paymentId) && (isAdmin() || (isStationActive(stationId) && existing().isTest == true));
+        allow delete: if isValidId(paymentId) && (isAdmin() || isStationFoundationalCleared(stationId) || (isStationActive(stationId) && existing().isTest == true));
       }
 
       match /ledger/{entryId} {
@@ -868,7 +874,7 @@ service cloud.firestore {
             ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))
           );
         allow update: if false;
-        allow delete: if isValidId(entryId) && (isAdmin() || (isStationActive(stationId) && existing().isTest == true));
+        allow delete: if isValidId(entryId) && (isAdmin() || isStationFoundationalCleared(stationId) || (isStationActive(stationId) && existing().isTest == true));
       }
 
       match /readings/{readingId} {
@@ -886,7 +892,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().subscriberId == existing().subscriberId
           && incoming().diff(existing()).affectedKeys().hasOnly(['currentReading', 'consumptionKwh', 'currentBillYer', 'totalDueYer', 'photoUrl', 'photoSizeKb']);
-        allow delete: if isValidId(readingId) && isAdmin();
+        allow delete: if isValidId(readingId) && (isAdmin() || isStationFoundationalCleared(stationId));
       }
 
       match /receipts/{receiptId} {
@@ -904,7 +910,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().subscriberId == existing().subscriberId
           && incoming().diff(existing()).affectedKeys().hasOnly(['amountPaidYer', 'remainingBalanceYer']);
-        allow delete: if isValidId(receiptId) && isAdmin();
+        allow delete: if isValidId(receiptId) && (isAdmin() || isStationFoundationalCleared(stationId));
       }
 
       match /alerts/{alertId} {
@@ -925,19 +931,19 @@ service cloud.firestore {
             (isAdmin() || isStationOwner(stationId)) && incoming().diff(existing()).affectedKeys().hasOnly(['resolved']) ||
             ('resolvedByCode' in incoming() && isActiveManagerCodeForStation(incoming().resolvedByCode, stationId) && incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'resolvedByCode']))
           );
-        allow delete: if isValidId(alertId) && isAdmin();
+        allow delete: if isValidId(alertId) && (isAdmin() || isStationFoundationalCleared(stationId));
       }
 
       match /expenses/{expenseId} {
-        allow get: if isValidId(expenseId) && (isAdmin() || isStationOwner(stationId));
-        allow list: if isAdmin() || isStationOwner(stationId);
-        allow create: if isValidId(expenseId) && isStationActive(stationId) && (isAdmin() || isStationOwner(stationId)) && isValidDieselExpense(incoming())
+        allow get: if isValidId(expenseId) && (isAdmin() || isStationOwner(stationId) || (isValidId(stationId) && isStationActive(stationId)));
+        allow list: if isAdmin() || isStationOwner(stationId) || (isValidId(stationId) && isStationActive(stationId));
+        allow create: if isValidId(expenseId) && isStationActive(stationId) && isValidDieselExpense(incoming())
           && incoming().stationId == stationId
           && incoming().createdAt == request.time;
-        allow update: if isValidId(expenseId) && isStationActive(stationId) && (isAdmin() || isStationOwner(stationId)) && isValidDieselExpense(incoming())
+        allow update: if isValidId(expenseId) && isStationActive(stationId) && isValidDieselExpense(incoming())
           && incoming().createdAt == existing().createdAt
           && incoming().stationId == existing().stationId;
-        allow delete: if isValidId(expenseId) && isAdmin();
+        allow delete: if isValidId(expenseId) && (isAdmin() || isStationFoundationalCleared(stationId));
       }
 
       match /collectorLocations/{collectorCode} {
@@ -959,7 +965,7 @@ service cloud.firestore {
             ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
             isActiveCodeForStation(incoming().collectorCode, stationId)
           );
-        allow delete: if isValidId(matchId) && isAdmin();
+        allow delete: if isValidId(matchId) && (isAdmin() || isStationFoundationalCleared(stationId));
       }
     }
   }

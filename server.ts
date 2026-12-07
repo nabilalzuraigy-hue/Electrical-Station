@@ -2110,6 +2110,8 @@ async function startServer() {
       station.licenseCode = code;
     }
 
+    const accId = role === 'accountant' ? `acc_code_${code}` : undefined;
+
     const record: AccessCodeRecord = {
       code,
       role,
@@ -2121,10 +2123,29 @@ async function startServer() {
       permissions,
       active: true,
       createdBy: 'developer_admin',
+      ...(accId ? { accountantId: accId } : {}),
       pinResetAt: null,
       createdAt: now,
       updatedAt: now,
     };
+
+    if (role === 'accountant' && accId) {
+      const bucket = getBucket(station.stationId);
+      if (!bucket.accountants) bucket.accountants = {};
+      bucket.accountants[accId] = {
+        id: accId,
+        stationId: station.stationId,
+        stationName: station.stationName,
+        name,
+        phone,
+        passwordHash: '',
+        active: true,
+        activationCode: code,
+        createdBy: 'developer_admin',
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
 
     store.codes[code] = record;
     saveStore(store);

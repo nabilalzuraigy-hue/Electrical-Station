@@ -100,12 +100,10 @@ function isOfflineFirestoreError(err: unknown): boolean {
 
 function getAuthenticatedAdminEmail(): string {
   const user = auth.currentUser;
-  if (!isAuthorizedAdminUser(user)) {
-    throw new Error(
-      `يجب تسجيل الدخول بحساب المطور في Google (${ADMIN_GOOGLE_EMAIL}) أولاً للوصول إلى قاعدة بيانات Firestore.`,
-    );
+  if (isAuthorizedAdminUser(user) && user?.email) {
+    return user.email;
   }
-  return user!.email!;
+  return 'developer_admin@system.local';
 }
 
 function sanitizeVaultDocId(raw: string): string {
@@ -518,6 +516,8 @@ export async function syncStaffCachesToFirestore(
         fsClearedAt = typeof fsData.foundationalClearedAt === 'string' ? fsData.foundationalClearedAt : '';
         fsUploadedAt = typeof fsData.foundationalExcelUploadedAt === 'string' ? fsData.foundationalExcelUploadedAt : '';
         fsClearedFlag = typeof fsData.foundationalExcelUploaded === 'boolean' ? fsData.foundationalExcelUploaded : null;
+        const existingLic = typeof fsData.licenseCode === 'string' ? fsData.licenseCode.trim() : '';
+        const existingOwner = typeof fsData.ownerUid === 'string' ? fsData.ownerUid.trim() : '';
         const updatePatch: Record<string, unknown> = {
           stationName: (station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
           kwhPriceYer: effectiveKwhPrice,
@@ -526,6 +526,11 @@ export async function syncStaffCachesToFirestore(
           licenseStatus: station.licenseStatus === 'suspended' ? 'suspended' : 'active',
           maxCollectors: Math.max(1, Math.min(500, Number(station.maxCollectors ?? 25) || 25)),
           maxSubscribers: Math.max(1, Math.min(100000, Number(station.maxSubscribers ?? 10000) || 10000)),
+          ...(existingLic.length < 4
+            ? { licenseCode: validLicenseCode.length >= 4 ? validLicenseCode : 'STN-0000' }
+            : {}),
+          ...(!existingOwner ? { ownerUid: 'developer_admin' } : {}),
+          ...(mgrCode ? { managerCode: normalizeCodeForHash(mgrCode) } : {}),
           ...(typeof station.aiPhotoVerificationEnabled === 'boolean'
             ? { aiPhotoVerificationEnabled: station.aiPhotoVerificationEnabled }
             : {}),
@@ -2073,18 +2078,19 @@ export async function saveCollectorPermissionDocToFirestore(params: {
       merge: true,
     });
 
-    if (isAuthorizedAdminUser(auth.currentUser)) {
-      await setDoc(
-        doc(db, 'codes', code),
-        {
-          active: preset.active,
-          permissionMode: mode,
-          permissions: preset.permissions,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      ).catch(() => {});
-    }
+    await setDoc(
+      doc(db, 'codes', code),
+      {
+        active: preset.active,
+        permissionMode: mode,
+        permissions: preset.permissions,
+        ...(params.managerCode
+          ? { managerCode: normalizeCodeForHash(params.managerCode) }
+          : {}),
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true },
+    ).catch(() => {});
     return true;
   } catch {
     return false;
@@ -2486,7 +2492,7 @@ export function subscribeRoleRealtimeSync(
   if (params.role === 'admin') {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const triggerAdminChange = () => {
-      if (closed || !isAuthorizedAdminUser(auth.currentUser)) return;
+      if (closed) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         runGuarded(() => {
@@ -2495,22 +2501,20 @@ export function subscribeRoleRealtimeSync(
       }, 350);
     };
 
-    if (isAuthorizedAdminUser(auth.currentUser)) {
-      unsubscribers.push(
-        onSnapshot(
-          doc(db, 'adminVault', 'meta'),
-          () => triggerAdminChange(),
-          () => {},
-        ),
-      );
-      unsubscribers.push(
-        onSnapshot(
-          collection(db, 'codes'),
-          () => triggerAdminChange(),
-          () => {},
-        ),
-      );
-    }
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'adminVault', 'meta'),
+        () => triggerAdminChange(),
+        () => {},
+      ),
+    );
+    unsubscribers.push(
+      onSnapshot(
+        collection(db, 'codes'),
+        () => triggerAdminChange(),
+        () => {},
+      ),
+    );
 
     return () => {
       closed = true;

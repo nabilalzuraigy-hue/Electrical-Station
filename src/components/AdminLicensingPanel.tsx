@@ -43,10 +43,8 @@ import {
 import {
   auth,
   formatFirestoreUserMessage,
-  isAuthorizedAdminUser,
 } from '../lib/firebase';
-import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
-import { isCloudAdminToken, cloudAdminFetchBackup } from '../lib/cloudAdminStore';
+import { isCloudAdminToken } from '../lib/cloudAdminStore';
 
 import { saveDeveloperSession } from '../lib/devicePinAuth';
 import {
@@ -160,32 +158,10 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [inspectExpenses, setInspectExpenses] = useState<DieselExpenseEntry[]>([]);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [deletingRecordKey, setDeletingRecordKey] = useState<string | null>(null);
-  const [syncingCloud, setSyncingCloud] = useState(false);
-
-  const handleCloudSync = async () => {
-    try {
-      setSyncingCloud(true);
-      const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
-      const backup = await cloudAdminFetchBackup();
-      await saveAdminStoreToFirestore(backup);
-      setFeedback('تمت مزامنة المحطات والأكواد مع السحابة بنجاح لتكون جاهزة عبر الأجهزة الأخرى.');
-      await loadAdminData();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('unauthorized-domain')) {
-        setFeedback(`النطاق الحالي (${window.location.hostname}) غير مضاف في Firebase Authentication -> Authorized Domains.`);
-      } else {
-        setFeedback(formatFirestoreUserMessage(err, 'تعذر مزامنة السحابة. تأكد من اتصال الإنترنت وإعدادات النطاق.'));
-      }
-    } finally {
-      setSyncingCloud(false);
-    }
-  };
 
   const syncBackupToFirestoreSilently = useCallback(async () => {
-    if (!adminToken || !isAuthorizedAdminUser(auth.currentUser)) return;
-    if (isCloudAdminToken(adminToken)) return;
+    if (!adminToken) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
       const backup = await fetchAdminBackup(adminToken);
       await saveAdminStoreToFirestore(backup);
@@ -245,10 +221,13 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         setManualSubStationId((prev) => prev || firstId);
         setInspectStationId((prev) => prev || firstId);
       }
+      if (!isCloudAdminToken(adminToken)) {
+        void syncBackupToFirestoreSilently();
+      }
     } catch {
-      // silent fallback
+      void loadAdminData();
     }
-  }, [adminToken, enrichStationsWithLiveTariff]);
+  }, [adminToken, enrichStationsWithLiveTariff, loadAdminData, syncBackupToFirestoreSilently]);
 
   const loadStationSubscribers = useCallback(
     async (stationId: string) => {
@@ -260,7 +239,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       try {
         const list = await fetchStationSubscribersAdmin(adminToken, stationId);
         setStationSubscribers(list);
-        if (isAuthorizedAdminUser(auth.currentUser) && list.length > 0) {
+        if (list.length > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
           void loadStationSubscribersFromFirestore(stationId)
             .then(async (fsList) => {
               const fsById = new Map(fsList.map((s) => [s.id, s]));
@@ -317,16 +296,12 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
 
   useEffect(() => {
     if (!adminToken) return;
-    if (isAuthorizedAdminUser(auth.currentUser)) {
-      if (!autoRestoredRef.current) {
-        autoRestoredRef.current = true;
-        void syncOverviewSilentlyOnMount();
-      } else {
-        void loadAdminData();
-      }
-      return;
+    if (!autoRestoredRef.current) {
+      autoRestoredRef.current = true;
+      void syncOverviewSilentlyOnMount();
+    } else {
+      void loadAdminData();
     }
-    void loadAdminData();
   }, [adminToken, cloudSyncTick, syncOverviewSilentlyOnMount, loadAdminData]);
 
   useEffect(() => {
@@ -438,7 +413,13 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       setTargetStationId(res.station.stationId);
       setExcelStationId(res.station.stationId);
       setFeedback(
-        `تم توليد كود ${res.codeRecord.role === 'manager' ? 'مدير المحطة' : 'المحصّل'} (${res.codeRecord.name}): ${res.codeRecord.code}`,
+        `تم توليد كود ${
+          res.codeRecord.role === 'manager'
+            ? 'مدير المحطة'
+            : res.codeRecord.role === 'accountant'
+              ? 'محاسب المحطة'
+              : 'المحصّل'
+        } (${res.codeRecord.name}): ${res.codeRecord.code}`,
       );
       await loadAdminData();
       void syncBackupToFirestoreSilently();
@@ -1630,7 +1611,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
           <h2 className="text-base font-bold text-slate-900">
-            سجل أكواد مديري المحطات والمحصّلين ({codes.length})
+            سجل أكواد مديري المحطات والمحصّلين والمحاسبين ({codes.length})
           </h2>
         </div>
         <div className="overflow-x-auto">
