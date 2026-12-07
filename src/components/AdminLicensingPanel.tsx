@@ -160,11 +160,11 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [deletingRecordKey, setDeletingRecordKey] = useState<string | null>(null);
 
   const syncBackupToFirestoreSilently = useCallback(async () => {
-    if (!adminToken) return;
+    if (!adminToken || isCloudAdminToken(adminToken)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
       const backup = await fetchAdminBackup(adminToken);
-      await saveAdminStoreToFirestore(backup);
+      await saveAdminStoreToFirestore(backup, { allowEmptyOverwrite: true });
     } catch {
       // silent background sync
     }
@@ -522,11 +522,14 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
     if (!adminToken) return;
     setDeletingCode(rec.code);
     try {
-      await deleteAccessCodeAdmin(adminToken, rec.code);
+      await deleteAccessCodeAdmin(adminToken, rec.code, rec);
       setConfirmDeleteCode(null);
+      setCodes((prev) => prev.filter((c) => c.code !== rec.code));
       setFeedback(`تم مسح الكود ${rec.code} (${rec.name}) بنجاح.`);
+      if (!isCloudAdminToken(adminToken)) {
+        await syncBackupToFirestoreSilently();
+      }
       await loadAdminData();
-      void syncBackupToFirestoreSilently();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'تعذر مسح الكود.');
     } finally {

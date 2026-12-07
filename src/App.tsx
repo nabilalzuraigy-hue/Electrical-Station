@@ -20,8 +20,13 @@ import {
   loadDeveloperSession,
 } from './lib/devicePinAuth';
 import {
+  deleteAccessCodeFromFirestore,
+  filterCodesByTombstones,
+  isAdminMutationPaused,
   loadAdminStoreFromFirestore,
+  loadDeletedCodeTombstones,
   mergeCloudActivityIntoAdminBackup,
+  mergeDeletedCodeTombstones,
   saveAdminStoreToFirestore,
   subscribeRoleRealtimeSync,
 } from './lib/firestoreBackup';
@@ -101,19 +106,23 @@ function StationWorkspace() {
 
   const runSilentGlobalCloudSync = useCallback(async () => {
     if (autoSyncLockRef.current) return;
-    if (!adminToken) return;
+    if (!adminToken || isAdminMutationPaused()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
     autoSyncLockRef.current = true;
     try {
+      const tombstones = await loadDeletedCodeTombstones();
+
       if (isCloudAdminToken(adminToken)) {
         const backup = await cloudAdminFetchBackup();
         const enriched = await mergeCloudActivityIntoAdminBackup(backup).catch(
           () => backup,
         );
+        enriched.codes = filterCodesByTombstones(enriched.codes ?? {}, tombstones);
         if (
-          Object.keys(enriched.stations ?? {}).length > 0 ||
-          Object.keys(enriched.codes ?? {}).length > 0
+          !isAdminMutationPaused() &&
+          (Object.keys(enriched.stations ?? {}).length > 0 ||
+            Object.keys(enriched.codes ?? {}).length > 0)
         ) {
           await saveAdminStoreToFirestore(enriched).catch(() => null);
         }
@@ -126,13 +135,36 @@ function StationWorkspace() {
         loadAdminStoreFromFirestore(true).catch(() => null),
       ]);
 
+      if (isAdminMutationPaused()) return;
+
+      const combinedTombstones = mergeDeletedCodeTombstones(
+        tombstones,
+        serverSnapshot.deletedCodes,
+      );
+
       if (cloudSnap && (cloudSnap.stationCount > 0 || cloudSnap.codeCount > 0)) {
+        for (const [cKey, cRec] of Object.entries(cloudSnap.backup.codes ?? {})) {
+          const delAt = combinedTombstones[cKey];
+          const cTs = String(cRec?.updatedAt || cRec?.createdAt || '');
+          if (delAt && (!cTs || delAt >= cTs)) {
+            void deleteAccessCodeFromFirestore(cKey, cRec).catch(() => {});
+          }
+        }
+        const cleanedCloudBackup = {
+          ...cloudSnap.backup,
+          codes: filterCodesByTombstones(cloudSnap.backup.codes ?? {}, combinedTombstones),
+          deletedCodes: combinedTombstones,
+        };
         const enrichedCloud = await mergeCloudActivityIntoAdminBackup(
-          cloudSnap.backup,
+          cleanedCloudBackup,
         );
         await restoreCloudAutoBackup({
           adminToken,
-          backup: enrichedCloud,
+          backup: {
+            ...enrichedCloud,
+            codes: filterCodesByTombstones(enrichedCloud.codes ?? {}, combinedTombstones),
+            deletedCodes: combinedTombstones,
+          },
           mode: 'merge',
         });
       }
@@ -141,11 +173,22 @@ function StationWorkspace() {
         ? await fetchCloudAutoBackup({ adminToken })
         : serverSnapshot;
 
-      if (mergedServer.hasData) {
-        const enrichedMerged = await mergeCloudActivityIntoAdminBackup(mergedServer);
+      if (mergedServer.hasData && !isAdminMutationPaused()) {
+        const latestTombstones = mergeDeletedCodeTombstones(
+          combinedTombstones,
+          mergedServer.deletedCodes,
+        );
+        const enrichedMerged = await mergeCloudActivityIntoAdminBackup({
+          ...mergedServer,
+          codes: filterCodesByTombstones(mergedServer.codes ?? {}, latestTombstones),
+          deletedCodes: latestTombstones,
+        });
         await restoreCloudAutoBackup({
           adminToken,
-          backup: enrichedMerged,
+          backup: {
+            ...enrichedMerged,
+            deletedCodes: latestTombstones,
+          },
           mode: 'merge',
         }).catch(() => null);
         await saveAdminStoreToFirestore(enrichedMerged).catch(() => null);

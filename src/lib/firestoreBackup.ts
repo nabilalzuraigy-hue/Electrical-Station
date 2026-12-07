@@ -32,6 +32,7 @@ import {
   mapFirestoreLedgerDoc,
   mapFirestorePaymentDoc,
 } from './accountant';
+import { idbGet, idbSet } from './indexedDbCache';
 import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
@@ -54,6 +55,7 @@ import {
 export interface AdminStoreBackupPayload {
   stations: Record<string, StationConfig>;
   codes: Record<string, AccessCodeRecord>;
+  deletedCodes?: Record<string, string>;
   stationData: Record<string, unknown>;
   exportedAt?: string;
 }
@@ -83,6 +85,130 @@ export interface StaffVaultPayload {
 
 const MAX_CHUNK_CHARS = 380000;
 const MAX_STAFF_VAULT_JSON_CHARS = 760000;
+const DELETED_CODES_TOMBSTONE_KEY = 'deleted_access_codes_tombstones_v1';
+
+let _adminMutationDepth = 0;
+let _adminMutationCooldownUntil = 0;
+
+export function isAdminMutationPaused(): boolean {
+  return _adminMutationDepth > 0 || Date.now() < _adminMutationCooldownUntil;
+}
+
+export async function runWithAdminMutationLock<T>(
+  fn: () => Promise<T>,
+  cooldownMs = 2500,
+): Promise<T> {
+  _adminMutationDepth += 1;
+  try {
+    return await fn();
+  } finally {
+    _adminMutationDepth = Math.max(0, _adminMutationDepth - 1);
+    _adminMutationCooldownUntil = Math.max(
+      _adminMutationCooldownUntil,
+      Date.now() + cooldownMs,
+    );
+  }
+}
+
+export async function loadDeletedCodeTombstones(): Promise<Record<string, string>> {
+  try {
+    const raw = await idbGet<Record<string, string>>(DELETED_CODES_TOMBSTONE_KEY);
+    return raw && typeof raw === 'object' ? { ...raw } : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function recordDeletedCodeTombstone(
+  codeInput: string,
+  deletedAtIso = new Date().toISOString(),
+): Promise<void> {
+  const code = normalizeCodeForHash(codeInput);
+  if (!code) return;
+  try {
+    const current = await loadDeletedCodeTombstones();
+    const prev = current[code] ?? '';
+    if (!prev || deletedAtIso > prev) {
+      current[code] = deletedAtIso;
+      await idbSet(DELETED_CODES_TOMBSTONE_KEY, current);
+    }
+  } catch {
+    // Non-blocking
+  }
+}
+
+export async function clearDeletedCodeTombstone(codeInput: string): Promise<void> {
+  const code = normalizeCodeForHash(codeInput);
+  if (!code) return;
+  try {
+    const current = await loadDeletedCodeTombstones();
+    if (code in current) {
+      delete current[code];
+      await idbSet(DELETED_CODES_TOMBSTONE_KEY, current);
+    }
+  } catch {
+    // Non-blocking
+  }
+}
+
+export function mergeDeletedCodeTombstones(
+  ...maps: Array<Record<string, string> | undefined | null>
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const map of maps) {
+    if (!map || typeof map !== 'object') continue;
+    for (const [rawCode, ts] of Object.entries(map)) {
+      const code = normalizeCodeForHash(rawCode);
+      if (!code || typeof ts !== 'string' || !ts) continue;
+      if (!out[code] || ts > out[code]) {
+        out[code] = ts;
+      }
+    }
+  }
+  return out;
+}
+
+export function filterCodesByTombstones(
+  codes: Record<string, AccessCodeRecord>,
+  tombstones: Record<string, string>,
+): Record<string, AccessCodeRecord> {
+  const filtered: Record<string, AccessCodeRecord> = {};
+  for (const [rawKey, rec] of Object.entries(codes ?? {})) {
+    if (!rec || !rec.code) continue;
+    const code = normalizeCodeForHash(rec.code || rawKey);
+    const deletedAt = tombstones[code];
+    if (deletedAt) {
+      const codeTs = String(rec.updatedAt || rec.createdAt || '');
+      if (!codeTs || deletedAt >= codeTs) {
+        continue;
+      }
+    }
+    filtered[code] = rec;
+  }
+  return filtered;
+}
+
+function normalizeYemeniPhoneForHash(raw: unknown): string {
+  const digits = String(raw ?? '')
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/\D/g, '');
+  if (digits.startsWith('00967')) return digits.slice(5);
+  if (digits.startsWith('967') && digits.length >= 11) return digits.slice(3);
+  if (digits.startsWith('0') && digits.length === 10) return digits.slice(1);
+  return digits;
+}
+
+async function computeAccountantPhoneHashLocal(phone: string): Promise<string> {
+  const clean = normalizeYemeniPhoneForHash(phone);
+  if (clean.length < 7) return '';
+  const data = new TextEncoder().encode(`acc_phone:${clean}`);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
 
 function isOfflineFirestoreError(err: unknown): boolean {
   const code =
@@ -455,15 +581,79 @@ export async function listAccessCodesFromFirestore(
 
 export async function deleteAccessCodeFromFirestore(
   codeInput: string,
+  codeMeta?: Partial<AccessCodeRecord> | null,
 ): Promise<void> {
   getAuthenticatedAdminEmail();
   const code = normalizeCodeForHash(codeInput);
   if (!code) return;
-  try {
-    await deleteDoc(doc(db, 'codes', code));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `codes/${code}`);
+
+  await recordDeletedCodeTombstone(code);
+
+  let resolvedMeta: Partial<AccessCodeRecord> | null = codeMeta ?? null;
+  const codeRef = doc(db, 'codes', code);
+  const existingCodeSnap = await getDocFromServer(codeRef)
+    .catch(() => getDoc(codeRef))
+    .catch(() => null);
+
+  if (existingCodeSnap?.exists()) {
+    const mapped = mapDocToAccessCodeRecord(
+      existingCodeSnap.id,
+      existingCodeSnap.data() as Record<string, unknown>,
+    );
+    if (mapped) {
+      resolvedMeta = { ...mapped, ...(resolvedMeta ?? {}) };
+    }
   }
+
+  const deletions: Promise<unknown>[] = [];
+
+  if (!existingCodeSnap || existingCodeSnap.exists()) {
+    deletions.push(deleteDoc(codeRef).catch(() => {}));
+  }
+
+  deletions.push(
+    computeStaffAccessHash(code)
+      .then((accessHash) => deleteDoc(doc(db, 'staffVault', accessHash)).catch(() => {}))
+      .catch(() => {}),
+  );
+
+  const stationId = resolvedMeta?.stationId ? sanitizeVaultDocId(resolvedMeta.stationId) : '';
+  const inferredRole =
+    resolvedMeta?.role ||
+    (code.startsWith('ACC-')
+      ? 'accountant'
+      : code.startsWith('COL-')
+        ? 'collector'
+        : undefined);
+
+  if (stationId && inferredRole === 'collector') {
+    deletions.push(
+      deleteDoc(doc(db, 'stations', stationId, 'collectors', code)).catch(() => {}),
+    );
+  }
+
+  if (stationId && inferredRole === 'accountant') {
+    const accId = sanitizeVaultDocId(
+      resolvedMeta?.accountantId || `acc_code_${code}`,
+    );
+    deletions.push(
+      deleteDoc(doc(db, 'stations', stationId, 'accountants', accId)).catch(() => {}),
+    );
+    if (resolvedMeta?.phone) {
+      deletions.push(
+        computeAccountantPhoneHashLocal(resolvedMeta.phone)
+          .then((phoneHash) => {
+            if (phoneHash) {
+              return deleteDoc(doc(db, 'accountantLogins', phoneHash)).catch(() => {});
+            }
+            return undefined;
+          })
+          .catch(() => {}),
+      );
+    }
+  }
+
+  await Promise.all(deletions);
 }
 
 export async function syncStaffCachesToFirestore(
@@ -472,7 +662,10 @@ export async function syncStaffCachesToFirestore(
 ): Promise<void> {
   const adminEmail = adminEmailOverride || getAuthenticatedAdminEmail();
   const stations = backup.stations ?? {};
-  const codes = Object.values(backup.codes ?? {});
+  const localTombstones = await loadDeletedCodeTombstones();
+  const tombstones = mergeDeletedCodeTombstones(localTombstones, backup.deletedCodes);
+  const cleanCodesMap = filterCodesByTombstones(backup.codes ?? {}, tombstones);
+  const codes = Object.values(cleanCodesMap);
   const stationData = backup.stationData ?? {};
 
   // Sync `stations/{stationId}` and `stations/{stationId}/subscribers/{subId}`
@@ -858,14 +1051,23 @@ export async function loadAdminStoreFromFirestore(
     handleFirestoreError(err, OperationType.GET, 'adminVault/meta');
   }
 
-  const cloudCodes = await listAccessCodesFromFirestore(preferServer);
+  const [cloudCodes, tombstones] = await Promise.all([
+    listAccessCodesFromFirestore(preferServer),
+    loadDeletedCodeTombstones(),
+  ]);
 
   if (!metaSnap.exists()) {
-    if (cloudCodes.length === 0) return null;
     const codesMap: Record<string, AccessCodeRecord> = {};
-    cloudCodes.forEach((c) => {
+    for (const c of cloudCodes) {
+      const deletedAt = tombstones[c.code];
+      const cTs = String(c.updatedAt || c.createdAt || '');
+      if (deletedAt && (!cTs || deletedAt >= cTs)) {
+        void deleteAccessCodeFromFirestore(c.code, c).catch(() => {});
+        continue;
+      }
       codesMap[c.code] = c;
-    });
+    }
+    if (Object.keys(codesMap).length === 0) return null;
     return {
       backup: {
         stations: {},
@@ -874,7 +1076,7 @@ export async function loadAdminStoreFromFirestore(
         exportedAt: new Date().toISOString(),
       },
       stationCount: 0,
-      codeCount: cloudCodes.length,
+      codeCount: Object.keys(codesMap).length,
       subscriberCount: 0,
       updatedByEmail: adminEmail,
       updatedAtIso: new Date().toISOString(),
@@ -898,16 +1100,32 @@ export async function loadAdminStoreFromFirestore(
     string,
     StationConfig
   >;
-  const codes = JSON.parse(meta.codesJson || '{}') as Record<
+  const rawMetaCodes = JSON.parse(meta.codesJson || '{}') as Record<
     string,
     AccessCodeRecord
   >;
+  const codes = filterCodesByTombstones(rawMetaCodes, tombstones);
+  const metaUpdatedIso =
+    meta.clientUpdatedAt || meta.updatedAt?.toDate?.()?.toISOString?.() || '';
 
-  // Merge newer fields (e.g., active / pinResetAt) from top-level `codes` collection
+  // Merge newer fields / manager-created codes from `codes` collection WITHOUT resurrecting deleted codes
   for (const cc of cloudCodes) {
+    const ccTs = String(cc.updatedAt || cc.createdAt || '');
+    const deletedAt = tombstones[cc.code];
+    if (deletedAt && (!ccTs || deletedAt >= ccTs)) {
+      void deleteAccessCodeFromFirestore(cc.code, cc).catch(() => {});
+      continue;
+    }
     const existing = codes[cc.code];
-    if (!existing || String(cc.updatedAt) >= String(existing.updatedAt)) {
+    if (existing) {
+      if (ccTs >= String(existing.updatedAt || existing.createdAt || '')) {
+        codes[cc.code] = cc;
+      }
+    } else if (!metaUpdatedIso || (ccTs && ccTs > metaUpdatedIso)) {
       codes[cc.code] = cc;
+    } else {
+      // Orphaned code in `codes/*` that was already removed from `adminVault/meta`
+      void deleteAccessCodeFromFirestore(cc.code, cc).catch(() => {});
     }
   }
 
@@ -2492,9 +2710,10 @@ export function subscribeRoleRealtimeSync(
   if (params.role === 'admin') {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const triggerAdminChange = () => {
-      if (closed) return;
+      if (closed || isAdminMutationPaused()) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
+        if (closed || isAdminMutationPaused()) return;
         runGuarded(() => {
           params.onAdminCloudChanged?.();
         });

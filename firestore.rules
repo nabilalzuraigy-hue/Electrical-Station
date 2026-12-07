@@ -588,6 +588,7 @@ service cloud.firestore {
         );
       allow delete: if isAdmin() || (
         isValidCode(code) && (
+          resource == null ||
           existing().createdBy in ['developer_admin', 'developer_admin@system.local', 'nabilalzuraigy@gmail.com', 'admin'] ||
           isStationActive(existing().stationId) ||
           existing().role in ['manager', 'collector', 'accountant']

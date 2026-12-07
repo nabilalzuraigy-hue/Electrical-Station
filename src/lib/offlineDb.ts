@@ -1,18 +1,23 @@
 import * as XLSX from 'xlsx';
 import { idbGet, idbSet } from './indexedDbCache';
 import {
+  clearDeletedCodeTombstone,
   deleteAccessCodeFromFirestore,
   deleteStationSubscriberFromFirestore,
+  filterCodesByTombstones,
   getRealtimeSyncActiveLock,
   loadAccessCodeFromFirestore,
   loadAdminStoreFromFirestore,
+  loadDeletedCodeTombstones,
   loadStaffVaultFromFirestore,
   loadStationCloudActivityFromFirestore,
   loadStationDocFromFirestore,
   loadStationSubscribersFromFirestore,
   loadStationTariffSettingsFromFirestore,
   mergeCloudActivityIntoAdminBackup,
+  recordDeletedCodeTombstone,
   resolveManagerAlertInFirestore,
+  runWithAdminMutationLock,
   saveAccessCodeToFirestore,
   saveCollectorAlertTextToFirestore,
   saveCollectorCodeByManagerToFirestore,
@@ -308,11 +313,19 @@ export async function refreshOverviewFromFirestoreAdmin(
   let updatedAtIso: string | null = null;
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     await clearCloudVaultLocalCache();
-    const snap = await loadAdminStoreFromFirestore(true).catch(() => null);
+    const [snap, tombstones] = await Promise.all([
+      loadAdminStoreFromFirestore(true).catch(() => null),
+      loadDeletedCodeTombstones(),
+    ]);
     updatedAtIso = snap?.updatedAtIso ?? null;
     if (snap && (snap.stationCount > 0 || snap.codeCount > 0)) {
-      const enrichedBackup = await mergeCloudActivityIntoAdminBackup(snap.backup).catch(
-        () => snap.backup,
+      const cleanedBackup: AdminStoreBackupPayload = {
+        ...snap.backup,
+        codes: filterCodesByTombstones(snap.backup.codes ?? {}, tombstones),
+        deletedCodes: tombstones,
+      };
+      const enrichedBackup = await mergeCloudActivityIntoAdminBackup(cleanedBackup).catch(
+        () => cleanedBackup,
       );
       await restoreAdminBackup(adminToken, enrichedBackup, 'merge');
       void syncStaffCachesToFirestore(enrichedBackup).catch(() => {});
@@ -411,21 +424,23 @@ export async function generateAccessCodeAdmin(
   return withCloudAdmin(
     adminToken,
     () => cloudAdminGenerateAccessCode(params),
-    async () => {
-      const res = await apiRequest<{
-        codeRecord: AccessCodeRecord;
-        station: StationConfig;
-      }>(
-        '/api/admin/codes',
-        {
-          method: 'POST',
-          body: JSON.stringify(params),
-        },
-        adminToken,
-      );
-      void saveAccessCodeToFirestore(res.codeRecord).catch(() => {});
-      return res;
-    },
+    () =>
+      runWithAdminMutationLock(async () => {
+        const res = await apiRequest<{
+          codeRecord: AccessCodeRecord;
+          station: StationConfig;
+        }>(
+          '/api/admin/codes',
+          {
+            method: 'POST',
+            body: JSON.stringify(params),
+          },
+          adminToken,
+        );
+        await clearDeletedCodeTombstone(res.codeRecord.code);
+        await saveAccessCodeToFirestore(res.codeRecord).catch(() => {});
+        return res;
+      }),
   );
 }
 
@@ -441,18 +456,19 @@ export async function toggleAccessCodeAdmin(
   return withCloudAdmin(
     adminToken,
     () => cloudAdminToggleAccessCode(code, updates),
-    async () => {
-      const res = await apiRequest<{ codeRecord: AccessCodeRecord }>(
-        `/api/admin/codes/${encodeURIComponent(code)}/toggle`,
-        {
-          method: 'POST',
-          body: JSON.stringify(updates),
-        },
-        adminToken,
-      );
-      void saveAccessCodeToFirestore(res.codeRecord).catch(() => {});
-      return res;
-    },
+    () =>
+      runWithAdminMutationLock(async () => {
+        const res = await apiRequest<{ codeRecord: AccessCodeRecord }>(
+          `/api/admin/codes/${encodeURIComponent(code)}/toggle`,
+          {
+            method: 'POST',
+            body: JSON.stringify(updates),
+          },
+          adminToken,
+        );
+        await saveAccessCodeToFirestore(res.codeRecord).catch(() => {});
+        return res;
+      }),
   );
 }
 
@@ -463,39 +479,43 @@ export async function resetCodePinAdmin(
   return withCloudAdmin(
     adminToken,
     () => cloudAdminResetCodePin(code),
-    async () => {
-      const res = await apiRequest<{ codeRecord: AccessCodeRecord }>(
-        `/api/admin/codes/${encodeURIComponent(code)}/reset-pin`,
-        {
-          method: 'POST',
-          body: JSON.stringify({}),
-        },
-        adminToken,
-      );
-      void saveAccessCodeToFirestore(res.codeRecord).catch(() => {});
-      return res;
-    },
+    () =>
+      runWithAdminMutationLock(async () => {
+        const res = await apiRequest<{ codeRecord: AccessCodeRecord }>(
+          `/api/admin/codes/${encodeURIComponent(code)}/reset-pin`,
+          {
+            method: 'POST',
+            body: JSON.stringify({}),
+          },
+          adminToken,
+        );
+        await saveAccessCodeToFirestore(res.codeRecord).catch(() => {});
+        return res;
+      }),
   );
 }
 
 export async function deleteAccessCodeAdmin(
   adminToken: string,
   code: string,
+  codeMeta?: Partial<AccessCodeRecord> | null,
 ): Promise<{ deleted: boolean; code: string }> {
   return withCloudAdmin(
     adminToken,
     () => cloudAdminDeleteAccessCode(code),
-    async () => {
-      const res = await apiRequest<{ deleted: boolean; code: string }>(
-        `/api/admin/codes/${encodeURIComponent(code)}`,
-        {
-          method: 'DELETE',
-        },
-        adminToken,
-      );
-      void deleteAccessCodeFromFirestore(code).catch(() => {});
-      return res;
-    },
+    () =>
+      runWithAdminMutationLock(async () => {
+        await recordDeletedCodeTombstone(code);
+        const res = await apiRequest<{ deleted: boolean; code: string }>(
+          `/api/admin/codes/${encodeURIComponent(code)}`,
+          {
+            method: 'DELETE',
+          },
+          adminToken,
+        );
+        await deleteAccessCodeFromFirestore(code, codeMeta).catch(() => {});
+        return res;
+      }),
   );
 }
 

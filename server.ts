@@ -315,6 +315,7 @@ interface PersistentStore {
   geminiDailyUsage?: { date: string; count: number };
   stations: Record<string, StationRecord>;
   codes: Record<string, AccessCodeRecord>;
+  deletedCodes?: Record<string, string>;
   stationData: Record<string, StationDataBucket>;
 }
 
@@ -424,6 +425,7 @@ function tryReadStoreFile(filePath: string): PersistentStore | null {
         : {}),
       stations: parsed.stations ?? {},
       codes: parsed.codes ?? {},
+      deletedCodes: parsed.deletedCodes ?? {},
       stationData: parsed.stationData ?? {},
     };
   } catch {
@@ -441,6 +443,7 @@ function loadStore(): PersistentStore {
     adminPasscodeHash: null,
     stations: {},
     codes: {},
+    deletedCodes: {},
     stationData: {},
   };
 }
@@ -2148,6 +2151,9 @@ async function startServer() {
     }
 
     store.codes[code] = record;
+    if (store.deletedCodes && store.deletedCodes[code]) {
+      delete store.deletedCodes[code];
+    }
     saveStore(store);
 
     res.json({ codeRecord: record, station });
@@ -2199,9 +2205,19 @@ async function startServer() {
 
   app.delete('/api/admin/codes/:code', requireAdmin, (req, res) => {
     const codeKey = normalizeCode(req.params.code);
-    if (!store.codes[codeKey]) {
+    const existing = store.codes[codeKey];
+    if (!existing) {
       res.status(404).json({ error: 'الكود غير موجود.' });
       return;
+    }
+    if (!store.deletedCodes) store.deletedCodes = {};
+    store.deletedCodes[codeKey] = new Date().toISOString();
+    if (existing.role === 'accountant' && existing.stationId) {
+      const bucket = getBucket(existing.stationId);
+      const accId = existing.accountantId || `acc_code_${codeKey}`;
+      if (bucket.accountants && bucket.accountants[accId]) {
+        delete bucket.accountants[accId];
+      }
     }
     delete store.codes[codeKey];
     saveStore(store);
@@ -2513,6 +2529,7 @@ async function startServer() {
     res.json({
       stations: store.stations,
       codes: store.codes,
+      deletedCodes: store.deletedCodes ?? {},
       stationData: textOnlyStationData,
       exportedAt: new Date().toISOString(),
     });
@@ -2536,6 +2553,7 @@ async function startServer() {
       res.json({
         stations: store.stations,
         codes: store.codes,
+        deletedCodes: store.deletedCodes ?? {},
         stationData: textOnlyStationData,
         counts: { stationCount, codeCount, subscriberCount },
         hasData: stationCount > 0 || codeCount > 0,
@@ -2558,6 +2576,12 @@ async function startServer() {
       typeof body.codes === 'object' &&
       !Array.isArray(body.codes)
         ? (body.codes as Record<string, AccessCodeRecord>)
+        : null;
+    const incomingDeletedCodes =
+      body?.deletedCodes &&
+      typeof body.deletedCodes === 'object' &&
+      !Array.isArray(body.deletedCodes)
+        ? (body.deletedCodes as Record<string, string>)
         : null;
     const incomingStationData =
       body?.stationData &&
@@ -2585,6 +2609,19 @@ async function startServer() {
       };
     }
 
+    const mergedDeletedCodes: Record<string, string> = {
+      ...(store.deletedCodes ?? {}),
+    };
+    if (incomingDeletedCodes) {
+      for (const [rawCode, ts] of Object.entries(incomingDeletedCodes)) {
+        const key = normalizeCode(rawCode);
+        if (!key || typeof ts !== 'string' || !ts) continue;
+        if (!mergedDeletedCodes[key] || ts > mergedDeletedCodes[key]) {
+          mergedDeletedCodes[key] = ts;
+        }
+      }
+    }
+
     if (mode === 'replace') {
       store.stations = incomingStations ?? {};
       store.codes = incomingCodes ?? {};
@@ -2607,7 +2644,16 @@ async function startServer() {
       if (incomingCodes) {
         for (const [k, v] of Object.entries(incomingCodes)) {
           if (v && typeof v === 'object' && v.code) {
-            store.codes[normalizeCode(k)] = v;
+            const normKey = normalizeCode(k || v.code);
+            const deletedAt = mergedDeletedCodes[normKey];
+            const codeTs = String(v.updatedAt || v.createdAt || '');
+            if (deletedAt && (!codeTs || deletedAt >= codeTs)) {
+              continue;
+            }
+            if (deletedAt && codeTs > deletedAt) {
+              delete mergedDeletedCodes[normKey];
+            }
+            store.codes[normKey] = v;
           }
         }
       }
@@ -2618,6 +2664,18 @@ async function startServer() {
         }
       }
     }
+
+    for (const [delCode, deletedAt] of Object.entries(mergedDeletedCodes)) {
+      const cur = store.codes[delCode];
+      if (!cur) continue;
+      const codeTs = String(cur.updatedAt || cur.createdAt || '');
+      if (!codeTs || deletedAt >= codeTs) {
+        delete store.codes[delCode];
+      } else {
+        delete mergedDeletedCodes[delCode];
+      }
+    }
+    store.deletedCodes = mergedDeletedCodes;
 
     for (const stId of Object.keys(store.stations)) {
       reconcileBucketSubscribersServer(getBucket(stId));
@@ -2694,8 +2752,11 @@ async function startServer() {
     }
     delete store.stations[stationId];
     delete store.stationData[stationId];
+    if (!store.deletedCodes) store.deletedCodes = {};
+    const deletedAt = new Date().toISOString();
     for (const [codeKey, codeRec] of Object.entries(store.codes)) {
       if (codeRec.stationId === stationId) {
+        store.deletedCodes[codeKey] = deletedAt;
         delete store.codes[codeKey];
       }
     }

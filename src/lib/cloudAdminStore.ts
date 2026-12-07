@@ -2,16 +2,21 @@ import { deleteDoc, doc, setDoc } from 'firebase/firestore';
 import { db } from './firebase';
 
 import {
+  clearDeletedCodeTombstone,
   deleteAccessCodeFromFirestore,
   deleteStationSubscriberFromFirestore,
   loadAdminStoreFromFirestore,
+  loadDeletedCodeTombstones,
   loadStationCloudActivityFromFirestore,
   loadStationSubscribersFromFirestore,
   mergeCloudActivityIntoAdminBackup,
+  recordDeletedCodeTombstone,
+  runWithAdminMutationLock,
   saveAccessCodeToFirestore,
   saveAdminStoreToFirestore,
   saveStationSubscriberToFirestore,
   syncStationSubscribersBatchToFirestore,
+  filterCodesByTombstones,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
 import {
@@ -329,118 +334,121 @@ export async function cloudAdminGenerateAccessCode(params: {
   permissions?: CollectorPermissions;
   customCode?: string;
 }): Promise<{ codeRecord: AccessCodeRecord; station: StationConfig }> {
-  const vault = await loadCloudVault();
-  const now = new Date().toISOString();
+  return runWithAdminMutationLock(async () => {
+    const vault = await loadCloudVault();
+    const now = new Date().toISOString();
 
-  let stationId = params.stationId?.trim() || '';
-  let station = stationId ? vault.stations[stationId] : undefined;
+    let stationId = params.stationId?.trim() || '';
+    let station = stationId ? vault.stations[stationId] : undefined;
 
-  if (!station) {
-    const newName = (params.newStationName || '').trim();
-    if (newName.length < 2) {
-      throw new Error('يرجى اختيار محطة قائمة أو كتابة اسم محطة جديدة.');
+    if (!station) {
+      const newName = (params.newStationName || '').trim();
+      if (newName.length < 2) {
+        throw new Error('يرجى اختيار محطة قائمة أو كتابة اسم محطة جديدة.');
+      }
+      stationId = `st_${Date.now().toString(36)}_${Math.floor(Math.random() * 900 + 100)}`;
+      station = {
+        stationId,
+        stationName: newName,
+        kwhPriceYer: 0,
+        minimumFeeYer: 0,
+        mainGeneratorKwh: 0,
+        licenseCode: '',
+        licenseStatus: 'active',
+        maxCollectors: 25,
+        maxSubscribers: 10000,
+        ownerUid: 'developer_admin',
+        aiPhotoVerificationEnabled: true,
+        updatedAt: now,
+      };
+      vault.stations[stationId] = station;
+      vault.stationData[stationId] = emptyBucket();
     }
-    stationId = `st_${Date.now().toString(36)}_${Math.floor(Math.random() * 900 + 100)}`;
-    station = {
-      stationId,
-      stationName: newName,
-      kwhPriceYer: 0,
-      minimumFeeYer: 0,
-      mainGeneratorKwh: 0,
-      licenseCode: '',
-      licenseStatus: 'active',
-      maxCollectors: 25,
-      maxSubscribers: 10000,
-      ownerUid: 'developer_admin',
-      aiPhotoVerificationEnabled: true,
-      updatedAt: now,
-    };
-    vault.stations[stationId] = station;
-    vault.stationData[stationId] = emptyBucket();
-  }
 
-  const code = params.customCode?.trim()
-    ? normalizeCode(params.customCode)
-    : generateSecureCode(params.role, vault.codes);
+    const code = params.customCode?.trim()
+      ? normalizeCode(params.customCode)
+      : generateSecureCode(params.role, vault.codes);
 
-  if (code.length < 4) {
-    throw new Error('الكود المخصص يجب أن لا يقل عن 4 أحرف/أرقام.');
-  }
-  if (vault.codes[code]) {
-    throw new Error(`الكود (${code}) مستخدم بالفعل، اختر كوداً آخر.`);
-  }
+    if (code.length < 4) {
+      throw new Error('الكود المخصص يجب أن لا يقل عن 4 أحرف/أرقام.');
+    }
+    if (vault.codes[code]) {
+      throw new Error(`الكود (${code}) مستخدم بالفعل، اختر كوداً آخر.`);
+    }
 
-  if (params.role === 'manager' && !station.licenseCode) {
-    station.licenseCode = code;
-    vault.stations[stationId] = { ...station, updatedAt: now };
-  }
+    if (params.role === 'manager' && !station.licenseCode) {
+      station.licenseCode = code;
+      vault.stations[stationId] = { ...station, updatedAt: now };
+    }
 
-  const accId =
-    params.role === 'accountant'
-      ? `acc_code_${code}`
-      : undefined;
+    const accId =
+      params.role === 'accountant'
+        ? `acc_code_${code}`
+        : undefined;
 
-  const codeRecord: AccessCodeRecord = {
-    code,
-    role: params.role,
-    name: params.name.trim(),
-    phone: (params.phone || '').trim() || '770000000',
-    stationId,
-    stationName: station.stationName,
-    assignedZones: params.assignedZones ?? [],
-    permissions:
-      params.role === 'manager'
-        ? {
-            canRecordReadings: true,
-            canCollectCash: true,
-            canSendInvoices: true,
-            canViewDebts: true,
-          }
-        : params.role === 'accountant'
-        ? {
-            canRecordReadings: false,
-            canCollectCash: true,
-            canSendInvoices: true,
-            canViewDebts: true,
-          }
-        : params.permissions ?? {
-            canRecordReadings: true,
-            canCollectCash: true,
-            canSendInvoices: true,
-            canViewDebts: true,
-          },
-    active: true,
-    createdBy: 'developer_admin',
-    ...(accId ? { accountantId: accId } : {}),
-    pinResetAt: null,
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  vault.codes[code] = codeRecord;
-
-  if (params.role === 'accountant' && accId) {
-    const accPayload = {
-      id: accId,
-      stationId,
-      stationName: station.stationName,
+    const codeRecord: AccessCodeRecord = {
+      code,
+      role: params.role,
       name: params.name.trim(),
       phone: (params.phone || '').trim() || '770000000',
+      stationId,
+      stationName: station.stationName,
+      assignedZones: params.assignedZones ?? [],
+      permissions:
+        params.role === 'manager'
+          ? {
+              canRecordReadings: true,
+              canCollectCash: true,
+              canSendInvoices: true,
+              canViewDebts: true,
+            }
+          : params.role === 'accountant'
+          ? {
+              canRecordReadings: false,
+              canCollectCash: true,
+              canSendInvoices: true,
+              canViewDebts: true,
+            }
+          : params.permissions ?? {
+              canRecordReadings: true,
+              canCollectCash: true,
+              canSendInvoices: true,
+              canViewDebts: true,
+            },
       active: true,
-      activationCode: code,
       createdBy: 'developer_admin',
+      ...(accId ? { accountantId: accId } : {}),
+      pinResetAt: null,
       createdAt: now,
       updatedAt: now,
     };
-    await setDoc(doc(db, 'stations', stationId, 'accountants', accId), accPayload, { merge: true }).catch(() => {});
-  }
 
-  await saveAccessCodeToFirestore(codeRecord).catch(() => false);
-  await saveCloudVault(vault);
-  return {
-    codeRecord,
-    station: enrichStationCounts(vault.stations[stationId], vault.stationData[stationId]),
-  };
+    vault.codes[code] = codeRecord;
+    await clearDeletedCodeTombstone(code);
+
+    if (params.role === 'accountant' && accId) {
+      const accPayload = {
+        id: accId,
+        stationId,
+        stationName: station.stationName,
+        name: params.name.trim(),
+        phone: (params.phone || '').trim() || '770000000',
+        active: true,
+        activationCode: code,
+        createdBy: 'developer_admin',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await setDoc(doc(db, 'stations', stationId, 'accountants', accId), accPayload, { merge: true }).catch(() => {});
+    }
+
+    await saveAccessCodeToFirestore(codeRecord).catch(() => false);
+    await saveCloudVault(vault);
+    return {
+      codeRecord,
+      station: enrichStationCounts(vault.stations[stationId], vault.stationData[stationId]),
+    };
+  });
 }
 
 export async function cloudAdminToggleAccessCode(
@@ -451,63 +459,75 @@ export async function cloudAdminToggleAccessCode(
     assignedZones?: string[];
   },
 ): Promise<{ codeRecord: AccessCodeRecord }> {
-  const vault = await loadCloudVault();
-  const code = normalizeCode(codeInput);
-  const existing = vault.codes[code];
-  if (!existing) throw new Error('كود التفعيل غير موجود.');
+  return runWithAdminMutationLock(async () => {
+    const vault = await loadCloudVault();
+    const code = normalizeCode(codeInput);
+    const existing = vault.codes[code];
+    if (!existing) throw new Error('كود التفعيل غير موجود.');
 
-  const updated: AccessCodeRecord = {
-    ...existing,
-    ...(typeof updates.active === 'boolean' ? { active: updates.active } : {}),
-    ...(updates.permissions ? { permissions: updates.permissions } : {}),
-    ...(Array.isArray(updates.assignedZones)
-      ? { assignedZones: updates.assignedZones }
-      : {}),
-    updatedAt: new Date().toISOString(),
-  };
-  vault.codes[code] = updated;
-  await saveAccessCodeToFirestore(updated).catch(() => false);
-  if (updated.role === 'accountant' && updated.accountantId) {
-    await setDoc(
-      doc(db, 'stations', updated.stationId, 'accountants', updated.accountantId),
-      { active: updated.active, updatedAt: updated.updatedAt },
-      { merge: true },
-    ).catch(() => {});
-  }
-  await saveCloudVault(vault);
-  return { codeRecord: updated };
+    const updated: AccessCodeRecord = {
+      ...existing,
+      ...(typeof updates.active === 'boolean' ? { active: updates.active } : {}),
+      ...(updates.permissions ? { permissions: updates.permissions } : {}),
+      ...(Array.isArray(updates.assignedZones)
+        ? { assignedZones: updates.assignedZones }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    vault.codes[code] = updated;
+    await saveAccessCodeToFirestore(updated).catch(() => false);
+    if (updated.role === 'accountant' && updated.accountantId) {
+      await setDoc(
+        doc(db, 'stations', updated.stationId, 'accountants', updated.accountantId),
+        { active: updated.active, updatedAt: updated.updatedAt },
+        { merge: true },
+      ).catch(() => {});
+    }
+    await saveCloudVault(vault);
+    return { codeRecord: updated };
+  });
 }
 
 export async function cloudAdminResetCodePin(
   codeInput: string,
 ): Promise<{ codeRecord: AccessCodeRecord }> {
-  const vault = await loadCloudVault();
-  const code = normalizeCode(codeInput);
-  const existing = vault.codes[code];
-  if (!existing) throw new Error('كود التفعيل غير موجود.');
+  return runWithAdminMutationLock(async () => {
+    const vault = await loadCloudVault();
+    const code = normalizeCode(codeInput);
+    const existing = vault.codes[code];
+    if (!existing) throw new Error('كود التفعيل غير موجود.');
 
-  const now = new Date().toISOString();
-  const updated: AccessCodeRecord = {
-    ...existing,
-    pinResetAt: now,
-    updatedAt: now,
-  };
-  vault.codes[code] = updated;
-  await saveAccessCodeToFirestore(updated).catch(() => false);
-  await saveCloudVault(vault);
-  return { codeRecord: updated };
+    const now = new Date().toISOString();
+    const updated: AccessCodeRecord = {
+      ...existing,
+      pinResetAt: now,
+      updatedAt: now,
+    };
+    vault.codes[code] = updated;
+    await saveAccessCodeToFirestore(updated).catch(() => false);
+    await saveCloudVault(vault);
+    return { codeRecord: updated };
+  });
 }
 
 export async function cloudAdminDeleteAccessCode(
   codeInput: string,
 ): Promise<{ deleted: boolean; code: string }> {
-  const vault = await loadCloudVault();
-  const code = normalizeCode(codeInput);
-  if (!vault.codes[code]) throw new Error('كود التفعيل غير موجود.');
-  delete vault.codes[code];
-  await deleteAccessCodeFromFirestore(code).catch(() => false);
-  await saveCloudVault(vault, { allowEmptyOverwrite: true });
-  return { deleted: true, code };
+  return runWithAdminMutationLock(async () => {
+    const vault = await loadCloudVault();
+    const code = normalizeCode(codeInput);
+    const existing = vault.codes[code];
+    if (!existing) throw new Error('كود التفعيل غير موجود.');
+
+    await recordDeletedCodeTombstone(code);
+    delete vault.codes[code];
+
+    await Promise.all([
+      deleteAccessCodeFromFirestore(code, existing).catch(() => {}),
+      saveCloudVault(vault, { allowEmptyOverwrite: true }),
+    ]);
+    return { deleted: true, code };
+  });
 }
 
 function parseValidRealSubNum(raw: unknown): string {
@@ -746,25 +766,29 @@ export async function cloudAdminDeleteSubscriber(
 export async function cloudAdminDeleteStation(
   stationId: string,
 ): Promise<{ deleted: boolean; stationId: string }> {
-  const vault = await loadCloudVault();
-  if (!vault.stations[stationId]) {
-    throw new Error('المحطة غير موجودة.');
-  }
-  const codesToDelete: string[] = [];
-  delete vault.stations[stationId];
-  delete vault.stationData[stationId];
-  for (const [code, rec] of Object.entries(vault.codes)) {
-    if (rec.stationId === stationId) {
-      codesToDelete.push(code);
-      delete vault.codes[code];
+  return runWithAdminMutationLock(async () => {
+    const vault = await loadCloudVault();
+    if (!vault.stations[stationId]) {
+      throw new Error('المحطة غير موجودة.');
     }
-  }
-  await Promise.all([
-    ...codesToDelete.map((c) => deleteAccessCodeFromFirestore(c).catch(() => false)),
-    deleteDoc(doc(db, 'stations', normalizeId(stationId))).catch(() => {}),
-  ]);
-  await saveCloudVault(vault, { allowEmptyOverwrite: true });
-  return { deleted: true, stationId };
+    const codesToDelete: AccessCodeRecord[] = [];
+    delete vault.stations[stationId];
+    delete vault.stationData[stationId];
+    for (const [code, rec] of Object.entries(vault.codes)) {
+      if (rec.stationId === stationId) {
+        codesToDelete.push(rec);
+        delete vault.codes[code];
+      }
+    }
+    await Promise.all([
+      ...codesToDelete.map((rec) =>
+        deleteAccessCodeFromFirestore(rec.code, rec).catch(() => false),
+      ),
+      deleteDoc(doc(db, 'stations', normalizeId(stationId))).catch(() => {}),
+    ]);
+    await saveCloudVault(vault, { allowEmptyOverwrite: true });
+    return { deleted: true, stationId };
+  });
 }
 
 export async function cloudAdminFetchStationDetails(stationId: string): Promise<{
@@ -835,10 +859,14 @@ export async function cloudAdminRestoreBackup(
 }> {
   const current = mode === 'replace' ? normalizeVault(null) : await loadCloudVault();
   const incoming = normalizeVault(backup);
+  const tombstones = await loadDeletedCodeTombstones();
 
   const merged: CloudAdminVault = {
     stations: { ...current.stations, ...incoming.stations },
-    codes: { ...current.codes, ...incoming.codes },
+    codes: filterCodesByTombstones(
+      { ...current.codes, ...incoming.codes },
+      tombstones,
+    ),
     stationData: { ...current.stationData },
   };
   for (const [sid, b] of Object.entries(incoming.stationData)) {
