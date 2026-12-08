@@ -337,7 +337,57 @@ const GLOBAL_APP_FREEZE_MSG =
   'التطبيق مجمد مؤقتاً من قبل الأدمن المطور، تواصل مع المطور';
 const SUSPENDED_STAFF_MSG =
   'تم إيقاف حسابك من قبل المدير، راجع مدير المحطة';
-const GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash'];
+let _currentGeminiModelIdx = 0;
+
+function getActiveGeminiModel(): string {
+  return GEMINI_MODELS[_currentGeminiModelIdx] ?? GEMINI_MODELS[0];
+}
+
+function rotateGeminiModel(): string {
+  _currentGeminiModelIdx = (_currentGeminiModelIdx + 1) % GEMINI_MODELS.length;
+  return getActiveGeminiModel();
+}
+
+async function callGeminiWithRotation(
+  ai: GoogleGenAI,
+  requestParams: {
+    contents: any;
+    config?: any;
+  },
+): Promise<any> {
+  const maxTries = GEMINI_MODELS.length;
+  let lastErr: any = null;
+  for (let attempt = 0; attempt < maxTries; attempt++) {
+    const currentModel = getActiveGeminiModel();
+    try {
+      const response = await ai.models.generateContent({
+        model: currentModel,
+        contents: requestParams.contents,
+        config: requestParams.config,
+      });
+      return response;
+    } catch (err: any) {
+      lastErr = err;
+      const errStr = String(err?.message || err).toLowerCase();
+      if (
+        errStr.includes('429') ||
+        errStr.includes('quota') ||
+        errStr.includes('resource_exhausted') ||
+        errStr.includes('limit') ||
+        errStr.includes('not found') ||
+        errStr.includes('deprecated') ||
+        errStr.includes('unavailable')
+      ) {
+        rotateGeminiModel();
+        continue;
+      }
+      rotateGeminiModel();
+    }
+  }
+  throw lastErr || new Error('All Gemini models failed.');
+}
+
 const FREE_DAILY_GEMINI_LIMIT = 500;
 const GEMINI_PAID_PLAN_ACTIVE =
   String(process.env.GEMINI_PAID_PLAN_ACTIVE ?? '').trim().toLowerCase() === 'true';
@@ -3463,8 +3513,7 @@ async function startServer() {
         focusHint: string,
       ) => {
         const { mimeType, data } = parseDataUrl(imageInput);
-        const response = await geminiAi.models.generateContent({
-          model: GEMINI_MODEL,
+        const response = await callGeminiWithRotation(geminiAi, {
           contents: {
             parts: [
               {
@@ -3474,13 +3523,21 @@ async function startServer() {
                 },
               },
               {
-                text: `You are reading an electric kilowatt-hour (kWh) meter display under difficult field conditions (shadows, dust, glare, low contrast).
+                text: `You are reading Yemeni electric kilowatt-hour (kWh) meters under field conditions.
+Types of meters in Yemen to recognize:
+1. MECHANICAL: Black roller drums in the center, read from left to right. If a roller is between two digits, take the smaller digit. Ignore red digits.
+2. LCD_SINGLE: Gray single-phase LCD screen, read ONLY the number next to "kWh". Ignore decimals.
+3. LCD_THREE: Three-phase LCD screen (two lines), read ONLY the "kWh" line. Ignore voltage/ampere (U/I) line.
+4. LED: Red glowing 7-segment display (e.g. 8 vs 9). Read ONLY kWh digits.
+5. SMART: Smart meter with switching screens. Wait for or read ONLY the "kWh" screen page. Ignore "kW" (instantaneous power, NOT consumption), "V", "A", date, and time.
+
+Golden Rules:
+- Read ONLY the numeric integer digits associated with "kWh" (consumption).
+- Ignore decimals, red digits, leading zeros, U/I lines, P/kW lines, date/time, sticker specs (220V 10(40)A 50Hz), serial numbers, glare, dust, and background walls.
 ${focusHint}
 Previous recorded reading for context: ${previousReading}.
-Extract ONLY the numeric integer digits (0-9) shown on the main cumulative kWh meter display.
-Ignore all words, letters, units like "kWh", manufacturer/company names, serial numbers, barcodes, voltage/ampere ratings (e.g. 220V, 50Hz, 10(40)A), or timestamps.
 Be conservative with confidence: only report confidence >= 85 when every single digit is crisp and unambiguous.
-If no clear electric meter reading is visible in the image, set isClearMeter to false, detectedReading to -1, and confidence to 0.`,
+If no clear electric meter kWh reading is visible, set isClearMeter to false, detectedReading to -1, and confidence to 0.`,
               },
             ],
           },
@@ -3497,7 +3554,7 @@ If no clear electric meter reading is visible in the image, set isClearMeter to 
                 detectedReading: {
                   type: Type.NUMBER,
                   description:
-                    'The exact kWh numeric reading shown on the meter display, or -1 if unreadable.',
+                    'The exact integer kWh numeric reading shown on the meter display, or -1 if unreadable.',
                 },
                 rawDigits: {
                   type: Type.STRING,
@@ -3636,8 +3693,7 @@ If no clear electric meter reading is visible in the image, set isClearMeter to 
       const data = m?.[2] || rawImage;
 
       try {
-        const response = await geminiAi.models.generateContent({
-          model: GEMINI_MODEL,
+        const response = await callGeminiWithRotation(geminiAi, {
           contents: {
             parts: [
               {
@@ -3649,11 +3705,11 @@ If no clear electric meter reading is visible in the image, set isClearMeter to 
               {
                 text: `You are an anti-fraud utility meter auditor using Gemini Vision-AI.
 A field collector submitted the reading: ${claimedReading} kWh (previous recorded reading: ${previousReading} kWh).
-Inspect the attached electric meter photo carefully:
+Inspect the attached electric meter photo carefully (Mechanical, LCD Single/Three Phase, LED 7-Segment, or Smart Meter). Read ONLY the kWh cumulative consumption, ignoring kW, V/A, decimals, and red digits.
 1. Determine whether an electric meter kWh register is clearly visible in the photo (meterVisible: true/false).
-2. Read the exact numeric kWh value printed on the main LCD or mechanical digit drums (detectedReading: number, or -1 if no clear electric meter reading is visible).
+2. Read the exact numeric kWh value printed on the main register (detectedReading: number, or -1 if unreadable).
 3. Compare detectedReading against the collector's claimedReading (${claimedReading}). Set matched=true ONLY if meterVisible is true AND detectedReading matches claimedReading within 0.1 kWh.
-4. Provide a concise Arabic discrepancyReason if matched is false (for example: "الرقم الظاهر في الصورة (X) يختلف عن القراءة المدخلة (Y)" or "الصورة لا تُظهر أرقام عداد كهرباء واضحة"). If matched is true, set discrepancyReason to "".`,
+4. Provide a concise Arabic discrepancyReason if matched is false (for example: "الرقم الظاهر في الصورة (X) يختلف عن القراءة المدخلة (Y)"). If matched is true, set discrepancyReason to "".`,
               },
             ],
           },
@@ -3881,8 +3937,7 @@ Inspect the attached electric meter photo carefully:
       const data = m?.[2] || rawImage;
 
       try {
-        const response = await geminiMatchAi.models.generateContent({
-          model: GEMINI_MODEL,
+        const response = await callGeminiWithRotation(geminiMatchAi, {
           contents: {
             parts: [
               {
@@ -3892,11 +3947,11 @@ Inspect the attached electric meter photo carefully:
                 },
               },
               {
-                text: `Extract ONLY the numeric kilowatt-hour (kWh) meter register reading shown in this electric meter photo.
+                text: `Extract ONLY the numeric kilowatt-hour (kWh) meter register reading shown in this electric meter photo (Mechanical, LCD Single/Three Phase, LED 7-Segment, or Smart Meter). Ignore kW, V/A, decimals, and red digits.
 Collector manually entered: ${claimedReading}.
 Return JSON with:
-- meterVisible: boolean (true only if electric meter digits are legible)
-- detectedReading: number (exact numeric reading on display, or -1 if unreadable)
+- meterVisible: boolean (true only if electric meter kWh digits are legible)
+- detectedReading: number (exact integer kWh reading on display, or -1 if unreadable)
 - confidence: number (0 to 100)`,
               },
             ],
