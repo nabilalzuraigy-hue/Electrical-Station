@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Camera,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
+  FileText,
   MessageSquare,
+  Receipt,
   RotateCcw,
   ScanLine,
   Search,
@@ -12,6 +18,7 @@ import {
   Share2,
   ShieldAlert,
   User,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -219,6 +226,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [selectedSmsType, setSelectedSmsType] = useState<'reading' | 'payment' | 'reminder'>('reading');
   const [copiedInvoice, setCopiedInvoice] = useState(false);
+  const [activeDetailTab, setActiveDetailTab] = useState<'reading' | 'invoice' | 'payment' | 'messages'>('reading');
+  const [photoOptionsOpen, setPhotoOptionsOpen] = useState(false);
+  const [receiptsAccordionOpen, setReceiptsAccordionOpen] = useState(false);
+  const [visibleSubscribersLimit, setVisibleSubscribersLimit] = useState(60);
   const [approvedReadingSession, setApprovedReadingSession] = useState<{
     subscriberId: string;
     readingId: string;
@@ -651,21 +662,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     );
   }, [selectedSubscriber, state.readings]);
 
-  if (!collectorActive) {
-    return (
-      <div className="bg-white border border-rose-200 rounded-xl p-8 text-center space-y-3">
-        <ShieldAlert className="w-10 h-10 text-rose-700 mx-auto" />
-        <h2 className="text-lg font-bold text-slate-900">
-          تم إيقاف صلاحية حساب المحصّل مؤقتاً
-        </h2>
-        <p className="text-sm text-slate-600 max-w-md mx-auto">
-          قام مدير المحطة ({state.station.stationName}) بتعطيل حسابك. تواصل مع
-          مدير المحطة لإعادة التفعيل.
-        </p>
-      </div>
-    );
-  }
-
   const resetReadingWorkspace = () => {
     setFinalReadingInput('');
     setCashPaidInput('');
@@ -678,6 +674,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setOcrHint(null);
     setValidationError(null);
     setSelectedSmsType('reading');
+    setActiveDetailTab('reading');
+    setPhotoOptionsOpen(false);
+    setReceiptsAccordionOpen(false);
     setApprovedReadingSession(null);
     setLowerModalOpen(false);
     setNewMeterNumberInput('');
@@ -722,6 +721,21 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     state.station.stationId,
     latestSubscriberLocalPhoto,
   ]);
+
+  if (!collectorActive) {
+    return (
+      <div className="bg-white border border-rose-200 rounded-xl p-8 text-center space-y-3">
+        <ShieldAlert className="w-10 h-10 text-rose-700 mx-auto" />
+        <h2 className="text-lg font-bold text-slate-900">
+          تم إيقاف صلاحية حساب المحصّل مؤقتاً
+        </h2>
+        <p className="text-sm text-slate-600 max-w-md mx-auto">
+          قام مدير المحطة ({state.station.stationName}) بتعطيل حسابك. تواصل مع
+          مدير المحطة لإعادة التفعيل.
+        </p>
+      </div>
+    );
+  }
 
   const selectSubscriber = (sub: Subscriber) => {
     setSelectedSubscriberId(sub.id);
@@ -1761,14 +1775,18 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     if (!permissions.canRecordReadings) return;
 
     if (!proofPhotoUrl && !manualNoPhotoMode) {
+      setActiveDetailTab('reading');
       setValidationError('يرجى التقاط صورة العداد أولاً أو إدخال مبلغ سند القبض.');
       return;
     }
     if (!proofPhotoUrl && manualNoPhotoMode && !trimmedNoPhotoReason) {
+      setActiveDetailTab('reading');
+      setPhotoOptionsOpen(true);
       setValidationError('يرجى إدخال سبب عدم التصوير أولاً.');
       return;
     }
     if (activeFinalReading === null) {
+      setActiveDetailTab('reading');
       setValidationError('يرجى كتابة رقم القراءة الحالية أولاً.');
       return;
     }
@@ -1836,350 +1854,373 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setTimeout(() => setCopiedInvoice(false), 2000);
   };
 
+  const visibleRouteSubscribers = routeSubscribers.slice(0, visibleSubscribersLimit);
+  const hasMoreRouteSubscribers = routeSubscribers.length > visibleRouteSubscribers.length;
+
+  const invoiceTabCurrentInvoiceYer =
+    isViewingLatestSavedReading && selectedSubscriberBreakdown
+      ? selectedSubscriberBreakdown.immutableCurrentInvoiceYer
+      : smsCurrentBillYer;
+  const invoiceTabOldArrearsYer =
+    isViewingLatestSavedReading && selectedSubscriberBreakdown
+      ? selectedSubscriberBreakdown.remainingOldArrearsYer
+      : Math.max(
+          0,
+          smsArrearsBeforeReadingYer - Math.min(smsArrearsBeforeReadingYer, cashPaidYer),
+        );
+  const invoiceTabCurrentCycleArrearsYer =
+    isViewingLatestSavedReading && selectedSubscriberBreakdown
+      ? selectedSubscriberBreakdown.remainingCurrentCycleArrearsYer
+      : Math.max(
+          0,
+          smsCurrentBillYer - Math.max(0, cashPaidYer - smsArrearsBeforeReadingYer),
+        );
+  const invoiceTabAlreadyPaidYer = isViewingLatestSavedReading
+    ? alreadyPaidOnLatestYer
+    : 0;
+
   return (
-    <div className="space-y-6">
-      {/* Collector Identity & Silent Status Dot Header */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 text-sm font-extrabold">
-                <User className="w-4 h-4 text-teal-700 shrink-0" />
-                <span>المحصّل: {resolvedCollectorName}</span>
-              </span>
-              {resolvedCollectorCode && (
-                <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold font-mono-nums">
-                  كود: {resolvedCollectorCode}
-                </span>
-              )}
-              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold">
-                المشتركين: {routeSubscribers.length}
-              </span>
-              <span
-                className={`w-2.5 h-2.5 rounded-full inline-block shrink-0 ${
-                  isOnline && pendingCount === 0
-                    ? 'bg-emerald-500'
-                    : 'bg-slate-400'
-                }`}
-              />
-            </div>
-            <h1 className="text-lg sm:text-xl font-bold text-slate-900">
-              تطبيق المحصّل الميداني · {state.station.stationName}
-            </h1>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                exportCollectorReadingsExcel(state, resolvedCollectorName, {
-                  allowedSubscriberIds: isManagerPreview ? undefined : mySubscriberIds,
-                  collectorCode: resolvedCollectorCode,
-                  collectorId: activeCollector?.id,
-                })
-              }
-              className="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
-            >
-              <Download className="w-4 h-4 text-teal-700" />
-              حفظ القراءات للكمبيوتر (USB)
-            </button>
-          </div>
-        </div>
-
-        {/* Collector Scoped KPI Cards (ONLY MY subscribers, MY invoices, MY arrears, MY receipts) */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100">
-          <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
-            <div className="text-[11px] font-medium text-slate-500">مشتركيني المعينين</div>
-            <div className="text-lg font-extrabold text-slate-900 font-mono-nums mt-0.5">
-              {myCollectorKpis.subscribersCount}
-            </div>
-          </div>
-          <div className="rounded-xl bg-teal-50/70 border border-teal-200 px-3 py-2.5">
-            <div className="text-[11px] font-medium text-teal-800">فواتير مشتركيني (الدورة)</div>
-            <div className="text-lg font-extrabold text-teal-900 font-mono-nums mt-0.5">
-              {formatCompactYer(myCollectorKpis.totalBillsYer)}
-            </div>
-          </div>
-          <div className="rounded-xl bg-rose-50/70 border border-rose-200 px-3 py-2.5">
-            <div className="text-[11px] font-medium text-rose-800">متأخرات مشتركيني</div>
-            <div className="text-lg font-extrabold text-rose-900 font-mono-nums mt-0.5">
-              {formatCompactYer(myCollectorKpis.totalArrearsYer)}
-            </div>
-            <div className="text-[10px] text-rose-700 font-mono-nums mt-0.5">
-              قديمة: {formatCompactYer(myCollectorKpis.totalOldArrearsYer)} · حالية:{' '}
-              {formatCompactYer(myCollectorKpis.totalCurrentCycleArrearsYer)}
-            </div>
-          </div>
-          <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2.5">
-            <div className="text-[11px] font-medium text-emerald-800">سندات القبض المسجّلة بواسطتي</div>
-            <div className="text-lg font-extrabold text-emerald-900 font-mono-nums mt-0.5">
-              {formatCompactYer(myCollectorKpis.totalReceiptsYer)}
-            </div>
-            <div className="text-[10px] text-emerald-700 font-mono-nums mt-0.5">
-              عدد السندات: {myCollectorKpis.receiptsCount}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Main 2-Column Field Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Route List */}
-        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="p-4 border-b border-slate-200 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-slate-900">
-                خط السير الميداني (
-                {myConcreteZones.length > 0
-                  ? myConcreteZones.join('، ')
-                  : isManagerPreview
-                    ? 'جميع الحارات'
-                    : 'مشتركيني المعينين'}
-                )
-              </h2>
-              <span className="text-xs text-slate-500 font-mono-nums shrink-0">
-                {routeSubscribers.length} عداد
-              </span>
-            </div>
-
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="بحث بآخر 3-4 أرقام من العداد أو الاسم..."
-                className="w-full min-h-[48px] pr-9 pl-3 py-2 text-base sm:text-lg font-bold placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
-              />
-            </div>
-
-            <select
-              value={selectedZone}
-              onChange={(e) => setSelectedZone(e.target.value)}
-              className="w-full min-h-[48px] px-3 py-2 text-base font-bold border border-slate-300 rounded-lg bg-white"
-            >
-              <option value="all">جميع الشوارع المخصصة</option>
-              {zones.map((z) => (
-                <option key={z} value={z}>
-                  {z}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto">
-            {routeSubscribers.map((sub) => {
-              const active = selectedSubscriber?.id === sub.id;
-              const latestRd =
-                latestReadingBySub.get(sub.id) ??
-                (sub.meterNumber
-                  ? latestReadingBySub.get(`meter:${sub.meterNumber}`)
-                  : undefined);
-              const subBaseline = getSubscriberPreviousBaseline(
-                sub,
-                state.readings,
-              );
-              const paidSinceRd = paidSinceLatestReadingBySub.get(sub.id) ?? 0;
-              const remainingDebt = Math.max(0, Number(sub.previousDebtYer) || 0);
-              const hasRecordedReading = Boolean(latestRd);
-              const displayPrev = latestRd
-                ? latestRd.previousReading
-                : sub.previousReading;
-              const displayCurr = latestRd
-                ? latestRd.currentReading
-                : sub.currentReading;
-              const displayCons = latestRd
-                ? latestRd.consumptionKwh
-                : Math.max(0, Math.round((displayCurr - displayPrev) * 100) / 100);
-              const displayBill = latestRd
-                ? latestRd.currentBillYer
-                : 0;
-              const displayDate = latestRd?.recordedAt || sub.previousReadingDate || '';
-              const paymentStatusLabel = !hasRecordedReading
-                ? null
-                : remainingDebt === 0
-                  ? 'مسدد كلياً'
-                  : paidSinceRd > 0
-                    ? `سدد ${formatCompactYer(paidSinceRd)}`
-                    : 'غير مسدد';
-
-              return (
-                <button
-                  key={sub.id}
-                  type="button"
-                  onClick={() => selectSubscriber(sub)}
-                  className={`w-full text-right p-4 flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                    active ? 'bg-teal-50/80' : 'hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex-1 flex items-center gap-3 min-w-0">
-                    <div
-                      className={`min-w-[2.5rem] h-9 px-1.5 rounded-lg flex items-center justify-center text-xs font-bold font-mono-nums shrink-0 ${
-                        active
-                          ? 'bg-teal-700 text-white'
-                          : hasRecordedReading
-                            ? 'bg-emerald-100 text-emerald-900'
-                            : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      {sub.subscriberNumber || sub.id.replace(/^sub_/, '')}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-bold text-slate-900 truncate">
-                        {sub.subscriberName}
-                      </div>
-                      <div className="text-xs text-slate-500 mt-0.5 truncate">
-                        عداد{' '}
-                        <span className="font-mono-nums">
-                          {sub.meterNumber || 'بدون عداد'}
-                        </span>{' '}
-                        · {sub.zoneStreet} ·{' '}
-                        {hasRecordedReading ? (
-                          <span className="font-mono-nums font-semibold text-teal-800">
-                            {displayPrev} ← {displayCurr} ({displayCons} ك.و)
-                          </span>
-                        ) : (
-                          <>
-                            السابقة{' '}
-                            <span className="font-mono-nums">{subBaseline}</span>
-                          </>
-                        )}
-                      </div>
-                      {hasRecordedReading && (
-                        <div className="text-[11px] text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
-                          {displayDate && (
-                            <span>
-                              {new Date(displayDate).toLocaleDateString('ar-YE')}
-                            </span>
-                          )}
-                          {displayBill > 0 && (
-                            <span className="font-mono-nums text-slate-700">
-                              · قيمة الاستهلاك: {formatCompactYer(displayBill)}
-                            </span>
-                          )}
-                          {paymentStatusLabel && (
-                            <span
-                              className={`font-bold ${
-                                remainingDebt === 0
-                                  ? 'text-emerald-700'
-                                  : paidSinceRd > 0
-                                    ? 'text-sky-700'
-                                    : 'text-amber-700'
-                              }`}
-                            >
-                              · {paymentStatusLabel}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="text-left shrink-0 flex items-center gap-2">
-                    {permissions.canViewDebts && (
-                      <div className="text-xs font-bold text-slate-900 font-mono-nums">
-                        {formatCompactYer(sub.previousDebtYer)}
-                      </div>
-                    )}
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full inline-block shrink-0 ${
-                        sub.syncStatus === 'pending'
-                          ? 'bg-slate-400'
-                          : 'bg-emerald-500'
-                      }`}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-            {routeSubscribers.length === 0 && (
-              <div className="p-8 text-center space-y-3">
-                <p className="text-sm font-bold text-slate-700">
-                  لا يوجد مشتركين في نطاق حاراتك المخصصة حالياً.
-                </p>
-                {assignedZones.length > 0 && (
-                  <p className="text-xs text-slate-500">
-                    النطاق المخصص: {assignedZones.join('، ')}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Ordered Reading + Instant Cash Receipt Workspace (1..9) */}
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
-          {selectedSubscriber ? (
-            <>
-              <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-4">
-                <div>
-                  <h2 className="text-lg font-bold text-slate-900">
-                    {selectedSubscriber.subscriberName}
-                  </h2>
-                  <p className="text-xs text-slate-600 mt-1">
-                    رقم العداد{' '}
-                    <span className="font-mono-nums font-semibold">
-                      {selectedSubscriber.meterNumber}
-                    </span>{' '}
-                    · {selectedSubscriber.zoneStreet} ·{' '}
-                    {latestApprovedForSelected ? (
-                      <>
-                        آخر قراءة مسجلة:{' '}
-                        <span className="font-mono-nums font-semibold text-teal-800">
-                          {latestApprovedForSelected.previousReading} ←{' '}
-                          {latestApprovedForSelected.currentReading} (
-                          {latestApprovedForSelected.consumptionKwh} ك.و)
-                        </span>{' '}
-                        بتاريخ{' '}
-                        {new Date(
-                          latestApprovedForSelected.recordedAt,
-                        ).toLocaleDateString('ar-YE')}{' '}
-                        · القراءة السابقة للقادمة:{' '}
-                        <span className="font-mono-nums font-semibold">
-                          {prevReading}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        القراءة السابقة{' '}
-                        <span className="font-mono-nums font-semibold">
-                          {prevReading}
-                        </span>
-                      </>
-                    )}
-                    {avg3MonthsKwh > 0 && (
-                      <>
-                        {' '}
-                        · متوسط 3 أشهر{' '}
-                        <span className="font-mono-nums font-semibold">
-                          {avg3MonthsKwh} ك.و.س
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {permissions.canViewDebts && (
-                    <div className="text-sm font-bold text-rose-700 font-mono-nums">
-                      المتأخرات: {formatYer(previousDebtYer)}
-                    </div>
+    <div className="space-y-4">
+      {/* 1. الشاشة الرئيسية — خط السير فقط (تختفي عند فتح تفاصيل مشترك) */}
+      {!selectedSubscriber && (
+        <>
+          {/* رأس المحصل: الاسم · الكود · عدد المشتركين + تصدير USB */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 text-xs sm:text-sm text-slate-600 flex-wrap">
+                  <User className="w-4 h-4 text-teal-700 shrink-0" />
+                  <span className="font-extrabold text-slate-900">
+                    {resolvedCollectorName}
+                  </span>
+                  {resolvedCollectorCode && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-nums font-bold text-slate-700">
+                        كود: {resolvedCollectorCode}
+                      </span>
+                    </>
                   )}
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-nums font-bold text-teal-800">
+                    المشتركين: {myCollectorKpis.subscribersCount}
+                  </span>
+                  <span
+                    className={`w-2 h-2 rounded-full inline-block shrink-0 ${
+                      isOnline && pendingCount === 0
+                        ? 'bg-emerald-500'
+                        : 'bg-slate-400'
+                    }`}
+                  />
+                </div>
+                <h1 className="text-base sm:text-lg font-extrabold text-slate-900">
+                  خط السير الميداني · {state.station.stationName}
+                </h1>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  exportCollectorReadingsExcel(state, resolvedCollectorName, {
+                    allowedSubscriberIds: isManagerPreview ? undefined : mySubscriberIds,
+                    collectorCode: resolvedCollectorCode,
+                    collectorId: activeCollector?.id,
+                  })
+                }
+                className="min-h-[44px] px-3.5 py-2 text-xs font-bold rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-4 h-4 text-teal-700" />
+                حفظ القراءات للكمبيوتر (USB)
+              </button>
+            </div>
+
+            {/* 4 كروت ملخص صغيرة في شبكة 2x2 فقط */}
+            <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+                <div className="text-[11px] font-medium text-slate-600">
+                  المشتركين
+                </div>
+                <div className="text-lg sm:text-xl font-extrabold text-slate-900 font-mono-nums mt-0.5">
+                  {myCollectorKpis.subscribersCount}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-teal-50/70 border border-teal-200 px-3 py-2.5">
+                <div className="text-[11px] font-medium text-teal-800">
+                  فواتير (الدورة)
+                </div>
+                <div className="text-lg sm:text-xl font-extrabold text-teal-900 font-mono-nums mt-0.5">
+                  {formatCompactYer(myCollectorKpis.totalBillsYer)}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-rose-50/70 border border-rose-200 px-3 py-2.5">
+                <div className="text-[11px] font-medium text-rose-800">
+                  متأخرات
+                </div>
+                <div className="text-lg sm:text-xl font-extrabold text-rose-900 font-mono-nums mt-0.5">
+                  {formatCompactYer(myCollectorKpis.totalArrearsYer)}
+                </div>
+                <div className="text-[10px] text-rose-700 font-mono-nums mt-0.5 truncate">
+                  قديمة: {formatCompactYer(myCollectorKpis.totalOldArrearsYer)} · حالية:{' '}
+                  {formatCompactYer(myCollectorKpis.totalCurrentCycleArrearsYer)}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2.5">
+                <div className="text-[11px] font-medium text-emerald-800">
+                  سندات القبض المسجلة
+                </div>
+                <div className="text-lg sm:text-xl font-extrabold text-emerald-900 font-mono-nums mt-0.5">
+                  {formatCompactYer(myCollectorKpis.totalReceiptsYer)}
+                </div>
+                <div className="text-[10px] text-emerald-700 font-mono-nums mt-0.5">
+                  العدد: {myCollectorKpis.receiptsCount}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* البحث + فلتر الشوارع + قائمة المشتركين فقط */}
+          <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="p-3.5 sm:p-4 border-b border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+                <span className="font-bold text-slate-900">
+                  {myConcreteZones.length > 0
+                    ? myConcreteZones.join('، ')
+                    : isManagerPreview
+                      ? 'جميع الحارات'
+                      : 'المشتركين المخصصين'}
+                </span>
+                <span className="font-mono-nums shrink-0">
+                  {routeSubscribers.length} مشترك
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchTerm}
+                    onChange={(e) => {
+                      setSearchTerm(e.target.value);
+                      setVisibleSubscribersLimit(60);
+                    }}
+                    placeholder="بحث بالاسم أو آخر 3-4 أرقام..."
+                    className="w-full min-h-[46px] pr-9 pl-3 py-2 text-sm sm:text-base font-bold placeholder:font-medium placeholder:text-xs border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                </div>
+
+                <select
+                  value={selectedZone}
+                  onChange={(e) => {
+                    setSelectedZone(e.target.value);
+                    setVisibleSubscribersLimit(60);
+                  }}
+                  className="w-full min-h-[46px] px-3 py-2 text-sm sm:text-base font-bold border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                >
+                  <option value="all">جميع الشوارع المخصصة</option>
+                  {zones.map((z) => (
+                    <option key={z} value={z}>
+                      {z}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-100 max-h-[58dvh] overflow-y-auto">
+              {visibleRouteSubscribers.map((sub) => {
+                const latestRd =
+                  latestReadingBySub.get(sub.id) ??
+                  (sub.meterNumber
+                    ? latestReadingBySub.get(`meter:${sub.meterNumber}`)
+                    : undefined);
+                const paidSinceRd = paidSinceLatestReadingBySub.get(sub.id) ?? 0;
+                const remainingDebt = Math.max(0, Number(sub.previousDebtYer) || 0);
+                const hasRecordedReading = Boolean(latestRd);
+                const displayBill = latestRd ? latestRd.currentBillYer : 0;
+                const subNum = sub.subscriberNumber || sub.id.replace(/^sub_/, '');
+                const paymentStatusLabel = !hasRecordedReading
+                  ? 'لم يُقرأ بعد'
+                  : remainingDebt === 0
+                    ? 'مسدد كلياً'
+                    : paidSinceRd > 0
+                      ? `سدد ${formatCompactYer(paidSinceRd)}`
+                      : 'غير مسدد';
+
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => selectSubscriber(sub)}
+                    className="w-full min-h-[68px] text-right px-3.5 sm:px-4 py-3 flex items-center justify-between gap-3 hover:bg-teal-50/50 active:bg-teal-50 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div
+                        className={`min-w-[2.75rem] h-10 px-2 rounded-xl flex items-center justify-center text-xs font-extrabold font-mono-nums shrink-0 ${
+                          hasRecordedReading
+                            ? 'bg-emerald-100 text-emerald-900'
+                            : 'bg-slate-100 text-slate-800'
+                        }`}
+                      >
+                        {subNum}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                          {sub.subscriberName}
+                        </div>
+                        <div className="text-xs text-slate-500 flex items-center gap-1.5 flex-wrap">
+                          <span className="truncate">{sub.zoneStreet}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-nums text-slate-700">
+                            الاستهلاك:{' '}
+                            {hasRecordedReading ? formatCompactYer(displayBill) : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-left shrink-0 space-y-0.5">
+                      <div className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono-nums">
+                        {permissions.canViewDebts
+                          ? formatCompactYer(remainingDebt)
+                          : '—'}
+                      </div>
+                      <div
+                        className={`text-[11px] font-bold ${
+                          !hasRecordedReading
+                            ? 'text-slate-500'
+                            : remainingDebt === 0
+                              ? 'text-emerald-700'
+                              : paidSinceRd > 0
+                                ? 'text-sky-700'
+                                : 'text-amber-700'
+                        }`}
+                      >
+                        {paymentStatusLabel}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+
+              {hasMoreRouteSubscribers && (
+                <div className="p-3 bg-slate-50 text-center">
                   <button
                     type="button"
-                    onClick={closeSubscriberWorkspace}
-                    className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                    onClick={() => setVisibleSubscribersLimit((prev) => prev + 60)}
+                    className="min-h-[44px] px-4 py-2 text-xs font-bold text-teal-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-100 cursor-pointer"
                   >
-                    <X className="w-4 h-4" />
+                    عرض المزيد ({routeSubscribers.length - visibleRouteSubscribers.length} مشترك متبقٍ)
                   </button>
+                </div>
+              )}
+
+              {routeSubscribers.length === 0 && (
+                <div className="p-8 text-center space-y-2">
+                  <p className="text-sm font-bold text-slate-700">
+                    لا يوجد مشتركين في نطاق حاراتك المخصصة حالياً.
+                  </p>
+                  {assignedZones.length > 0 && (
+                    <p className="text-xs text-slate-500">
+                      النطاق المخصص: {assignedZones.join('، ')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* 2. شاشة تفاصيل المشترك — 4 تابات ثابتة في الأعلى + شريط سفلي ثابت */}
+      {selectedSubscriber && (
+        <form
+          onSubmit={handleSaveReceiptAndClose}
+          className="fixed inset-0 h-[100dvh] z-40 bg-slate-50 flex flex-col"
+        >
+          {/* شريط أعلى مدمج + التابات الأربعة الثابتة */}
+          <div className="shrink-0 bg-white border-b border-slate-200">
+            <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={closeSubscriberWorkspace}
+                className="min-h-[44px] px-2.5 text-xs sm:text-sm font-bold text-slate-700 hover:text-slate-950 hover:bg-slate-100 rounded-xl inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <ArrowRight className="w-4 h-4" />
+                خط السير
+              </button>
+
+              <div className="min-w-0 flex-1 text-center">
+                <div className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+                  #{selectedSubscriber.subscriberNumber || selectedSubscriber.id.replace(/^sub_/, '')} ·{' '}
+                  {selectedSubscriber.subscriberName}
+                </div>
+                <div className="text-[11px] text-slate-500 truncate font-mono-nums">
+                  {selectedSubscriber.zoneStreet} · عداد {selectedSubscriber.meterNumber || 'بدون عداد'}
                 </div>
               </div>
 
+              {permissions.canViewDebts ? (
+                <div className="text-left shrink-0">
+                  <div className="text-[10px] text-slate-500">المتبقي</div>
+                  <div className="text-xs sm:text-sm font-extrabold text-rose-700 font-mono-nums">
+                    {formatCompactYer(previousDebtYer)}
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={closeSubscriberWorkspace}
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl shrink-0 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+
+            {/* التابات الأربعة الثابتة */}
+            <div className="max-w-4xl w-full mx-auto grid grid-cols-4 border-t border-slate-100 bg-white">
+              {(
+                [
+                  { id: 'reading', label: 'القراءة', icon: Camera },
+                  { id: 'invoice', label: 'الفاتورة', icon: FileText },
+                  { id: 'payment', label: 'السداد', icon: Wallet },
+                  { id: 'messages', label: 'الرسائل والسندات', icon: Receipt },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = activeDetailTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveDetailTab(tab.id)}
+                    className={`min-h-[46px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold whitespace-nowrap inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+                      active
+                        ? 'border-teal-700 text-teal-800 bg-teal-50/50'
+                        : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                    <span className="truncate">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* محتوى التاب النشط */}
+          <div className="flex-1 overflow-y-auto">
+            <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 py-4 space-y-4">
               {!permissions.canRecordReadings && !permissions.canCollectCash ? (
                 <div className="space-y-4">
-                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
                     صلاحيتك الحالية هي قراءة البيانات فقط من قِبل مدير المحطة.
                   </div>
-                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
                     <div className="flex justify-between">
                       <span className="text-slate-600">القراءة السابقة</span>
                       <span className="font-mono-nums font-semibold text-slate-900">
@@ -2203,664 +2244,796 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleSaveReceiptAndClose} className="space-y-4">
-                  {/* 1. التقط صورة العداد */}
-                  {permissions.canRecordReadings && (
-                    <div className="space-y-3">
-                      <div className="relative h-52 rounded-xl bg-slate-900 overflow-hidden flex items-center justify-center border border-slate-800">
-                        {proofPhotoUrl ? (
-                          <img
-                            src={proofPhotoUrl}
-                            alt={`صورة العداد ${selectedSubscriber.meterNumber}`}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="text-center px-4 space-y-2">
-                            <ScanLine className="w-8 h-8 text-teal-400 mx-auto" />
-                            <p className="text-xs text-slate-200 font-medium">
-                              التقط صورة العداد ثم أدخل القراءة يدوياً
-                            </p>
+                <>
+                  {/* تاب 1 — القراءة */}
+                  {activeDetailTab === 'reading' && (
+                    <div className="space-y-3.5">
+                      {/* آخر قراءة مسجلة */}
+                      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 text-xs sm:text-sm space-y-1">
+                        {latestApprovedForSelected ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-slate-600 font-medium">
+                              آخر قراءة مسجلة:{' '}
+                              <span className="font-mono-nums font-extrabold text-teal-800">
+                                {latestApprovedForSelected.previousReading} ←{' '}
+                                {latestApprovedForSelected.currentReading} (
+                                {latestApprovedForSelected.consumptionKwh} ك.و)
+                              </span>
+                            </span>
+                            <span className="text-slate-500 font-mono-nums text-xs">
+                              السابقة للقادمة: {prevReading}
+                              {avg3MonthsKwh > 0 ? ` · متوسط 3 أشهر: ${avg3MonthsKwh}` : ''}
+                            </span>
                           </div>
-                        )}
-
-                        {proofPhotoUrl && (
-                          <div
-                            className={`absolute top-2.5 right-2.5 px-2.5 py-1 rounded-md text-[11px] font-bold shadow-sm ${
-                              currentLocalPhotoEntry?.sentToManager
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-amber-400 text-slate-950'
-                            }`}
-                          >
-                            {currentLocalPhotoEntry?.sentToManager
-                              ? 'تم إرسالها للمدير'
-                              : 'محفوظة في الهاتف'}
+                        ) : (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-slate-600 font-medium">
+                              القراءة السابقة:{' '}
+                              <span className="font-mono-nums font-extrabold text-slate-900">
+                                {prevReading}
+                              </span>
+                            </span>
+                            {avg3MonthsKwh > 0 && (
+                              <span className="text-slate-500 font-mono-nums text-xs">
+                                متوسط 3 أشهر: {avg3MonthsKwh} ك.و.س
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
 
-                      <input
-                        ref={cameraInputRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={handlePhotoUpload}
-                        className="hidden"
-                      />
+                      {permissions.canRecordReadings ? (
+                        <>
+                          {/* منطقة الكاميرا */}
+                          <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5">
+                            <div className="relative h-44 sm:h-52 rounded-xl bg-slate-900 overflow-hidden flex items-center justify-center border border-slate-800">
+                              {proofPhotoUrl ? (
+                                <img
+                                  src={proofPhotoUrl}
+                                  alt={`صورة العداد ${selectedSubscriber.meterNumber}`}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="text-center px-4 space-y-2">
+                                  <ScanLine className="w-8 h-8 text-teal-400 mx-auto" />
+                                  <p className="text-xs text-slate-200 font-medium">
+                                    التقط صورة العداد ثم أدخل القراءة يدوياً
+                                  </p>
+                                </div>
+                              )}
 
-                      {!proofPhotoUrl ? (
-                        <div className="space-y-2">
-                          <button
-                            type="button"
-                            onClick={() => cameraInputRef.current?.click()}
-                            className="w-full min-h-[46px] px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-                          >
-                            <Camera className="w-4 h-4" />
-                            التقط صورة العداد
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setManualNoPhotoMode((prev) => !prev);
-                              setValidationError(null);
-                            }}
-                            className={`w-full min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                              manualNoPhotoMode
-                                ? 'bg-amber-50 border-amber-400 text-amber-950'
-                                : 'bg-slate-50 hover:bg-slate-100 border-slate-300 text-slate-700'
-                            }`}
-                          >
-                            لا يوجد عداد للتصوير - اعتماد يدوي
-                          </button>
-
-                          {manualNoPhotoMode && (
-                            <div className="bg-amber-50/80 border border-amber-300 rounded-xl p-3 space-y-2.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <label className="text-xs font-bold text-amber-950">
-                                  سبب عدم التصوير
-                                </label>
-                                <span className="text-[11px] font-medium text-amber-800">
-                                  يُرسل إشعار تلقائي لمدير المحطة
-                                </span>
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {NO_PHOTO_REASON_PRESETS.map((preset) => (
-                                  <button
-                                    key={preset}
-                                    type="button"
-                                    onClick={() => {
-                                      setNoPhotoReasonInput(preset);
-                                      setValidationError(null);
-                                    }}
-                                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold border cursor-pointer transition-colors ${
-                                      noPhotoReasonInput.trim() === preset
-                                        ? 'bg-amber-600 text-white border-amber-600'
-                                        : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-100'
-                                    }`}
-                                  >
-                                    {preset}
-                                  </button>
-                                ))}
-                              </div>
-                              <input
-                                type="text"
-                                value={noPhotoReasonInput}
-                                onChange={(e) => {
-                                  setNoPhotoReasonInput(e.target.value);
-                                  setValidationError(null);
-                                }}
-                                maxLength={250}
-                                placeholder="اكتب سبب عدم التصوير (مثال: لا يوجد عداد / عداد تالف / المشترك غائب)"
-                                className="w-full min-h-[42px] px-3 py-2 text-xs sm:text-sm font-bold bg-white border border-amber-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                              />
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="space-y-2">
-                          <div className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
-                            تم ربط الصورة بالقراءة الحالية — اضغط اعتماد القراءة لحفظهما معاً.
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void shareMeterPhotoToManager(
-                                  proofPhotoUrl,
-                                  activeFinalReading ?? undefined,
-                                  currentPhotoEntryId,
-                                )
-                              }
-                              className="min-h-[44px] px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Share2 className="w-4 h-4 shrink-0" />
-                              إرسال هذه الصورة للمدير
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void shareAllSavedPhotosToManager()}
-                              className="min-h-[44px] px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Send className="w-4 h-4 shrink-0" />
-                              إرسال كل الصور المحفوظة دفعة واحدة
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {photoStatus && (
-                        <p className="text-xs text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2 font-medium">
-                          {photoStatus}
-                        </p>
-                      )}
-
-                      {!proofPhotoUrl && latestSubscriberLocalPhoto && (
-                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
-                          <div className="flex items-center gap-3">
-                            <img
-                              src={latestSubscriberLocalPhoto.dataUrl}
-                              alt={`آخر صورة محفوظة للعداد ${selectedSubscriber.meterNumber}`}
-                              className="w-14 h-14 rounded-lg object-cover border border-slate-300 shrink-0"
-                            />
-                            <div className="space-y-1 min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className={`text-[11px] font-bold px-2 py-0.5 rounded ${
-                                    latestSubscriberLocalPhoto.sentToManager
-                                      ? 'bg-emerald-100 text-emerald-900'
-                                      : 'bg-amber-100 text-amber-900'
+                              {proofPhotoUrl && (
+                                <div
+                                  className={`absolute top-2.5 right-2.5 px-2.5 py-1 rounded-md text-[11px] font-bold shadow-sm ${
+                                    currentLocalPhotoEntry?.sentToManager
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'bg-amber-400 text-slate-950'
                                   }`}
                                 >
-                                  {latestSubscriberLocalPhoto.sentToManager
+                                  {currentLocalPhotoEntry?.sentToManager
                                     ? 'تم إرسالها للمدير'
                                     : 'محفوظة في الهاتف'}
-                                </span>
-                                {latestSubscriberLocalPhoto.readingValue !==
-                                  undefined && (
-                                  <span className="text-xs font-mono-nums font-bold text-slate-800">
-                                    القراءة:{' '}
-                                    {latestSubscriberLocalPhoto.readingValue}
-                                  </span>
-                                )}
+                                </div>
+                              )}
+                            </div>
+
+                            <input
+                              ref={cameraInputRef}
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              onChange={handlePhotoUpload}
+                              className="hidden"
+                            />
+
+                            {!proofPhotoUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => cameraInputRef.current?.click()}
+                                className="w-full min-h-[48px] px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                              >
+                                <Camera className="w-4 h-4" />
+                                التقط صورة العداد
+                              </button>
+                            ) : (
+                              <div className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                                تم ربط الصورة بالقراءة الحالية — أدخل القراءة واضغط اعتماد القراءة.
                               </div>
-                              <div className="text-[11px] text-slate-500 truncate">
-                                {new Date(
-                                  latestSubscriberLocalPhoto.capturedAt,
-                                ).toLocaleString('ar-YE')}{' '}
-                                · {latestSubscriberLocalPhoto.collectorName}
+                            )}
+
+                            {/* Accordion مغلق افتراضياً للخيارات الثانوية (لا يوجد عداد / الصور المحفوظة / المشاركة) */}
+                            <div className="border border-slate-200 rounded-xl overflow-hidden">
+                              <button
+                                type="button"
+                                onClick={() => setPhotoOptionsOpen((prev) => !prev)}
+                                className="w-full min-h-[44px] px-3 py-2 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-xs font-bold text-slate-700 cursor-pointer"
+                              >
+                                <span>
+                                  {manualNoPhotoMode
+                                    ? `اعتماد يدوي بدون صورة (${trimmedNoPhotoReason || 'حدد السبب'})`
+                                    : 'خيارات إضافية (اعتماد بدون صورة / إرسال الصور للمدير)'}
+                                </span>
+                                {photoOptionsOpen || manualNoPhotoMode ? (
+                                  <ChevronUp className="w-4 h-4 shrink-0" />
+                                ) : (
+                                  <ChevronDown className="w-4 h-4 shrink-0" />
+                                )}
+                              </button>
+
+                              {(photoOptionsOpen || manualNoPhotoMode) && (
+                                <div className="p-3 space-y-3 border-t border-slate-200 bg-white">
+                                  {!proofPhotoUrl && (
+                                    <div className="space-y-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setManualNoPhotoMode((prev) => !prev);
+                                          setValidationError(null);
+                                        }}
+                                        className={`w-full min-h-[42px] px-3 py-2 text-xs font-bold rounded-lg border inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                                          manualNoPhotoMode
+                                            ? 'bg-amber-50 border-amber-400 text-amber-950'
+                                            : 'bg-slate-50 hover:bg-slate-100 border-slate-300 text-slate-700'
+                                        }`}
+                                      >
+                                        لا يوجد عداد للتصوير - اعتماد يدوي
+                                      </button>
+
+                                      {manualNoPhotoMode && (
+                                        <div className="bg-amber-50/80 border border-amber-300 rounded-xl p-3 space-y-2.5">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <label className="text-xs font-bold text-amber-950">
+                                              سبب عدم التصوير
+                                            </label>
+                                            <span className="text-[11px] font-medium text-amber-800">
+                                              يُرسل إشعار تلقائي لمدير المحطة
+                                            </span>
+                                          </div>
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {NO_PHOTO_REASON_PRESETS.map((preset) => (
+                                              <button
+                                                key={preset}
+                                                type="button"
+                                                onClick={() => {
+                                                  setNoPhotoReasonInput(preset);
+                                                  setValidationError(null);
+                                                }}
+                                                className={`px-2.5 py-1.5 rounded-md text-[11px] font-bold border cursor-pointer transition-colors ${
+                                                  noPhotoReasonInput.trim() === preset
+                                                    ? 'bg-amber-600 text-white border-amber-600'
+                                                    : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-100'
+                                                }`}
+                                              >
+                                                {preset}
+                                              </button>
+                                            ))}
+                                          </div>
+                                          <input
+                                            type="text"
+                                            value={noPhotoReasonInput}
+                                            onChange={(e) => {
+                                              setNoPhotoReasonInput(e.target.value);
+                                              setValidationError(null);
+                                            }}
+                                            maxLength={250}
+                                            placeholder="اكتب سبب عدم التصوير"
+                                            className="w-full min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold bg-white border border-amber-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {proofPhotoUrl && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void shareMeterPhotoToManager(
+                                            proofPhotoUrl,
+                                            activeFinalReading ?? undefined,
+                                            currentPhotoEntryId,
+                                          )
+                                        }
+                                        className="min-h-[44px] px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                      >
+                                        <Share2 className="w-4 h-4 shrink-0" />
+                                        إرسال هذه الصورة للمدير
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void shareAllSavedPhotosToManager()}
+                                        className="min-h-[44px] px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                      >
+                                        <Send className="w-4 h-4 shrink-0" />
+                                        إرسال كل الصور المحفوظة دفعة واحدة
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {!proofPhotoUrl && latestSubscriberLocalPhoto && (
+                                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
+                                      <div className="flex items-center gap-3">
+                                        <img
+                                          src={latestSubscriberLocalPhoto.dataUrl}
+                                          alt={`آخر صورة محفوظة للعداد ${selectedSubscriber.meterNumber}`}
+                                          className="w-12 h-12 rounded-lg object-cover border border-slate-300 shrink-0"
+                                        />
+                                        <div className="space-y-0.5 min-w-0 flex-1">
+                                          <div className="text-xs font-bold text-slate-800">
+                                            {latestSubscriberLocalPhoto.sentToManager
+                                              ? 'تم إرسالها للمدير'
+                                              : 'محفوظة في الهاتف'}
+                                            {latestSubscriberLocalPhoto.readingValue !== undefined &&
+                                              ` · القراءة: ${latestSubscriberLocalPhoto.readingValue}`}
+                                          </div>
+                                          <div className="text-[11px] text-slate-500 truncate">
+                                            {new Date(
+                                              latestSubscriberLocalPhoto.capturedAt,
+                                            ).toLocaleString('ar-YE')}{' '}
+                                            · {latestSubscriberLocalPhoto.collectorName}
+                                          </div>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setProofPhotoUrl(latestSubscriberLocalPhoto.dataUrl);
+                                            setProofSizeKb(latestSubscriberLocalPhoto.sizeKb);
+                                            setCurrentPhotoEntryId(latestSubscriberLocalPhoto.id);
+                                            setManualNoPhotoMode(false);
+                                            setNoPhotoReasonInput('');
+                                            setValidationError(null);
+                                          }}
+                                          className="min-h-[38px] px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold rounded-lg cursor-pointer shrink-0"
+                                        >
+                                          ربط بالقراءة
+                                        </button>
+                                      </div>
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void shareMeterPhotoToManager(
+                                              latestSubscriberLocalPhoto.dataUrl,
+                                              latestSubscriberLocalPhoto.readingValue,
+                                              latestSubscriberLocalPhoto.id,
+                                              latestSubscriberLocalPhoto.meterNumber,
+                                              latestSubscriberLocalPhoto.subscriberName,
+                                            )
+                                          }
+                                          className="min-h-[40px] px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                        >
+                                          <Share2 className="w-3.5 h-3.5 shrink-0" />
+                                          إرسال هذه الصورة للمدير
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => void shareAllSavedPhotosToManager()}
+                                          className="min-h-[40px] px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                        >
+                                          <Send className="w-3.5 h-3.5 shrink-0" />
+                                          إرسال كل الصور المحفوظة دفعة واحدة
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {!proofPhotoUrl &&
+                                    !latestSubscriberLocalPhoto &&
+                                    latestSubscriberLocalPhotoReading?.photoUrl && (
+                                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
+                                        <div className="flex items-center gap-3">
+                                          <img
+                                            src={latestSubscriberLocalPhotoReading.photoUrl}
+                                            alt={`آخر صورة محفوظة للعداد ${selectedSubscriber.meterNumber}`}
+                                            className="w-12 h-12 rounded-lg object-cover border border-slate-300 shrink-0"
+                                          />
+                                          <div className="space-y-0.5 flex-1">
+                                            <div className="text-xs font-bold text-slate-800">
+                                              محفوظة في الهاتف · القراءة:{' '}
+                                              {latestSubscriberLocalPhotoReading.currentReading}
+                                            </div>
+                                            <div className="text-[11px] text-slate-500">
+                                              {new Date(
+                                                latestSubscriberLocalPhotoReading.recordedAt,
+                                              ).toLocaleString('ar-YE')}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void shareMeterPhotoToManager(
+                                                latestSubscriberLocalPhotoReading.photoUrl,
+                                                latestSubscriberLocalPhotoReading.currentReading,
+                                              )
+                                            }
+                                            className="min-h-[40px] px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                          >
+                                            <Share2 className="w-3.5 h-3.5 shrink-0" />
+                                            إرسال هذه الصورة للمدير
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => void shareAllSavedPhotosToManager()}
+                                            className="min-h-[40px] px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                          >
+                                            <Send className="w-3.5 h-3.5 shrink-0" />
+                                            إرسال كل الصور المحفوظة دفعة واحدة
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+
+                                  {photoStatus && (
+                                    <p className="text-xs text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2 font-medium">
+                                      {photoStatus}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* حقل: القراءة النهائية المعتمدة */}
+                          <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2">
+                            <label className="block text-xs sm:text-sm font-bold text-slate-800">
+                              القراءة النهائية المعتمدة
+                            </label>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              step="any"
+                              min={0}
+                              value={finalReadingInput}
+                              onChange={(e) => {
+                                setFinalReadingInput(e.target.value);
+                                setValidationError(null);
+                                setOcrHint(null);
+                                if (activeApprovedSession) {
+                                  setApprovedReadingSession(null);
+                                }
+                              }}
+                              placeholder="أدخل القراءة يدوياً"
+                              className="w-full min-h-[50px] px-4 py-2.5 text-xl font-extrabold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-xl bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
+                            {ocrHint && (
+                              <p className="text-[11px] text-amber-800 font-medium">
+                                {ocrHint}
+                              </p>
+                            )}
+                          </div>
+
+                          {isClosedHouseZero && (
+                            <div className="bg-sky-50 border border-sky-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs text-sky-900">
+                              <span className="font-bold">
+                                حالة القراءة: استهلاك صفر - بيت مغلق
+                              </span>
+                              <span>تساوي السابقة ({prevReading})</span>
+                            </div>
+                          )}
+
+                          {isLowerThanPrev && (
+                            <div className="bg-amber-50 border border-amber-300 rounded-xl px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
+                              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                              <span>
+                                القراءة ({activeFinalReading}) أقل من السابقة ({prevReading}) — عند الاعتماد سيُطلب تحديد السبب لموافقة المدير.
+                              </span>
+                            </div>
+                          )}
+
+                          {isHighConsumptionWarning && (
+                            <div className="bg-amber-50 border border-amber-300 rounded-xl px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
+                              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                              <span>
+                                تنبيه: الاستهلاك ({consumptionKwh} ك.و.س) أعلى من 3 أضعاف متوسط آخر 3 أشهر ({avg3MonthsKwh} ك.و.س).
+                              </span>
+                            </div>
+                          )}
+
+                          {activeApprovedSession && (
+                            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
+                              <span className="inline-flex items-center gap-1.5 font-bold">
+                                <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                                تم اعتماد القراءة ({activeApprovedSession.currentReading}) وحساب الفاتورة.
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveDetailTab('invoice')}
+                                  className="px-2.5 py-1.5 bg-white border border-emerald-300 rounded-lg font-bold text-emerald-900 cursor-pointer"
+                                >
+                                  عرض الفاتورة
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveDetailTab('payment')}
+                                  className="px-2.5 py-1.5 bg-emerald-700 text-white rounded-lg font-bold cursor-pointer"
+                                >
+                                  تسجيل السداد
+                                </button>
                               </div>
                             </div>
+                          )}
+
+                          {/* زر: إعادة التقاط + زر: اعتماد القراءة */}
+                          <div className="grid grid-cols-2 gap-3">
                             <button
                               type="button"
-                              onClick={() => {
-                                setProofPhotoUrl(latestSubscriberLocalPhoto.dataUrl);
-                                setProofSizeKb(latestSubscriberLocalPhoto.sizeKb);
-                                setCurrentPhotoEntryId(latestSubscriberLocalPhoto.id);
-                                setManualNoPhotoMode(false);
-                                setNoPhotoReasonInput('');
+                              onClick={handleRecapture}
+                              className="min-h-[48px] py-3 px-4 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                              إعادة التقاط
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleApproveReadingOnly()}
+                              disabled={
+                                !hasPhotoOrManualReason ||
+                                activeFinalReading === null ||
+                                Boolean(activeApprovedSession)
+                              }
+                              className="min-h-[48px] py-3 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              اعتماد القراءة
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
+                          صلاحيتك الحالية مخصصة للتحصيل فقط بدون تسجيل قراءات. يمكنك الانتقال لتبويب «السداد».
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* تاب 2 — الفاتورة */}
+                  {activeDetailTab === 'invoice' && (
+                    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3 text-sm">
+                      {isViewingLatestSavedReading && latestApprovedForSelected && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200 text-xs font-bold text-teal-900">
+                          <span className="font-mono-nums">
+                            آخر قراءة محفوظة: {latestApprovedForSelected.previousReading} ←{' '}
+                            {latestApprovedForSelected.currentReading}
+                          </span>
+                          <span className="text-slate-500 font-medium">
+                            {new Date(latestApprovedForSelected.recordedAt).toLocaleString('ar-YE')}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="flex justify-between items-center py-1">
+                        <span className="text-slate-600">الاستهلاك المحسوب</span>
+                        <span className="font-mono-nums font-bold text-slate-900">
+                          {isViewingLatestSavedReading
+                            ? latestApprovedForSelected!.isClosedHouseZero
+                              ? '0 ك.و.س (بيت مغلق)'
+                              : formatKwh(smsConsumptionKwh)
+                            : isClosedHouseZero
+                              ? '0 ك.و.س (بيت مغلق)'
+                              : formatKwh(smsConsumptionKwh)}
+                        </span>
+                      </div>
+
+                      <div className="flex justify-between items-center py-1">
+                        <span className="text-slate-600">
+                          مبلغ الاستهلاك ({formatCompactYer(smsKwhPriceYer)} / ك.و.س)
+                        </span>
+                        <span className="font-mono-nums font-bold text-slate-900">
+                          {formatYer(smsCurrentBillYer)}
+                        </span>
+                      </div>
+
+                      <div className="flex justify-between items-center py-1">
+                        <span className="text-slate-600">
+                          الفاتورة الحالية (ثابتة لا تتغير بالسداد)
+                        </span>
+                        <span className="font-mono-nums font-bold text-teal-800">
+                          {formatYer(invoiceTabCurrentInvoiceYer)}
+                        </span>
+                      </div>
+
+                      {(permissions.canViewDebts || cashPaidYer > 0 || alreadyPaidOnLatestYer > 0) && (
+                        <>
+                          <div className="flex justify-between items-center py-1">
+                            <span className="text-slate-600">المتأخرات القديمة المتبقية</span>
+                            <span className="font-mono-nums font-semibold text-slate-900">
+                              {formatYer(invoiceTabOldArrearsYer)}
+                            </span>
+                          </div>
+
+                          <div className="flex justify-between items-center py-1">
+                            <span className="text-slate-600">متأخرات الدورة الحالية المتبقية</span>
+                            <span className="font-mono-nums font-semibold text-slate-900">
+                              {formatYer(invoiceTabCurrentCycleArrearsYer)}
+                            </span>
+                          </div>
+
+                          <div className="flex justify-between items-center py-1 text-emerald-700 font-semibold">
+                            <span>المدفوع مسبقاً بعد القراءة</span>
+                            <span className="font-mono-nums">
+                              {formatYer(invoiceTabAlreadyPaidYer)}
+                            </span>
+                          </div>
+
+                          {permissions.canCollectCash && cashPaidYer > 0 && (
+                            <div className="flex justify-between items-center py-1 text-emerald-700 font-bold">
+                              <span>المدفوع نقداً في السند الحالي</span>
+                              <span className="font-mono-nums" dir="ltr">
+                                - {formatYer(cashPaidYer)}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="border-t border-slate-200 pt-3 flex justify-between items-center text-base font-extrabold">
+                            <span className="text-slate-900">المتبقي النهائي بعد السداد</span>
+                            <span className="font-mono-nums text-teal-800 text-lg">
+                              {formatYer(smsRemainingBalanceYer)}
+                            </span>
+                          </div>
+
+                          {(selectedSubscriberBreakdown?.creditBalanceYer ?? 0) > 0 && (
+                            <div className="flex justify-between items-center text-xs font-bold text-emerald-700 pt-1">
+                              <span>رصيد دائن للمشترك</span>
+                              <span className="font-mono-nums">
+                                {formatYer(selectedSubscriberBreakdown!.creditBalanceYer)}
+                              </span>
+                            </div>
+                          )}
+
+                          {cashPaidYer > totalBeforeCashYer && (
+                            <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                              تنبيه: المبلغ المدفوع ({formatYer(cashPaidYer)}) أكبر من الإجمالي ({formatYer(totalBeforeCashYer)}).
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* تاب 3 — السداد */}
+                  {activeDetailTab === 'payment' && (
+                    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+                      {permissions.canCollectCash ? (
+                        <>
+                          <div>
+                            <label className="block text-sm font-bold text-slate-800 mb-2">
+                              سند قبض فوري — المدفوع نقداً (ر.ي)
+                            </label>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={0}
+                              value={cashPaidInput}
+                              onChange={(e) => {
+                                setCashPaidInput(e.target.value);
                                 setValidationError(null);
                               }}
-                              className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold rounded-lg cursor-pointer shrink-0"
-                            >
-                              ربط بالقراءة
-                            </button>
+                              placeholder="0 (اختياري)"
+                              className="w-full min-h-[54px] px-4 py-3 text-2xl font-extrabold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-600"
+                            />
                           </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void shareMeterPhotoToManager(
-                                  latestSubscriberLocalPhoto.dataUrl,
-                                  latestSubscriberLocalPhoto.readingValue,
-                                  latestSubscriberLocalPhoto.id,
-                                  latestSubscriberLocalPhoto.meterNumber,
-                                  latestSubscriberLocalPhoto.subscriberName,
-                                )
-                              }
-                              className="min-h-[40px] px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Share2 className="w-3.5 h-3.5 shrink-0" />
-                              إرسال هذه الصورة للمدير
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void shareAllSavedPhotosToManager()}
-                              className="min-h-[40px] px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Send className="w-3.5 h-3.5 shrink-0" />
-                              إرسال كل الصور المحفوظة دفعة واحدة
-                            </button>
-                          </div>
-                        </div>
-                      )}
 
-                      {!proofPhotoUrl &&
-                        !latestSubscriberLocalPhoto &&
-                        latestSubscriberLocalPhotoReading?.photoUrl && (
-                          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
-                            <div className="flex items-center gap-3">
-                              <img
-                                src={latestSubscriberLocalPhotoReading.photoUrl}
-                                alt={`آخر صورة محفوظة للعداد ${selectedSubscriber.meterNumber}`}
-                                className="w-14 h-14 rounded-lg object-cover border border-slate-300 shrink-0"
-                              />
-                              <div className="space-y-1 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-[11px] font-bold bg-amber-100 text-amber-900 px-2 py-0.5 rounded">
-                                    محفوظة في الهاتف
-                                  </span>
-                                  <span className="text-xs font-mono-nums font-bold text-slate-800">
-                                    القراءة:{' '}
-                                    {
-                                      latestSubscriberLocalPhotoReading.currentReading
-                                    }
-                                  </span>
-                                </div>
-                                <div className="text-[11px] text-slate-500">
-                                  {new Date(
-                                    latestSubscriberLocalPhotoReading.recordedAt,
-                                  ).toLocaleString('ar-YE')}
-                                </div>
-                              </div>
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void shareMeterPhotoToManager(
-                                    latestSubscriberLocalPhotoReading.photoUrl,
-                                    latestSubscriberLocalPhotoReading.currentReading,
-                                  )
-                                }
-                                className="min-h-[40px] px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                              >
-                                <Share2 className="w-3.5 h-3.5 shrink-0" />
-                                إرسال هذه الصورة للمدير
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void shareAllSavedPhotosToManager()
-                                }
-                                className="min-h-[40px] px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                              >
-                                <Send className="w-3.5 h-3.5 shrink-0" />
-                                إرسال كل الصور المحفوظة دفعة واحدة
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                    </div>
-                  )}
-
-                  {/* 2. القراءة النهائية المعتمدة */}
-                  {permissions.canRecordReadings && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        القراءة النهائية المعتمدة
-                      </label>
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        step="any"
-                        min={0}
-                        value={finalReadingInput}
-                        onChange={(e) => {
-                          setFinalReadingInput(e.target.value);
-                          setValidationError(null);
-                          setOcrHint(null);
-                          if (activeApprovedSession) {
-                            setApprovedReadingSession(null);
-                          }
-                        }}
-                        placeholder="أدخل القراءة يدوياً"
-                        className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                      />
-                      {ocrHint && (
-                        <p className="text-[11px] text-amber-800 font-medium mt-1">
-                          {ocrHint}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Warnings / Validation */}
-                  {isClosedHouseZero && (
-                    <div className="bg-sky-50 border border-sky-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between text-xs text-sky-900">
-                      <span className="font-bold">
-                        حالة القراءة: استهلاك صفر - بيت مغلق
-                      </span>
-                      <span>القراءة الجديدة تساوي السابقة تماماً ({prevReading})</span>
-                    </div>
-                  )}
-
-                  {isLowerThanPrev && (
-                    <div className="bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-                      <span>
-                        القراءة ({activeFinalReading}) أقل من السابقة ({prevReading}) — عند الاعتماد سيُطلب تحديد السبب لموافقة المدير.
-                      </span>
-                    </div>
-                  )}
-
-                  {isHighConsumptionWarning && (
-                    <div className="bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                      <span>
-                        تنبيه: الاستهلاك ({consumptionKwh} ك.و.س) أعلى من 3 أضعاف متوسط آخر 3 أشهر ({avg3MonthsKwh} ك.و.س).
-                      </span>
-                    </div>
-                  )}
-
-                  {validationError && (
-                    <p className="text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-                      {validationError}
-                    </p>
-                  )}
-
-                  {/* 3. أزرار القراءة في صف واحد فوق سند القبض: [إعادة التقاط] [اعتماد القراءة] */}
-                  {permissions.canRecordReadings && (
-                    <div className="grid grid-cols-2 gap-3">
-                      <button
-                        type="button"
-                        onClick={handleRecapture}
-                        className="min-h-[48px] py-3 px-4 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                        إعادة التقاط
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleApproveReadingOnly()}
-                        disabled={
-                          !hasPhotoOrManualReason ||
-                          activeFinalReading === null ||
-                          Boolean(activeApprovedSession)
-                        }
-                        className="min-h-[48px] py-3 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-bold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        اعتماد القراءة
-                      </button>
-                    </div>
-                  )}
-
-                  {/* 4. سند قبض فوري — المدفوع نقداً (ر.ي) — اختياري */}
-                  {permissions.canCollectCash && (
-                    <div className="pt-1 border-t border-slate-100">
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        سند قبض فوري — المدفوع نقداً (ر.ي)
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={cashPaidInput}
-                        onChange={(e) => setCashPaidInput(e.target.value)}
-                        placeholder="0 (اختياري)"
-                        className="w-full min-h-[48px] px-3.5 py-2.5 text-lg sm:text-xl font-bold font-mono-nums placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
-                      />
-                    </div>
-                  )}
-
-                  {/* 5-8: الاستهلاك المحسوب، مبلغ الاستهلاك، المتأخرات السابقة، الإجمالي المستحق */}
-                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
-                    {isViewingLatestSavedReading && latestApprovedForSelected && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 text-xs font-bold text-teal-900">
-                        <span>
-                          آخر قراءة محفوظة: {latestApprovedForSelected.previousReading} ←{' '}
-                          {latestApprovedForSelected.currentReading}
-                        </span>
-                        <span className="text-slate-600 font-medium">
-                          {new Date(latestApprovedForSelected.recordedAt).toLocaleString('ar-YE')}
-                        </span>
-                      </div>
-                    )}
-                    {/* 5. الاستهلاك المحسوب */}
-                    <div className="flex justify-between">
-                      <span className="text-slate-600">الاستهلاك المحسوب</span>
-                      <span className="font-mono-nums font-semibold text-slate-900">
-                        {isViewingLatestSavedReading
-                          ? latestApprovedForSelected!.isClosedHouseZero
-                            ? '0 ك.و.س (بيت مغلق)'
-                            : formatKwh(smsConsumptionKwh)
-                          : isClosedHouseZero
-                            ? '0 ك.و.س (بيت مغلق)'
-                            : formatKwh(smsConsumptionKwh)}
-                      </span>
-                    </div>
-                    {/* 6. مبلغ الاستهلاك */}
-                    <div className="flex justify-between">
-                      <span className="text-slate-600">
-                        مبلغ الاستهلاك (
-                        {formatCompactYer(smsKwhPriceYer)} / ك.و.س)
-                      </span>
-                      <span className="font-mono-nums font-semibold text-slate-900">
-                        {formatYer(smsCurrentBillYer)}
-                      </span>
-                    </div>
-                    {(permissions.canViewDebts || cashPaidYer > 0 || alreadyPaidOnLatestYer > 0) && (
-                      <>
-                        {isViewingLatestSavedReading && selectedSubscriberBreakdown ? (
-                          <>
-                            <div className="flex justify-between">
-                              <span className="text-slate-600">
-                                الفاتورة الحالية (ثابتة لا تتغير بالسداد)
-                              </span>
-                              <span className="font-mono-nums font-semibold text-teal-800">
-                                {formatYer(selectedSubscriberBreakdown.immutableCurrentInvoiceYer)}
+                          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+                            <div className="flex justify-between items-center">
+                              <span className="text-slate-600">الإجمالي المستحق قبل السداد</span>
+                              <span className="font-mono-nums font-bold text-slate-900">
+                                {formatYer(totalBeforeCashYer)}
                               </span>
                             </div>
-                            <div className="flex justify-between">
-                              <span className="text-slate-600">المتأخرات القديمة المتبقية</span>
-                              <span className="font-mono-nums text-slate-800">
-                                {formatYer(selectedSubscriberBreakdown.remainingOldArrearsYer)}
+                            <div className="flex justify-between items-center text-emerald-700 font-bold">
+                              <span>المدفوع نقداً</span>
+                              <span className="font-mono-nums" dir="ltr">
+                                - {formatYer(cashPaidYer)}
                               </span>
                             </div>
-                            <div className="flex justify-between">
-                              <span className="text-slate-600">متأخرات الدورة الحالية المتبقية</span>
-                              <span className="font-mono-nums text-slate-800">
-                                {formatYer(selectedSubscriberBreakdown.remainingCurrentCycleArrearsYer)}
+                            <div className="border-t border-slate-200 pt-2.5 flex justify-between items-center">
+                              <span className="font-extrabold text-slate-900">
+                                المتبقي بعد السداد مباشرة
+                              </span>
+                              <span className="text-xl font-extrabold font-mono-nums text-teal-800">
+                                {formatYer(smsRemainingBalanceYer)}
                               </span>
                             </div>
-                          </>
-                        ) : (
-                          /* 7. المتأخرات السابقة */
-                          <div className="flex justify-between">
-                            <span className="text-slate-600">المتأخرات السابقة</span>
-                            <span className="font-mono-nums text-slate-800">
-                              {formatYer(smsArrearsBeforeReadingYer)}
-                            </span>
                           </div>
-                        )}
-                        {isViewingLatestSavedReading && alreadyPaidOnLatestYer > 0 && (
-                          <div className="flex justify-between text-sm font-semibold text-emerald-700">
-                            <span>المدفوع مسبقاً بعد القراءة (ينقص المتأخرات فقط)</span>
-                            <span className="font-mono-nums" dir="ltr">
-                              - {formatYer(alreadyPaidOnLatestYer)}
-                            </span>
-                          </div>
-                        )}
-                        {permissions.canCollectCash && cashPaidYer > 0 && (
-                          <div className="flex justify-between text-sm font-bold text-emerald-700">
-                            <span>المدفوع نقداً</span>
-                            <span className="font-mono-nums" dir="ltr">
-                              - {formatYer(cashPaidYer)}
-                            </span>
-                          </div>
-                        )}
-                        {/* 8. الإجمالي المستحق = المتأخرات + مبلغ الاستهلاك - المدفوع نقداً */}
-                        <div className="border-t border-slate-200 pt-2.5 flex justify-between text-base font-extrabold">
-                          <span className="text-slate-900">
-                            المتبقي النهائي بعد السداد
-                          </span>
-                          <span className="font-mono-nums text-teal-800">
-                            {formatYer(smsRemainingBalanceYer)}
-                          </span>
-                        </div>
-                        {(selectedSubscriberBreakdown?.creditBalanceYer ?? 0) > 0 && (
-                          <div className="flex justify-between text-xs font-bold text-emerald-700">
-                            <span>رصيد دائن للمشترك</span>
-                            <span className="font-mono-nums">
-                              {formatYer(selectedSubscriberBreakdown!.creditBalanceYer)}
-                            </span>
-                          </div>
-                        )}
-                        {cashPaidYer > totalBeforeCashYer && (
-                          <p className="text-[11px] font-medium text-amber-800">
-                            تنبيه: المبلغ المدفوع ({formatYer(cashPaidYer)}) أكبر من الإجمالي ({formatYer(totalBeforeCashYer)}).
-                          </p>
-                        )}
-                      </>
-                    )}
-                  </div>
 
-                  {/* Invoice & SMS sharing */}
-                  {permissions.canSendInvoices && (
-                    <div className="border border-teal-200 bg-teal-50/70 rounded-xl p-4 space-y-3">
-                      <div className="flex flex-wrap items-center gap-1.5 pb-1">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSmsType('reading')}
-                          className={`px-2.5 py-1 text-[11px] font-bold border rounded-md cursor-pointer ${
-                            selectedSmsType === 'reading'
-                              ? 'bg-teal-700 border-teal-700 text-white'
-                              : 'bg-white border-teal-300 text-teal-900 hover:bg-teal-50'
-                          }`}
-                        >
-                          رسالة القراءة
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSmsType('payment')}
-                          className={`px-2.5 py-1 text-[11px] font-bold border rounded-md cursor-pointer ${
-                            selectedSmsType === 'payment'
-                              ? 'bg-teal-700 border-teal-700 text-white'
-                              : 'bg-white border-teal-300 text-teal-900 hover:bg-teal-50'
-                          }`}
-                        >
-                          رسالة السداد
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSmsType('reminder')}
-                          className={`px-2.5 py-1 text-[11px] font-bold border rounded-md cursor-pointer ${
-                            selectedSmsType === 'reminder'
-                              ? 'bg-amber-600 border-amber-600 text-white'
-                              : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-50'
-                          }`}
-                        >
-                          تنبيه السداد المتأخر
-                        </button>
-                      </div>
-
-                      <p className="text-xs text-slate-800 leading-relaxed bg-white border border-teal-100 rounded-lg p-3 whitespace-pre-line">
-                        {smsMessageText}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <a
-                          href={getSmsInvoiceUrl(
-                            selectedSubscriber.phone,
-                            smsMessageText,
+                          {cashPaidYer > totalBeforeCashYer && (
+                            <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                              ملاحظة: المبلغ المدفوع أكبر من المستحق بفارق{' '}
+                              <span className="font-mono-nums font-bold">
+                                {formatYer(cashPaidYer - totalBeforeCashYer)}
+                              </span>
+                              .
+                            </p>
                           )}
-                          className="min-h-[44px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium rounded-lg inline-flex items-center gap-2"
-                        >
-                          <MessageSquare className="w-4 h-4" />
-                          إرسال رسالة SMS
-                        </a>
-                        <button
-                          type="button"
-                          onClick={copyInvoice}
-                          className="min-h-[44px] px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-medium rounded-lg inline-flex items-center gap-2 cursor-pointer"
-                        >
-                          <Copy className="w-4 h-4" />
-                          {copiedInvoice ? 'تم النسخ' : 'نسخ نص الفاتورة'}
-                        </button>
-                      </div>
+                        </>
+                      ) : (
+                        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
+                          صلاحيتك الحالية لا تشمل استلام المدفوعات النقدية.
+                        </div>
+                      )}
                     </div>
                   )}
 
-                  {/* 9. الزر السفلي: حفظ السند وإغلاق */}
-                  <button
-                    type="submit"
-                    className="w-full min-h-[50px] py-3 px-4 bg-teal-700 hover:bg-teal-800 text-white text-sm font-bold rounded-lg transition-colors cursor-pointer"
-                  >
-                    حفظ السند وإغلاق
-                  </button>
-                </form>
+                  {/* تاب 4 — الرسائل والسندات */}
+                  {activeDetailTab === 'messages' && (
+                    <div className="space-y-4">
+                      {permissions.canSendInvoices ? (
+                        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSmsType('reading')}
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                                selectedSmsType === 'reading'
+                                  ? 'bg-teal-700 border-teal-700 text-white'
+                                  : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
+                              }`}
+                            >
+                              رسالة القراءة
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSmsType('payment')}
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                                selectedSmsType === 'payment'
+                                  ? 'bg-teal-700 border-teal-700 text-white'
+                                  : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
+                              }`}
+                            >
+                              رسالة السداد
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSmsType('reminder')}
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                                selectedSmsType === 'reminder'
+                                  ? 'bg-amber-600 border-amber-600 text-white'
+                                  : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-50'
+                              }`}
+                            >
+                              تنبيه السداد المتأخر
+                            </button>
+                          </div>
+
+                          <p className="text-xs sm:text-sm text-slate-800 leading-relaxed bg-slate-50 border border-slate-200 rounded-xl p-3 whitespace-pre-line">
+                            {smsMessageText}
+                          </p>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <a
+                              href={getSmsInvoiceUrl(
+                                selectedSubscriber.phone,
+                                smsMessageText,
+                              )}
+                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2"
+                            >
+                              <MessageSquare className="w-4 h-4" />
+                              إرسال رسالة SMS
+                            </a>
+                            <button
+                              type="button"
+                              onClick={copyInvoice}
+                              className="min-h-[46px] px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                              <Copy className="w-4 h-4" />
+                              {copiedInvoice ? 'تم النسخ' : 'نسخ نص الفاتورة'}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
+                          صلاحيتك الحالية لا تشمل إرسال رسائل الفواتير.
+                        </div>
+                      )}
+
+                      {/* Accordion مغلق افتراضياً — جدول سندات القبض المسجلة */}
+                      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setReceiptsAccordionOpen((prev) => !prev)}
+                          className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between gap-2 text-right hover:bg-slate-50 transition-colors cursor-pointer"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-bold text-slate-900">
+                            <span>
+                              سندات القبض المسجلة ({myCollectorReceipts.length})
+                            </span>
+                            <span aria-hidden="true" className="text-slate-400">
+                              ·
+                            </span>
+                            <span className="font-mono-nums text-emerald-800">
+                              الإجمالي: {formatYer(myCollectorKpis.totalReceiptsYer)}
+                            </span>
+                          </div>
+                          {receiptsAccordionOpen ? (
+                            <ChevronUp className="w-4 h-4 text-slate-600 shrink-0" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 text-slate-600 shrink-0" />
+                          )}
+                        </button>
+
+                        {receiptsAccordionOpen && (
+                          <div className="border-t border-slate-200 overflow-x-auto max-h-[280px] overflow-y-auto">
+                            <table className="w-full text-xs sm:text-sm text-right">
+                              <thead className="bg-slate-50 text-slate-600 text-xs border-b border-slate-200 sticky top-0">
+                                <tr>
+                                  <th className="py-2.5 px-3 font-bold">المشترك</th>
+                                  <th className="py-2.5 px-3 font-bold">العداد</th>
+                                  <th className="py-2.5 px-3 font-bold">المبلغ المقبوض</th>
+                                  <th className="py-2.5 px-3 font-bold">المتبقي بعد السداد</th>
+                                  <th className="py-2.5 px-3 font-bold">المحصّل</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {myCollectorReceipts.slice(0, 100).map((rc) => (
+                                  <tr key={rc.id} className="hover:bg-slate-50/70">
+                                    <td className="py-2.5 px-3">
+                                      <div className="font-bold text-slate-900">
+                                        #{rc.subscriberId.replace(/^sub_/, '')} · {rc.subscriberName}
+                                      </div>
+                                      <div className="text-[11px] font-mono-nums text-slate-500">
+                                        {new Date(rc.paidAt).toLocaleString('ar-YE')}
+                                      </div>
+                                    </td>
+                                    <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                                      {rc.meterNumber || '—'}
+                                    </td>
+                                    <td className="py-2.5 px-3 font-mono-nums font-extrabold text-emerald-700">
+                                      {formatYer(rc.amountPaidYer)}
+                                    </td>
+                                    <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                                      {formatYer(rc.remainingBalanceYer)}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-xs font-semibold text-teal-800">
+                                      {rc.collectorName || resolvedCollectorName}
+                                    </td>
+                                  </tr>
+                                ))}
+                                {myCollectorReceipts.length === 0 && (
+                                  <tr>
+                                    <td
+                                      colSpan={5}
+                                      className="py-6 text-center text-xs text-slate-500"
+                                    >
+                                      لم تسجّل أي سندات قبض نقدية لمشتركيك بعد.
+                                    </td>
+                                  </tr>
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
-            </>
-          ) : (
-            <div className="py-12 text-center text-slate-500 text-sm">
-              {routeSubscribers.length > 0
-                ? 'اختر مشتركاً من القائمة لبدء القراءة أو سند القبض.'
-                : 'لا يوجد مشتركين في خط السير حالياً.'}
             </div>
-          )}
-        </section>
-      </div>
-
-      {/* Personal Collector Receipts Log (ONLY receipts recorded by THIS collector) */}
-      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              سندات القبض المسجّلة بواسطتي ({myCollectorReceipts.length})
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              يظهر هنا سجل التحصيل الخاص بك فقط بمشتركيك مع تاريخ السداد والمبلغ المتبقي بعد السداد
-            </p>
           </div>
-          <span className="px-3 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-extrabold font-mono-nums">
-            الإجمالي: {formatYer(myCollectorKpis.totalReceiptsYer)}
-          </span>
-        </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs sm:text-sm text-right">
-            <thead className="bg-slate-50 text-slate-600 text-xs border-b border-slate-200">
-              <tr>
-                <th className="py-2.5 px-3 font-bold">التاريخ والوقت</th>
-                <th className="py-2.5 px-3 font-bold">المشترك</th>
-                <th className="py-2.5 px-3 font-bold">العداد</th>
-                <th className="py-2.5 px-3 font-bold">المبلغ المقبوض</th>
-                <th className="py-2.5 px-3 font-bold">المتبقي بعد السداد</th>
-                <th className="py-2.5 px-3 font-bold">المحصّل</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {myCollectorReceipts.slice(0, 100).map((rc) => (
-                <tr key={rc.id} className="hover:bg-slate-50/70">
-                  <td className="py-2.5 px-3 font-mono-nums text-xs text-slate-600 whitespace-nowrap">
-                    {new Date(rc.paidAt).toLocaleString('ar-YE')}
-                  </td>
-                  <td className="py-2.5 px-3 font-bold text-slate-900">
-                    #{rc.subscriberId.replace(/^sub_/, '')} · {rc.subscriberName}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono-nums text-slate-700">
-                    {rc.meterNumber || '—'}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono-nums font-extrabold text-emerald-700">
-                    {formatYer(rc.amountPaidYer)}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono-nums text-slate-700">
-                    {formatYer(rc.remainingBalanceYer)}
-                  </td>
-                  <td className="py-2.5 px-3 text-xs font-semibold text-teal-800">
-                    {rc.collectorName || resolvedCollectorName}
-                  </td>
-                </tr>
-              ))}
-              {myCollectorReceipts.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="py-6 text-center text-xs text-slate-500">
-                    لم تسجّل أي سندات قبض نقدية لمشتركيك بعد.
-                  </td>
-                </tr>
+          {/* الشريط السفلي الثابت دائماً — زر واحد فقط: حفظ السند وإغلاق */}
+          <div className="shrink-0 bg-white border-t border-slate-200 px-3 sm:px-6 py-2.5 safe-bottom">
+            <div className="max-w-4xl w-full mx-auto space-y-2">
+              {validationError && (
+                <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                  {validationError}
+                </p>
               )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              {(permissions.canRecordReadings || permissions.canCollectCash) && (
+                <button
+                  type="submit"
+                  className="w-full min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 text-white text-sm sm:text-base font-extrabold rounded-xl transition-colors cursor-pointer"
+                >
+                  حفظ السند وإغلاق
+                </button>
+              )}
+            </div>
+          </div>
+        </form>
+      )}
 
       {/* Lower-Than-Previous Reading Modal */}
       {lowerModalOpen && selectedSubscriber && (
