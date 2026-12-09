@@ -557,7 +557,13 @@ export function computeSubscriberStatement(params: {
     .filter((e) => e.entryType !== 'opening_balance')
     .sort(compareLedgerChronologicalAsc);
 
-  let openingBalanceYer = 0;
+  const initDebt = Math.max(0, Number(params.subscriber?.previousDebtYer) || 0);
+  const initCredit = Math.max(0, Number(params.subscriber?.creditBalanceYer) || 0);
+  const netOpening = initDebt - initCredit;
+  const openingDebit = netOpening > 0 ? netOpening : 0;
+  const openingCredit = netOpening < 0 ? Math.abs(netOpening) : 0;
+
+  let openingBalanceYer = Math.max(0, openingDebit);
   let openingEntry: LedgerEntry;
 
   if (explicitOpenings.length > 0) {
@@ -568,10 +574,7 @@ export function computeSubscriberStatement(params: {
     );
   } else {
     if (movements.length === 0) {
-      openingBalanceYer = Math.max(
-        0,
-        Math.round(Number(params.subscriber?.previousDebtYer) || 0),
-      );
+      openingBalanceYer = openingDebit;
     } else {
       const first = movements[0];
       const matchedPay = first.refId ? paymentById.get(first.refId) : undefined;
@@ -639,10 +642,10 @@ export function computeSubscriberStatement(params: {
         params.subscriber?.subscriberName || `مشترك #${targetSubNum}`,
       entryType: 'opening_balance',
       date: openingDateIso,
-      description: 'الرصيد الافتتاحي',
-      debitYer: openingBalanceYer,
-      creditYer: 0,
-      balanceAfterYer: openingBalanceYer,
+      description: openingCredit > 0 && openingDebit === 0 ? 'الرصيد الافتتاحي (رصيد دائن سابق)' : 'الرصيد الافتتاحي',
+      debitYer: openingDebit > 0 ? openingDebit : (openingCredit > 0 ? 0 : openingBalanceYer),
+      creditYer: openingCredit,
+      balanceAfterYer: 0,
       creditBalanceAfterYer: 0,
       createdBy: 'النظام (متأخرات سابقة)',
       createdAt: openingDateIso,

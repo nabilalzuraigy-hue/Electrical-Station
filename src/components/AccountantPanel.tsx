@@ -1380,7 +1380,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-bold text-rose-700">
-                        {entry.debitYer > 0 || entry.entryType === 'opening_balance'
+                        {entry.debitYer > 0
                           ? formatYer(entry.debitYer)
                           : '—'}
                       </td>
