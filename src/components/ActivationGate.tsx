@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -9,6 +10,7 @@ import {
   ShieldCheck,
   Zap,
 } from 'lucide-react';
+import { UserGuideExperience } from './UserGuideExperience';
 import {
   checkBoundCodeStatus,
   loadStationLocalState,
@@ -90,6 +92,7 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [codeDeactivated, setCodeDeactivated] = useState(false);
+  const [showIntroGuide, setShowIntroGuide] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -98,6 +101,9 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
       if (!active) return;
 
       if (!existingBinding) {
+        if (!forcedNotice) {
+          setShowIntroGuide(true);
+        }
         setMode('code_entry');
         return;
       }
@@ -509,6 +515,15 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
     );
   }
 
+  if (showIntroGuide && mode !== 'developer_login') {
+    return (
+      <UserGuideExperience
+        mode="intro"
+        onEnterApp={() => setShowIntroGuide(false)}
+      />
+    );
+  }
+
   return (
     <div
       dir="rtl"
@@ -585,6 +600,15 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               className="w-full min-h-[52px] py-3 px-6 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer"
             >
               {submitting ? 'جاري التحقق من الكود...' : 'تفعيل والدخول'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowIntroGuide(true)}
+              className="w-full min-h-[44px] py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <BookOpen className="w-4 h-4 text-teal-700 shrink-0" />
+              <span>دليل المستخدم، الفيديو التعريفي، والمحاكاة</span>
             </button>
           </form>
         )}
@@ -764,6 +788,15 @@ export const ActivationGate: React.FC<ActivationGateProps> = ({
               className="w-full min-h-[52px] py-3 px-6 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-base font-extrabold rounded-2xl shadow-md transition-colors cursor-pointer"
             >
               {submitting ? 'جاري الفتح...' : 'دخول'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowIntroGuide(true)}
+              className="w-full min-h-[44px] py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <BookOpen className="w-4 h-4 text-teal-700 shrink-0" />
+              <span>دليل المهام والفيديو التعريفي والمحاكاة</span>
             </button>
           </form>
         )}

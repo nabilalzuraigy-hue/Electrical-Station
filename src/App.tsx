@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LogOut, ShieldAlert, Zap } from 'lucide-react';
+import { BookOpen, LogOut, ShieldAlert, Zap } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AdminLicensingPanel } from './components/AdminLicensingPanel';
 import { ActivationGate } from './components/ActivationGate';
@@ -9,6 +9,7 @@ import { AccountantPanel } from './components/AccountantPanel';
 import { FlutterCodeExplorer } from './components/FlutterCodeExplorer';
 import { PWAInstallPrompt } from './components/PWAInstallPrompt';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { UserGuideExperience } from './components/UserGuideExperience';
 import {
   signOutUser,
   testFirestoreConnection,
@@ -75,6 +76,7 @@ function StationWorkspace() {
   );
   const [cloudSyncTick, setCloudSyncTick] = useState(0);
   const [suspensionNotice, setSuspensionNotice] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [globalFreeze, setGlobalFreeze] = useState<GlobalAppFreezeState>({
     appFrozen: false,
     message: GLOBAL_APP_FREEZE_MESSAGE,
@@ -631,6 +633,15 @@ function StationWorkspace() {
               </nav>
 
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setGuideOpen(true)}
+                  className="px-2.5 sm:px-3 py-2 text-xs font-bold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">دليل المستخدم</span>
+                  <span className="sm:hidden">الدليل</span>
+                </button>
                 <PWAInstallPrompt variant="header" />
                 <button
                   type="button"
@@ -735,6 +746,20 @@ function StationWorkspace() {
         </div>
       </footer>
       <OfflineIndicator />
+      {guideOpen && (
+        <UserGuideExperience
+          mode="modal"
+          initialRole={
+            accessRecord?.role === 'accountant'
+              ? 'accountant'
+              : accessRecord?.role === 'manager'
+                ? 'manager'
+                : 'collector'
+          }
+          onEnterApp={() => setGuideOpen(false)}
+          onClose={() => setGuideOpen(false)}
+        />
+      )}
     </div>
   );
 }
