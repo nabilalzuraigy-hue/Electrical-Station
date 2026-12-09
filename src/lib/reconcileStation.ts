@@ -475,7 +475,10 @@ export function computeSubscriberStatement(params: {
         refId: p.id,
         method: p.method,
         ...(p.transactionRef ? { transactionRef: p.transactionRef } : {}),
-        createdBy: p.recordedByName || 'المحاسب',
+        createdBy:
+          p.recordedByRole === 'accountant' || isHamedAlRadamiName(p.recordedByName)
+            ? formatOfficeAccountantDisplayName(p.recordedByName)
+            : p.recordedByName || 'المحاسب',
         createdAt: p.paidAt,
         ...(p.isTest ? { isTest: true } : {}),
         syncStatus: p.syncStatus,
@@ -905,6 +908,39 @@ export function isHameedAdadCollectorName(name?: string | null): boolean {
   );
 }
 
+export function isHamedAlRadamiName(name?: string | null): boolean {
+  const n = normalizeArabicMatchText(name);
+  if (!n || isHameedAdadCollectorName(n)) return false;
+  return (
+    n.includes('حامد الردمي') ||
+    n.includes('حامد ردمي') ||
+    (n.includes('حامد') && n.includes('ردمي'))
+  );
+}
+
+export function stripOfficeRoleSuffix(rawName?: string | null): string {
+  return String(rawName ?? '')
+    .replace(/\(\s*محاسب\s*\/\s*مكتب\s*\)/g, '')
+    .replace(/-\s*محاسب\s*\/\s*مكتب/g, '')
+    .trim();
+}
+
+export function formatOfficeAccountantDisplayName(
+  rawName?: string | null,
+  preferredAccountantName?: string | null,
+): string {
+  const cleanRaw = stripOfficeRoleSuffix(rawName);
+  const cleanPreferred = stripOfficeRoleSuffix(preferredAccountantName);
+  let base = cleanRaw;
+  if (!base || base === 'المحاسب' || base === 'محاسب') {
+    base = cleanPreferred || 'حامد الردمي';
+  }
+  if (isHamedAlRadamiName(base)) {
+    base = 'حامد الردمي';
+  }
+  return `${base} (محاسب / مكتب)`;
+}
+
 const WILDCARD_ZONE_NAMES = new Set([
   '*',
   'الكل',
@@ -969,9 +1005,16 @@ export function receiptBelongsToCollector(
 
 export function orderStationCollectorsFiveSlots(
   collectors: CollectorProfile[],
+  options?: { accountantName?: string | null },
 ): CollectorProfile[] {
+  const accNorm = normalizeArabicMatchText(stripOfficeRoleSuffix(options?.accountantName));
   const uniqueByCode = new Map<string, CollectorProfile>();
   for (const col of collectors) {
+    if (isHamedAlRadamiName(col.name)) continue;
+    const colNorm = normalizeArabicMatchText(stripOfficeRoleSuffix(col.name));
+    if (accNorm && colNorm === accNorm && !isHameedAdadCollectorName(col.name)) {
+      continue;
+    }
     const key = normalizeCollectorIdentityCode(col.code || col.id || col.inviteCode || col.name);
     if (!key) continue;
     if (!uniqueByCode.has(key)) {

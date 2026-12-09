@@ -522,7 +522,11 @@ export interface DailyReconciliationSummary {
   date: string;
   collectorSlots: CollectorCollectionSlot[];
   collectorCashTodayYer: number;
+  accountantName: string;
   accountantCashTodayYer: number;
+  accountantReceiptsCount: number;
+  accountantCurrentCycleYer: number;
+  accountantOldArrearsYer: number;
   sevenCardTotalYer: number;
   walletsTodayYer: number;
   totalTodayYer: number;

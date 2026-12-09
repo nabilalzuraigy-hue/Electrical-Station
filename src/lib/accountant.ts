@@ -19,11 +19,14 @@ import {
 import {
   allocatePaymentCycleSplits,
   computeSubscriberStatement,
+  formatOfficeAccountantDisplayName,
+  isHamedAlRadamiName,
   isHameedAdadCollectorName,
   normalizeArabicMatchText,
   normalizeCollectorIdentityCode,
   orderStationCollectorsFiveSlots,
   reconcileSubscribersWithFullLedger,
+  stripOfficeRoleSuffix,
 } from './reconcileStation';
 import { idbGet, idbSet } from './indexedDbCache';
 import { cloudAdminRegisterIssuedCode } from './cloudAdminStore';
@@ -1234,6 +1237,7 @@ export function computeDailyReconciliation(params: {
   collectors?: CollectorProfile[];
   subscribers?: Subscriber[];
   readings?: MeterReading[];
+  accountantName?: string;
   isTestMode?: boolean;
 }): DailyReconciliationSummary {
   const date = params.targetDate || new Date().toISOString().slice(0, 10);
@@ -1248,7 +1252,57 @@ export function computeDailyReconciliation(params: {
     hawala: 0,
   };
 
-  const orderedCollectors = orderStationCollectorsFiveSlots(params.collectors ?? []);
+  // Resolve single office accountant name (Hamed Al-Radami)
+  const detectedAccountantPayment = params.payments.find(
+    (p) =>
+      p.recordedByRole === 'accountant' &&
+      stripOfficeRoleSuffix(p.recordedByName) &&
+      stripOfficeRoleSuffix(p.recordedByName) !== 'المحاسب',
+  );
+  const detectedOfficeCollector = (params.collectors ?? []).find((c) =>
+    isHamedAlRadamiName(c.name),
+  );
+  const resolvedAccountantName =
+    stripOfficeRoleSuffix(params.accountantName) ||
+    stripOfficeRoleSuffix(detectedAccountantPayment?.recordedByName) ||
+    stripOfficeRoleSuffix(detectedOfficeCollector?.name) ||
+    'حامد الردمي';
+  const accNorm = normalizeArabicMatchText(resolvedAccountantName);
+
+  // Any collector record representing the office accountant must NOT occupy one of the 5 field slots
+  const officeCollectorCodes = new Set<string>();
+  for (const c of params.collectors ?? []) {
+    const colNorm = normalizeArabicMatchText(stripOfficeRoleSuffix(c.name));
+    const matchesOffice =
+      isHamedAlRadamiName(c.name) ||
+      (Boolean(accNorm) && colNorm === accNorm && !isHameedAdadCollectorName(c.name));
+    if (matchesOffice) {
+      for (const rawCode of [c.code, c.id, c.inviteCode]) {
+        const norm = normalizeCollectorIdentityCode(rawCode);
+        if (norm) officeCollectorCodes.add(norm);
+      }
+    }
+  }
+
+  const isOfficeIdentity = (
+    name?: string | null,
+    codeOrUid?: string | null,
+  ): boolean => {
+    const normCode = normalizeCollectorIdentityCode(codeOrUid);
+    if (normCode && officeCollectorCodes.has(normCode)) return true;
+    if (isHamedAlRadamiName(name)) return true;
+    const normName = normalizeArabicMatchText(stripOfficeRoleSuffix(name));
+    return Boolean(
+      accNorm &&
+        normName &&
+        normName === accNorm &&
+        !isHameedAdadCollectorName(name),
+    );
+  };
+
+  const orderedCollectors = orderStationCollectorsFiveSlots(params.collectors ?? [], {
+    accountantName: resolvedAccountantName,
+  });
   const slots: CollectorCollectionSlot[] = [0, 1, 2, 3, 4].map((idx) => {
     const col = orderedCollectors[idx];
     const slotNumber = idx + 1;
@@ -1297,7 +1351,6 @@ export function computeDailyReconciliation(params: {
       );
       if (idx >= 0) return idx;
     }
-    // Check collectors list outside slots (by code -> slot 0..4) or claim first unassigned slot if collector exists on receipt
     const emptyIdx = slots.findIndex((s, i) => i > 0 && !s.collectorCode && !s.receiptsCount);
     if (emptyIdx >= 0 && (normCode || normName)) {
       if (normCode) slots[emptyIdx].collectorCode = normCode;
@@ -1314,6 +1367,9 @@ export function computeDailyReconciliation(params: {
 
   let collectorCashTodayYer = 0;
   let accountantCashTodayYer = 0;
+  let accountantReceiptsCount = 0;
+  let accountantCurrentCycleYer = 0;
+  let accountantOldArrearsYer = 0;
   let walletsTodayYer = 0;
   let currentCycleCollectedYer = 0;
   let oldArrearsCollectedYer = 0;
@@ -1321,7 +1377,7 @@ export function computeDailyReconciliation(params: {
 
   const dedupedReceipts: UnifiedDailyReceiptRow[] = [];
   const seenReceiptIds = new Set<string>();
-  const recordedCollectorSignatures: Array<{
+  const recordedSignatures: Array<{
     subscriberId: string;
     meterNumber: string;
     amountYer: number;
@@ -1336,7 +1392,7 @@ export function computeDailyReconciliation(params: {
       if (amt <= 0) continue;
 
       const rcMs = Date.parse(String(rc.paidAt ?? ''));
-      const isDuplicateNearTime = recordedCollectorSignatures.some(
+      const isDuplicateNearTime = recordedSignatures.some(
         (sig) =>
           (sig.subscriberId === rc.subscriberId ||
             (sig.meterNumber && sig.meterNumber === rc.meterNumber)) &&
@@ -1348,7 +1404,7 @@ export function computeDailyReconciliation(params: {
       if (isDuplicateNearTime) continue;
 
       seenReceiptIds.add(rc.id);
-      recordedCollectorSignatures.push({
+      recordedSignatures.push({
         subscriberId: rc.subscriberId,
         meterNumber: rc.meterNumber,
         amountYer: amt,
@@ -1360,36 +1416,68 @@ export function computeDailyReconciliation(params: {
         oldArrearsYer: 0,
       };
 
-      const slotIdx = findCollectorSlotIndex(rc.collectorUid, rc.collectorName);
-      slots[slotIdx].totalYer += amt;
-      slots[slotIdx].currentCycleYer += split.currentCycleYer;
-      slots[slotIdx].oldArrearsYer += split.oldArrearsYer;
-      slots[slotIdx].receiptsCount += 1;
-
-      collectorCashTodayYer += amt;
-      currentCycleCollectedYer += split.currentCycleYer;
-      oldArrearsCollectedYer += split.oldArrearsYer;
-      byMethod.cash += amt;
-      entriesCount++;
-
+      const isOffice = isOfficeIdentity(rc.collectorName, rc.collectorUid);
       const matchedSub = subById.get(rc.subscriberId);
       const subNum =
         matchedSub?.subscriberNumber || rc.subscriberId.replace(/^sub_/, '');
-      dedupedReceipts.push({
-        id: rc.id,
-        subscriberId: rc.subscriberId,
-        subscriberNumber: subNum,
-        meterNumber: rc.meterNumber || matchedSub?.meterNumber || '',
-        subscriberName: rc.subscriberName || matchedSub?.subscriberName || '',
-        amountPaidYer: amt,
-        paidAt: rc.paidAt,
-        recorderRole: 'collector',
-        collectorCode: normalizeCollectorIdentityCode(rc.collectorUid) || slots[slotIdx].collectorCode,
-        recorderName: rc.collectorName || slots[slotIdx].collectorName,
-        method: 'cash',
-        appliedToCurrentCycleYer: split.currentCycleYer,
-        appliedToOldArrearsYer: split.oldArrearsYer,
-      });
+
+      if (isOffice) {
+        accountantCashTodayYer += amt;
+        accountantReceiptsCount += 1;
+        accountantCurrentCycleYer += split.currentCycleYer;
+        accountantOldArrearsYer += split.oldArrearsYer;
+        currentCycleCollectedYer += split.currentCycleYer;
+        oldArrearsCollectedYer += split.oldArrearsYer;
+        byMethod.cash += amt;
+        entriesCount++;
+
+        dedupedReceipts.push({
+          id: rc.id,
+          subscriberId: rc.subscriberId,
+          subscriberNumber: subNum,
+          meterNumber: rc.meterNumber || matchedSub?.meterNumber || '',
+          subscriberName: rc.subscriberName || matchedSub?.subscriberName || '',
+          amountPaidYer: amt,
+          paidAt: rc.paidAt,
+          recorderRole: 'accountant',
+          recorderName: formatOfficeAccountantDisplayName(
+            rc.collectorName,
+            resolvedAccountantName,
+          ),
+          method: 'cash',
+          appliedToCurrentCycleYer: split.currentCycleYer,
+          appliedToOldArrearsYer: split.oldArrearsYer,
+        });
+      } else {
+        const slotIdx = findCollectorSlotIndex(rc.collectorUid, rc.collectorName);
+        slots[slotIdx].totalYer += amt;
+        slots[slotIdx].currentCycleYer += split.currentCycleYer;
+        slots[slotIdx].oldArrearsYer += split.oldArrearsYer;
+        slots[slotIdx].receiptsCount += 1;
+
+        collectorCashTodayYer += amt;
+        currentCycleCollectedYer += split.currentCycleYer;
+        oldArrearsCollectedYer += split.oldArrearsYer;
+        byMethod.cash += amt;
+        entriesCount++;
+
+        dedupedReceipts.push({
+          id: rc.id,
+          subscriberId: rc.subscriberId,
+          subscriberNumber: subNum,
+          meterNumber: rc.meterNumber || matchedSub?.meterNumber || '',
+          subscriberName: rc.subscriberName || matchedSub?.subscriberName || '',
+          amountPaidYer: amt,
+          paidAt: rc.paidAt,
+          recorderRole: 'collector',
+          collectorCode:
+            normalizeCollectorIdentityCode(rc.collectorUid) || slots[slotIdx].collectorCode,
+          recorderName: rc.collectorName || slots[slotIdx].collectorName,
+          method: 'cash',
+          appliedToCurrentCycleYer: split.currentCycleYer,
+          appliedToOldArrearsYer: split.oldArrearsYer,
+        });
+      }
     }
   }
 
@@ -1399,25 +1487,40 @@ export function computeDailyReconciliation(params: {
     if (Boolean(p.isTest) !== Boolean(params.isTestMode)) continue;
     if (!matchAllDates && !p?.paidAt?.startsWith(date)) continue;
 
-    if (p.recordedByRole === 'collector') {
-      if (seenReceiptIds.has(p.id)) continue;
+    const isOffice =
+      p.recordedByRole !== 'collector' ||
+      isOfficeIdentity(p.recordedByName, p.collectorCode);
+
+    if (seenReceiptIds.has(p.id)) continue;
+    if (p.recordedByRole === 'collector' || isOffice) {
       const pAmt = Math.abs(Math.round(Number(p.amountPaidYer) || 0));
       const pMs = Date.parse(String(p.paidAt ?? ''));
-      const alreadyCounted = recordedCollectorSignatures.some(
-        (sig) =>
-          (sig.subscriberId === p.subscriberId ||
-            (sig.meterNumber && sig.meterNumber === p.meterNumber)) &&
-          Math.abs(sig.amountYer - pAmt) <= 0.5 &&
-          Number.isFinite(pMs) &&
-          Number.isFinite(sig.tsMs) &&
-          Math.abs(pMs - sig.tsMs) < 180000,
-      );
+      const alreadyCounted =
+        !p.isReversal &&
+        recordedSignatures.some(
+          (sig) =>
+            (sig.subscriberId === p.subscriberId ||
+              (sig.meterNumber && sig.meterNumber === p.meterNumber)) &&
+            Math.abs(sig.amountYer - pAmt) <= 0.5 &&
+            Number.isFinite(pMs) &&
+            Number.isFinite(sig.tsMs) &&
+            Math.abs(pMs - sig.tsMs) < 180000,
+        );
       if (alreadyCounted) continue;
     }
 
     seenPaymentIds.add(p.id);
     const amt = Math.round(Number(p.amountPaidYer) || 0);
     if (amt === 0) continue;
+
+    if (!p.isReversal && amt > 0) {
+      recordedSignatures.push({
+        subscriberId: p.subscriberId,
+        meterNumber: p.meterNumber,
+        amountYer: amt,
+        tsMs: Date.parse(String(p.paidAt ?? '')),
+      });
+    }
 
     const split =
       amt > 0
@@ -1428,7 +1531,7 @@ export function computeDailyReconciliation(params: {
         : { currentCycleYer: 0, oldArrearsYer: 0 };
 
     entriesCount++;
-    if (p.recordedByRole === 'collector') {
+    if (!isOffice) {
       const slotIdx = findCollectorSlotIndex(p.collectorCode, p.recordedByName);
       slots[slotIdx].totalYer += amt;
       slots[slotIdx].currentCycleYer += split.currentCycleYer;
@@ -1439,9 +1542,15 @@ export function computeDailyReconciliation(params: {
       byMethod.cash += amt;
     } else if (p.method === 'cash') {
       accountantCashTodayYer += amt;
+      if (amt > 0) accountantReceiptsCount += 1;
+      accountantCurrentCycleYer += split.currentCycleYer;
+      accountantOldArrearsYer += split.oldArrearsYer;
       byMethod.cash += amt;
     } else {
       walletsTodayYer += amt;
+      if (amt > 0) accountantReceiptsCount += 1;
+      accountantCurrentCycleYer += split.currentCycleYer;
+      accountantOldArrearsYer += split.oldArrearsYer;
       byMethod[p.method] = (byMethod[p.method] ?? 0) + amt;
     }
 
@@ -1449,6 +1558,19 @@ export function computeDailyReconciliation(params: {
       currentCycleCollectedYer += split.currentCycleYer;
       oldArrearsCollectedYer += split.oldArrearsYer;
     }
+
+    const normalizedRecorderRole: 'collector' | 'accountant' | 'manager' = !isOffice
+      ? 'collector'
+      : p.recordedByRole === 'manager' && !isHamedAlRadamiName(p.recordedByName)
+        ? 'manager'
+        : 'accountant';
+
+    const displayRecorderName =
+      normalizedRecorderRole === 'accountant'
+        ? formatOfficeAccountantDisplayName(p.recordedByName, resolvedAccountantName)
+        : normalizedRecorderRole === 'manager'
+          ? p.recordedByName || 'مدير المحطة'
+          : p.recordedByName || 'محصّل';
 
     dedupedReceipts.push({
       id: p.id,
@@ -1458,15 +1580,11 @@ export function computeDailyReconciliation(params: {
       subscriberName: p.subscriberName || '',
       amountPaidYer: amt,
       paidAt: p.paidAt,
-      recorderRole: p.recordedByRole,
-      ...(p.collectorCode ? { collectorCode: normalizeCollectorIdentityCode(p.collectorCode) } : {}),
-      recorderName:
-        p.recordedByName ||
-        (p.recordedByRole === 'manager'
-          ? 'مدير المحطة'
-          : p.recordedByRole === 'collector'
-            ? 'محصّل'
-            : 'المحاسب'),
+      recorderRole: normalizedRecorderRole,
+      ...(!isOffice && p.collectorCode
+        ? { collectorCode: normalizeCollectorIdentityCode(p.collectorCode) }
+        : {}),
+      recorderName: displayRecorderName,
       method: p.method,
       appliedToCurrentCycleYer: split.currentCycleYer,
       appliedToOldArrearsYer: split.oldArrearsYer,
@@ -1489,7 +1607,11 @@ export function computeDailyReconciliation(params: {
       oldArrearsYer: Math.round(s.oldArrearsYer),
     })),
     collectorCashTodayYer: roundedCollectorCash,
+    accountantName: resolvedAccountantName,
     accountantCashTodayYer: roundedAccountantCash,
+    accountantReceiptsCount,
+    accountantCurrentCycleYer: Math.round(accountantCurrentCycleYer),
+    accountantOldArrearsYer: Math.round(accountantOldArrearsYer),
     sevenCardTotalYer,
     walletsTodayYer: Math.round(walletsTodayYer),
     totalTodayYer: Math.round(sevenCardTotalYer + walletsTodayYer),
@@ -1526,6 +1648,7 @@ export function exportDailyReconciliationExcel(params: {
   receipts: PaymentReceipt[];
   isTest?: boolean;
 }): void {
+  const accName = params.summary.accountantName || 'حامد الردمي';
   const rows: Record<string, string | number>[] = [
     ...params.summary.collectorSlots.map((slot) => ({
       'البند':
@@ -1535,11 +1658,11 @@ export function exportDailyReconciliationExcel(params: {
       'المبلغ (ر.ي)': slot.totalYer,
     })),
     {
-      'البند': '6. نقد المحاسب (المكتب)',
+      'البند': `تحصيل ${accName} - محاسب / مكتب`,
       'المبلغ (ر.ي)': params.summary.accountantCashTodayYer,
     },
     {
-      'البند': '7. الإجمالي الكلي (5 محصلين + نقد المحاسب)',
+      'البند': `الإجمالي الكلي (5 محصلين ميدانيين + ${accName} مكتب)`,
       'المبلغ (ر.ي)': params.summary.sevenCardTotalYer,
     },
     {

@@ -1548,7 +1548,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             </div>
           </div>
 
-          {/* 7 Collection Cards */}
+          {/* 7 Collection Cards: 5 Field Collectors + 1 Office/Accountant (Hamed) + Grand Total */}
           <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-2.5">
             {managerDailySummary.collectorSlots.map((slot) => {
               const isSlot1 = slot.slotNumber === 1;
@@ -1583,15 +1583,27 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             })}
 
             <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-3 space-y-1">
-              <div className="text-[11px] font-bold text-sky-900 truncate">
-                6. نقد المحاسب (المكتب)
+              <div
+                className="text-[11px] font-extrabold text-sky-900 truncate"
+                title={`تحصيل ${managerDailySummary.accountantName} - محاسب / مكتب`}
+              >
+                تحصيل {managerDailySummary.accountantName} - محاسب / مكتب
+              </div>
+              <div className="text-[10px] font-semibold text-sky-700 truncate">
+                محاسب + محصل مكتبي
               </div>
               <div className="text-base sm:text-lg font-extrabold font-mono-nums text-sky-950">
                 {formatCompactYer(managerDailySummary.accountantCashTodayYer)}
               </div>
               <div className="text-[10px] text-sky-800 font-mono-nums truncate">
-                محافظ وحوالات: {formatCompactYer(managerDailySummary.walletsTodayYer)}
+                سندات المكتب: {managerDailySummary.accountantReceiptsCount} · دورة:{' '}
+                {formatCompactYer(managerDailySummary.accountantCurrentCycleYer)}
               </div>
+              {managerDailySummary.walletsTodayYer > 0 && (
+                <div className="text-[10px] text-sky-700 font-mono-nums truncate">
+                  محافظ وحوالات: {formatCompactYer(managerDailySummary.walletsTodayYer)}
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl bg-emerald-700 text-white border border-emerald-800 p-3 space-y-1 col-span-2 md:col-span-1">
@@ -1602,7 +1614,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 {formatCompactYer(managerDailySummary.sevenCardTotalYer)}
               </div>
               <div className="text-[10px] text-emerald-100 font-mono-nums truncate">
-                5 محصلين + نقد المحاسب
+                5 محصلين + {managerDailySummary.accountantName} (مكتب)
               </div>
             </div>
           </div>

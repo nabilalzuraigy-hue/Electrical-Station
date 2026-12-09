@@ -588,6 +588,42 @@ function StationWorkspace() {
     );
   }
 
+  const isAccountantDesktopShell = Boolean(
+    !adminToken &&
+      activeTab === 'accountant' &&
+      accessRecord?.role === 'accountant' &&
+      activeAccountant &&
+      stationState &&
+      staffToken,
+  );
+
+  if (isAccountantDesktopShell && activeAccountant && stationState && staffToken) {
+    return (
+      <>
+        <AccountantPanel
+          state={stationState}
+          staffToken={staffToken}
+          accountant={activeAccountant}
+          onUpdateState={handleUpdateState}
+          onTriggerSilentSync={triggerSilentQueueSync}
+          cloudSyncTick={cloudSyncTick}
+          isOnline={isOnline}
+          onOpenGuide={() => setGuideOpen(true)}
+          onLogout={() => void handleLogout()}
+        />
+        <OfflineIndicator />
+        {guideOpen && (
+          <UserGuideExperience
+            mode="modal"
+            initialRole="accountant"
+            onEnterApp={() => setGuideOpen(false)}
+            onClose={() => setGuideOpen(false)}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900">
       {/* Top Bar */}
@@ -721,6 +757,8 @@ function StationWorkspace() {
             onTriggerSilentSync={triggerSilentQueueSync}
             cloudSyncTick={cloudSyncTick}
             isOnline={isOnline}
+            onOpenGuide={() => setGuideOpen(true)}
+            onLogout={() => void handleLogout()}
           />
         ) : adminToken ? (
           <AdminLicensingPanel
