@@ -9,6 +9,7 @@ import {
   KeyRound,
   LayoutDashboard,
   LogOut,
+  Menu,
   Printer,
   Receipt,
   RotateCcw,
@@ -108,6 +109,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
   onLogout,
 }) => {
   const [activeScreen, setActiveScreen] = useState<DesktopScreen>('home');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [drawerDragX, setDrawerDragX] = useState(0);
+  const touchGestureRef = useRef<{
+    startX: number;
+    startY: number;
+    mode: 'open' | 'close' | null;
+  }>({ startX: 0, startY: 0, mode: null });
+  const manualDetailsRef = useRef<HTMLElement | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10),
   );
@@ -650,6 +659,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     setPayRef('');
     setPayNotes('');
     setFeedback(null);
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      requestAnimationFrame(() => {
+        manualDetailsRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      });
+    }
   };
 
   const handleSubmitManualPayment = async (e: React.FormEvent) => {
@@ -978,13 +995,279 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     },
   ];
 
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (typeof window === 'undefined' || window.innerWidth >= 768) return;
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (mobileDrawerOpen) {
+      touchGestureRef.current = {
+        startX: t.clientX,
+        startY: t.clientY,
+        mode: 'close',
+      };
+      setDrawerDragX(0);
+    } else {
+      const distFromRight = window.innerWidth - t.clientX;
+      if (distFromRight <= 36) {
+        touchGestureRef.current = {
+          startX: t.clientX,
+          startY: t.clientY,
+          mode: 'open',
+        };
+      } else {
+        touchGestureRef.current.mode = null;
+      }
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const g = touchGestureRef.current;
+    if (!g.mode || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - g.startX;
+    const dy = t.clientY - g.startY;
+    if (g.mode === 'open') {
+      if (dx < -45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        setMobileDrawerOpen(true);
+        g.mode = null;
+      }
+    } else if (g.mode === 'close') {
+      if (dx > 8 && Math.abs(dx) > Math.abs(dy)) {
+        setDrawerDragX(Math.min(dx, 320));
+      }
+    }
+  };
+
+  const handleTouchEnd = () => {
+    const g = touchGestureRef.current;
+    if (g.mode === 'close' && drawerDragX > 60) {
+      setMobileDrawerOpen(false);
+    }
+    setDrawerDragX(0);
+    touchGestureRef.current.mode = null;
+  };
+
   return (
     <div
       dir="rtl"
-      className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-50 text-slate-900"
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      className="min-h-[100dvh] md:h-[100dvh] w-full flex flex-col overflow-x-hidden md:overflow-hidden bg-slate-50 text-slate-900"
     >
-      {/* Fixed Desktop Top Bar */}
-      <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-5 flex items-center justify-between gap-6 z-30 print:hidden">
+      {/* Mobile Compact Fixed Top Bar (< 768px) */}
+      <header className="sticky top-0 h-14 shrink-0 bg-white border-b border-slate-200 px-3 flex md:hidden items-center justify-between gap-2 z-30 safe-top print:hidden">
+        <button
+          type="button"
+          onClick={() => setMobileDrawerOpen(true)}
+          aria-label="فتح القائمة الجانبية"
+          className="min-w-[44px] min-h-[44px] -mr-1 rounded-xl inline-flex items-center justify-center text-slate-800 hover:bg-slate-100 active:bg-slate-200 cursor-pointer shrink-0"
+        >
+          <Menu className="w-6 h-6" />
+        </button>
+
+        <div className="min-w-0 flex-1 text-center">
+          <span className="text-sm font-extrabold text-slate-900 truncate block">
+            لوحة المحاسب - {state.station.stationName}
+          </span>
+        </div>
+
+        {onLogout ? (
+          <button
+            type="button"
+            onClick={onLogout}
+            className="min-h-[40px] px-3 py-1.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>خروج</span>
+          </button>
+        ) : (
+          <div className="w-11 shrink-0" />
+        )}
+      </header>
+
+      {/* Mobile Slide-Out Drawer (< 768px, covers 80% width) */}
+      <div
+        aria-hidden={!mobileDrawerOpen}
+        className={`fixed inset-0 z-50 md:hidden transition-opacity duration-200 print:hidden ${
+          mobileDrawerOpen
+            ? 'opacity-100 pointer-events-auto'
+            : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        {/* Dark Semi-Transparent Backdrop (20% remaining area) */}
+        <div
+          onClick={() => setMobileDrawerOpen(false)}
+          className="absolute inset-0 bg-slate-950/60"
+        />
+
+        {/* 80% Width Sliding RTL Drawer */}
+        <aside
+          style={
+            drawerDragX > 0
+              ? { transform: `translateX(${drawerDragX}px)` }
+              : undefined
+          }
+          className={`relative mr-0 ml-auto w-[80vw] max-w-[340px] h-full bg-[#062738] text-white shadow-2xl flex flex-col justify-between overflow-y-auto ${
+            drawerDragX > 0
+              ? 'transition-none'
+              : 'transition-transform duration-200 ease-out'
+          } ${mobileDrawerOpen ? 'translate-x-0' : 'translate-x-full'}`}
+        >
+          <div className="p-4 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-7 h-7 rounded-lg bg-emerald-500 text-slate-950 inline-flex items-center justify-center shrink-0">
+                  <Zap className="w-4 h-4" />
+                </span>
+                <span className="text-xs font-extrabold text-white truncate">
+                  نظام إدارة الكهرباء التجارية
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(false)}
+                aria-label="إغلاق القائمة"
+                className="min-w-[40px] min-h-[40px] rounded-xl inline-flex items-center justify-center text-slate-200 hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Accountant & Station Identity */}
+            <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-1.5">
+              <div className="text-sm font-extrabold text-white truncate">
+                لوحة المحاسب - {state.station.stationName}
+              </div>
+              <div className="text-xs font-bold text-emerald-200 truncate">
+                المحاسب: {accShortName}
+              </div>
+              <div className="text-[11px] text-emerald-100/80">
+                محاسب + محصل مكتبي
+              </div>
+              <div className="text-[11px] text-slate-200 font-mono-nums pt-1 border-t border-white/10 flex flex-wrap items-center gap-x-2">
+                {accProfile.activationCode && (
+                  <span>كود: {accProfile.activationCode}</span>
+                )}
+                {accProfile.phone && <span>· {accProfile.phone}</span>}
+              </div>
+            </div>
+
+            {/* 4 Mobile Drawer Navigation Links */}
+            <nav aria-label="أقسام لوحة المحاسب" className="space-y-1.5">
+              {sidebarItems.map((item) => {
+                const isActive = activeScreen === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveScreen(item.id);
+                      setMobileDrawerOpen(false);
+                    }}
+                    className={`w-full min-h-[46px] px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2 text-sm font-bold transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                        : 'text-slate-100 hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 whitespace-nowrap">
+                      {item.icon}
+                      <span>{item.label}</span>
+                    </span>
+                    {item.meta !== undefined && (
+                      <span
+                        className={`text-xs font-mono-nums ${
+                          isActive ? 'text-slate-900 font-extrabold' : 'text-emerald-200/80'
+                        }`}
+                      >
+                        ({item.meta})
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Mobile Utility Controls */}
+            <div className="pt-2 border-t border-white/10 space-y-2">
+              {pendingQueueCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isOnline) onTriggerSilentSync?.();
+                    setMobileDrawerOpen(false);
+                  }}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-amber-400/20 border border-amber-300/40 text-amber-200 text-xs font-bold flex items-center justify-center cursor-pointer"
+                >
+                  بانتظار المزامنة ({pendingQueueCount})
+                </button>
+              )}
+              {!officialStarted && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseTestLedger((v) => !v);
+                    setMobileDrawerOpen(false);
+                  }}
+                  className={`w-full min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                    useTestLedger
+                      ? 'bg-amber-600 border-amber-500 text-white'
+                      : 'bg-white/5 border-white/15 text-slate-100 hover:bg-white/10'
+                  }`}
+                >
+                  {useTestLedger ? 'عرض الدفتر الحقيقي' : 'سجل التجربة (9001–9020)'}
+                </button>
+              )}
+              {onOpenGuide && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    onOpenGuide();
+                  }}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-emerald-100 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <BookOpen className="w-4 h-4" />
+                  <span>دليل المستخدم</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setPwError(null);
+                  setPwPhoneDraft(accProfile.phone || '');
+                  setPwNewDraft('');
+                  setPwConfirmDraft('');
+                  setPasswordModalOpen(true);
+                }}
+                className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4" />
+                <span>
+                  {accProfile.phone ? 'تعديل الهاتف وكلمة المرور' : 'تفعيل الهاتف وكلمة المرور'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 border-t border-white/10 space-y-1">
+            <div className="text-[11px] text-emerald-100/80">
+              الإجمالي الكلي ({showAllDatesSummary ? 'كل الأيام' : selectedDate})
+            </div>
+            <div className="text-lg font-extrabold font-mono-nums text-emerald-300">
+              {formatYer(dailySummary.sevenCardTotalYer)}
+            </div>
+            <div className="text-[10px] text-slate-300">
+              5 محصلين ميدانيين + {dailySummary.accountantName} (مكتب)
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* Fixed Desktop Top Bar (>= 768px) */}
+      <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-5 hidden md:flex items-center justify-between gap-6 z-30 print:hidden">
         <div className="flex items-center gap-3 min-w-0">
           <span className="w-8 h-8 rounded-lg bg-teal-700 text-white inline-flex items-center justify-center shrink-0">
             <Zap className="w-4 h-4" />
@@ -992,8 +1275,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           <span className="text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             نظام إدارة الكهرباء التجارية
           </span>
-          <span className="text-xs text-slate-400 hidden sm:inline">·</span>
-          <span className="text-xs font-bold text-slate-600 truncate hidden sm:inline">
+          <span className="text-xs text-slate-400">·</span>
+          <span className="text-xs font-bold text-slate-600 truncate">
             {state.station.stationName}
           </span>
           {useTestLedger && !officialStarted && (
@@ -1067,10 +1350,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         </div>
       </header>
 
-      {/* Desktop Body: Fixed Right Sidebar + Wide Non-Scrolling Main Content */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Fixed Right Sidebar */}
-        <aside className="w-64 xl:w-72 shrink-0 bg-[#062738] text-white flex flex-col justify-between border-l border-slate-800/40 overflow-y-auto print:hidden">
+      {/* Body: Fixed Right Sidebar (>=768px) + Responsive Full-Width Main Content */}
+      <div className="flex-1 md:min-h-0 flex flex-col md:flex-row md:overflow-hidden">
+        {/* Fixed Desktop Sidebar (Completely Hidden on Mobile < 768px) */}
+        <aside className="hidden md:flex md:w-64 xl:w-72 shrink-0 bg-[#062738] text-white flex-col justify-between border-l border-slate-800/40 overflow-y-auto print:hidden">
           <div className="p-4 space-y-5">
             {/* Accountant & Station Identity */}
             <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-1.5">
@@ -1139,8 +1422,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           </div>
         </aside>
 
-        {/* Main Wide Content Area (No outer vertical page scroll) */}
-        <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden p-4 xl:p-5">
+        {/* Main Wide Content Area (Full Width Single-Col on Mobile, Non-Scrolling 2-Col on Desktop) */}
+        <main className="flex-1 min-w-0 md:min-h-0 flex flex-col md:overflow-hidden p-3 sm:p-4 xl:p-5">
           {feedback && (
             <div
               className={`shrink-0 mb-3 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-bold ${
@@ -1149,13 +1432,13 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   : 'bg-rose-50 border-rose-300 text-rose-900'
               }`}
             >
-              <span className="flex items-center gap-2 min-w-0 truncate">
+              <span className="flex items-center gap-2 min-w-0">
                 {feedback.kind === 'ok' ? (
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
                 ) : (
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                 )}
-                <span className="truncate">{feedback.text}</span>
+                <span>{feedback.text}</span>
               </span>
               <button
                 type="button"
@@ -1168,21 +1451,21 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           )}
 
           {/* ============================================================== */}
-          {/* SCREEN 1: الرئيسية — 2 Columns Side-by-Side, No Vertical Scroll */}
+          {/* SCREEN 1: الرئيسية — 1 Col Mobile / 2 Cols Side-by-Side Desktop */}
           {/* ============================================================== */}
           {activeScreen === 'home' && (
-            <div className="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-hidden">
-              {/* Right Column: Daily Collection Reconciliation & Print/Export */}
-              <section className="col-span-4 bg-white border border-slate-200 rounded-2xl p-5 flex flex-col justify-between min-h-0">
+            <div className="md:flex-1 md:min-h-0 grid grid-cols-1 md:grid-cols-12 gap-4 md:overflow-hidden">
+              {/* Right Column (Desktop) / Top Card (Mobile): Daily Collection Reconciliation & Print/Export */}
+              <section className="md:col-span-4 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 md:min-h-0">
                 <div className="space-y-4">
                   <div>
-                    <h1 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                    <h1 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
                       <Wallet className="w-5 h-5 text-teal-700 shrink-0" />
                       <span>
                         مطابقة التحصيل ({showAllDatesSummary ? 'كل الأيام' : 'اليوم'})
                       </span>
                     </h1>
-                    <p className="text-xs text-slate-500 mt-1">
+                    <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                       تجميع فوري للتحصيل الميداني ومقبوضات المكتب بدون تكرار
                     </p>
                   </div>
@@ -1191,7 +1474,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     <label className="block text-xs font-bold text-slate-700">
                       تاريخ المطابقة
                     </label>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                       <input
                         type="date"
                         value={selectedDate}
@@ -1275,10 +1558,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </div>
               </section>
 
-              {/* Left Column: Unified Grand Total Card (No Duplicate Hamed) */}
-              <section className="col-span-8 rounded-2xl bg-gradient-to-br from-[#062738] via-[#083545] to-[#0F766E] text-white p-5 flex flex-col justify-between gap-3 min-h-0">
+              {/* Left Column (Desktop) / Bottom Card (Mobile): Unified Grand Total Card */}
+              <section className="md:col-span-8 rounded-2xl bg-gradient-to-br from-[#062738] via-[#083545] to-[#0F766E] text-white p-4 sm:p-5 flex flex-col justify-between gap-3 md:min-h-0">
                 {/* Hero Grand Total Row */}
-                <div className="flex items-center justify-between gap-4 border-b border-white/15 pb-3 shrink-0">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 border-b border-white/15 pb-3 shrink-0">
                   <div>
                     <div className="text-xs font-bold text-emerald-200">
                       الإجمالي الكلي ({showAllDatesSummary ? 'كل الأيام' : selectedDate})
@@ -1287,7 +1570,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                       {formatYer(dailySummary.sevenCardTotalYer)}
                     </div>
                   </div>
-                  <div className="text-left text-xs text-emerald-100/90">
+                  <div className="sm:text-left text-xs text-emerald-100/90">
                     <div className="font-bold">
                       5 محصلين ميدانيين + {dailySummary.accountantName} (محاسب / مكتب)
                     </div>
@@ -1297,8 +1580,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   </div>
                 </div>
 
-                {/* 5 Field Collectors + 1 Single Office Accountant Card (6 Cards in 3x2 Grid) */}
-                <div className="grid grid-cols-3 gap-2.5">
+                {/* 5 Field Collectors + 1 Single Office Accountant Card (1 Col Mobile / 3x2 Desktop) */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                   {dailySummary.collectorSlots.map((slot) => {
                     const isSlot1 = slot.slotNumber === 1;
                     const title =
@@ -1352,7 +1635,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </div>
 
                 {/* 4 Cycle & Arrears Split Metrics */}
-                <div className="grid grid-cols-4 gap-2 text-xs shrink-0">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs shrink-0">
                   <div className="rounded-xl bg-white/10 border border-white/15 px-3 py-2 flex flex-col justify-between gap-1">
                     <span className="text-[11px] text-emerald-100/90 truncate">
                       تحصيل نفس الدورة
@@ -1388,7 +1671,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </div>
 
                 {/* 6 Payment Methods Strip */}
-                <div className="grid grid-cols-6 gap-2 text-xs shrink-0">
+                <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs shrink-0">
                   {ALL_PAYMENT_METHODS.map((m) => (
                     <div
                       key={m}
@@ -1408,15 +1691,15 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           )}
 
           {/* ============================================================== */}
-          {/* SCREEN 2: سداد يدوي — 2 Columns Side-by-Side (Primary Workspace) */}
+          {/* SCREEN 2: سداد يدوي — List Top / Details Below on Mobile       */}
           {/* ============================================================== */}
           {activeScreen === 'manual_payment' && (
-            <div className="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-hidden">
-              {/* Right Column: Subscribers List (Internal Scroll ONLY) */}
-              <section className="col-span-5 bg-white border border-slate-200 rounded-2xl flex flex-col min-h-0 overflow-hidden">
+            <div className="md:flex-1 md:min-h-0 grid grid-cols-1 md:grid-cols-12 gap-4 md:overflow-hidden">
+              {/* Top (Mobile) / Right Column (Desktop): Subscribers List */}
+              <section className="md:col-span-5 bg-white border border-slate-200 rounded-2xl flex flex-col md:min-h-0 overflow-hidden max-h-[48dvh] md:max-h-none">
                 <div className="shrink-0 p-3.5 border-b border-slate-200 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h1 className="text-sm xl:text-base font-extrabold text-slate-900 truncate">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h1 className="text-sm xl:text-base font-extrabold text-slate-900">
                       دليل المشتركين وتسجيل السداد اليدوي ({filteredSubscribers.length})
                     </h1>
                     {!useTestLedger && (
@@ -1445,7 +1728,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <select
                       value={zoneFilter}
                       onChange={(e) => setZoneFilter(e.target.value)}
@@ -1550,10 +1833,13 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </div>
               </section>
 
-              {/* Left Column: Selected Subscriber Details, Payment & Statement */}
-              <section className="col-span-7 bg-white border border-slate-200 rounded-2xl flex flex-col min-h-0 overflow-hidden">
+              {/* Below (Mobile) / Left Column (Desktop): Selected Subscriber Details, Payment & Statement */}
+              <section
+                ref={manualDetailsRef}
+                className="md:col-span-7 bg-white border border-slate-200 rounded-2xl flex flex-col md:min-h-0 md:overflow-hidden"
+              >
                 {!selectedManualSub ? (
-                  <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
+                  <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-8 text-center space-y-2">
                     <div className="w-12 h-12 rounded-2xl bg-slate-100 text-teal-700 inline-flex items-center justify-center mb-1">
                       <Banknote className="w-6 h-6" />
                     </div>
@@ -1561,7 +1847,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                       اختر مشترك من القائمة للبدء بالسداد
                     </h2>
                     <p className="text-xs text-slate-500 max-w-sm">
-                      اضغط على أي مشترك من القائمة في اليمين لعرض الفاتورة والمتأخرات وتسجيل السداد اليدوي أو مراجعة كشف الحساب مباشرة.
+                      اضغط على أي مشترك من القائمة لعرض الفاتورة والمتأخرات وتسجيل السداد اليدوي أو مراجعة كشف الحساب مباشرة.
                     </p>
                   </div>
                 ) : (
@@ -1619,11 +1905,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           </div>
 
                           {/* 4 Action/View Buttons: المشتركون / تسجيل المدفوعات يدوياً / الحسابات / كشف حساب */}
-                          <div className="grid grid-cols-4 gap-2">
+                          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                             <button
                               type="button"
                               onClick={() => setManualDetailView('subscribers')}
-                              className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
                                 manualDetailView === 'subscribers'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
@@ -1636,20 +1922,20 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => setManualDetailView('pay')}
-                              className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
                                 manualDetailView === 'pay'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
                               }`}
                             >
                               <Banknote className="w-3.5 h-3.5 shrink-0" />
-                              <span>تسجيل المدفوعات يدوياً</span>
+                              <span className="truncate">تسجيل المدفوعات يدوياً</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => setManualDetailView('accounts')}
-                              className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
                                 manualDetailView === 'accounts'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
@@ -1662,7 +1948,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => setManualDetailView('statement')}
-                              className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
                                 manualDetailView === 'statement'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
@@ -1675,11 +1961,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         </div>
 
                         {/* Internal Scrollable Details Body */}
-                        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+                        <div className="md:flex-1 md:min-h-0 md:overflow-y-auto p-3.5 sm:p-4 space-y-4">
                           {/* Sub-view 1: تسجيل المدفوعات يدوياً (Invoice + Arrears + Payment Field + Save) */}
                           {manualDetailView === 'pay' && (
                             <>
-                              <div className="grid grid-cols-4 gap-2.5 text-xs">
+                              <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
                                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-0.5">
                                   <div className="text-[11px] text-slate-500 font-bold">
                                     الفاتورة الحالية (ثابتة)
@@ -1797,7 +2083,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                   </div>
                                 </div>
 
-                                <div className="grid grid-cols-2 gap-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                   {payMethod !== 'cash' && (
                                     <div>
                                       <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -1814,7 +2100,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                       />
                                     </div>
                                   )}
-                                  <div className={payMethod === 'cash' ? 'col-span-2' : ''}>
+                                  <div className={payMethod === 'cash' ? 'sm:col-span-2' : ''}>
                                     <label className="block text-xs font-bold text-slate-700 mb-1">
                                       ملاحظة اختيارية
                                     </label>
@@ -1828,14 +2114,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                   </div>
                                 </div>
 
-                                <div className="flex items-center justify-between gap-3 pt-1">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
                                   <span className="text-[11px] text-slate-500">
                                     يقبل السداد الجزئي أو الكلي · أي مبلغ فائض يُرحّل كرصيد دائن تلقائياً
                                   </span>
                                   <button
                                     type="submit"
                                     disabled={submittingPayment}
-                                    className="min-h-[44px] px-6 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-extrabold rounded-xl cursor-pointer whitespace-nowrap shrink-0"
+                                    className="w-full sm:w-auto min-h-[44px] px-6 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-sm font-extrabold rounded-xl cursor-pointer whitespace-nowrap shrink-0"
                                   >
                                     {submittingPayment ? 'جاري الحفظ...' : 'حفظ السداد'}
                                   </button>
@@ -1847,7 +2133,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           {/* Sub-view 2: المشتركون */}
                           {manualDetailView === 'subscribers' && (
                             <div className="space-y-4">
-                              <div className="grid grid-cols-2 gap-3 text-xs">
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                                 <div className="rounded-xl border border-slate-200 p-3.5 space-y-1">
                                   <div className="text-slate-500">رقم المشترك الثابت</div>
                                   <div className="font-mono-nums font-extrabold text-base text-teal-800">
@@ -1903,7 +2189,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           {/* Sub-view 3: الحسابات (Summary & Subscriber Payments + Reversal) */}
                           {manualDetailView === 'accounts' && (
                             <div className="space-y-4">
-                              <div className="grid grid-cols-3 gap-2.5 text-xs">
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                                 <div className="rounded-xl border border-slate-200 p-3">
                                   <div className="text-slate-500">الرصيد الافتتاحي</div>
                                   <div className="font-mono-nums font-extrabold text-sm text-slate-900 mt-1">
@@ -2045,8 +2331,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                 </div>
                               </div>
 
-                              <div className="border border-slate-200 rounded-xl overflow-hidden">
-                                <table className="w-full text-xs text-right">
+                              <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                                <table className="w-full min-w-[540px] text-xs text-right">
                                   <thead className="bg-slate-50 text-slate-700 border-b border-slate-200">
                                     <tr>
                                       <th className="py-2.5 px-3 font-bold">التاريخ</th>
@@ -2110,11 +2396,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           )}
 
           {/* ============================================================== */}
-          {/* SCREEN 3: التحصيل — 3-Column Grid (5 Collectors + 1 Hamed Card) */}
+          {/* SCREEN 3: التحصيل — 1 Col Mobile / 3-Col Grid Desktop         */}
           {/* ============================================================== */}
           {activeScreen === 'collection' && (
-            <section className="flex-1 min-h-0 bg-white border border-slate-200 rounded-2xl p-5 flex flex-col justify-between gap-4 overflow-hidden">
-              <div className="shrink-0 flex items-center justify-between gap-4 border-b border-slate-200 pb-3">
+            <section className="md:flex-1 md:min-h-0 bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 md:overflow-hidden">
+              <div className="shrink-0 flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-200 pb-3">
                 <div>
                   <h1 className="text-base xl:text-lg font-extrabold text-slate-900">
                     متابعة تحصيل المحصلين الـ 5 الميدانيين + المحاسب / المحصل المكتبي
@@ -2123,7 +2409,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     كل محصل ميداني في بطاقة مستقلة، والمحاسب {dailySummary.accountantName} في بطاقة واحدة للمكتب بدون تكرار
                   </p>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <input
                     type="date"
                     value={selectedDate}
@@ -2148,8 +2434,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </div>
               </div>
 
-              {/* 3-Column Grid: 5 Field Collector Cards + 1 Single Office Accountant Card */}
-              <div className="grid grid-cols-3 gap-4 flex-1 min-h-0 content-start">
+              {/* 1-Column Mobile / 3-Column Desktop Grid: 5 Field Collectors + 1 Single Office Accountant Card */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 md:gap-4 md:flex-1 md:min-h-0 content-start">
                 {dailySummary.collectorSlots.map((slot) => {
                   const isSlot1 = slot.slotNumber === 1;
                   const title =
@@ -2225,7 +2511,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               </div>
 
               {/* Bottom Summary Strip */}
-              <div className="shrink-0 grid grid-cols-3 gap-3 pt-3 border-t border-slate-200 text-xs">
+              <div className="shrink-0 grid grid-cols-1 md:grid-cols-3 gap-2.5 md:gap-3 pt-3 border-t border-slate-200 text-xs">
                 <div className="rounded-xl bg-emerald-700 text-white px-4 py-3 flex items-center justify-between gap-2">
                   <span className="font-bold">
                     الإجمالي الكلي (5 محصلين + {dailySummary.accountantName} مكتب)
@@ -2254,18 +2540,18 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           {/* SCREEN 4: سجل السندات — Full-Width Table with Internal Scroll  */}
           {/* ============================================================== */}
           {activeScreen === 'receipts_log' && (
-            <section className="flex-1 min-h-0 bg-white border border-slate-200 rounded-2xl flex flex-col overflow-hidden">
-              <div className="shrink-0 p-4 border-b border-slate-200 flex items-center justify-between gap-4">
+            <section className="md:flex-1 md:min-h-0 bg-white border border-slate-200 rounded-2xl flex flex-col md:overflow-hidden">
+              <div className="shrink-0 p-3.5 sm:p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div className="min-w-0">
                   <h1 className="text-base xl:text-lg font-extrabold text-slate-900">
                     سجل سندات التحصيل الموحد ({receiptsLogRows.length})
                   </h1>
-                  <p className="text-xs text-slate-500 mt-0.5 truncate">
+                  <p className="text-xs text-slate-500 mt-0.5">
                     تظهر سندات المحصلين الخمسة والمحاسب لحظياً باسم المسجل وتاريخ السداد، مع فصل سداد الدورة عن المتأخرات القديمة.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <input
                     type="date"
                     value={selectedDate}
@@ -2305,8 +2591,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               </div>
 
               {/* Internal Scrollable Full-Width Receipts Table */}
-              <div className="flex-1 min-h-0 overflow-auto">
-                <table className="w-full text-xs sm:text-sm text-right">
+              <div className="md:flex-1 md:min-h-0 overflow-x-auto md:overflow-auto">
+                <table className="w-full min-w-[660px] text-xs sm:text-sm text-right">
                   <thead className="sticky top-0 z-10 bg-slate-50 text-slate-700 text-xs border-b border-slate-200">
                     <tr>
                       <th className="py-3 px-4 font-bold">التاريخ والوقت</th>
