@@ -559,11 +559,8 @@ export function computeSubscriberStatement(params: {
 
   const initDebt = Math.max(0, Number(params.subscriber?.previousDebtYer) || 0);
   const initCredit = Math.max(0, Number(params.subscriber?.creditBalanceYer) || 0);
-  const netOpening = initDebt - initCredit;
-  const openingDebit = netOpening > 0 ? netOpening : 0;
-  const openingCredit = netOpening < 0 ? Math.abs(netOpening) : 0;
 
-  let openingBalanceYer = Math.max(0, openingDebit);
+  let openingBalanceYer = 0;
   let openingEntry: LedgerEntry;
 
   if (explicitOpenings.length > 0) {
@@ -574,7 +571,8 @@ export function computeSubscriberStatement(params: {
     );
   } else {
     if (movements.length === 0) {
-      openingBalanceYer = openingDebit;
+      const netOpen = initDebt - initCredit;
+      openingBalanceYer = netOpen > 0 ? netOpen : 0;
     } else {
       const first = movements[0];
       const matchedPay = first.refId ? paymentById.get(first.refId) : undefined;
@@ -632,6 +630,10 @@ export function computeSubscriberStatement(params: {
         : movements[0].date;
     }
 
+    const netOpen = openingBalanceYer - initCredit;
+    const opDebit = netOpen > 0 ? netOpen : (openingBalanceYer > 0 ? openingBalanceYer : 0);
+    const opCredit = netOpen < 0 ? Math.abs(netOpen) : (openingBalanceYer === 0 ? initCredit : 0);
+
     openingEntry = {
       id: `opening_${targetSubId}`,
       stationId: '',
@@ -642,9 +644,9 @@ export function computeSubscriberStatement(params: {
         params.subscriber?.subscriberName || `مشترك #${targetSubNum}`,
       entryType: 'opening_balance',
       date: openingDateIso,
-      description: openingCredit > 0 && openingDebit === 0 ? 'الرصيد الافتتاحي (رصيد دائن سابق)' : 'الرصيد الافتتاحي',
-      debitYer: openingDebit > 0 ? openingDebit : (openingCredit > 0 ? 0 : openingBalanceYer),
-      creditYer: openingCredit,
+      description: opCredit > 0 && opDebit === 0 ? 'الرصيد الافتتاحي (رصيد دائن سابق)' : 'الرصيد الافتتاحي',
+      debitYer: opDebit,
+      creditYer: opCredit,
       balanceAfterYer: 0,
       creditBalanceAfterYer: 0,
       createdBy: 'النظام (متأخرات سابقة)',
