@@ -869,6 +869,18 @@ export async function syncStaffCachesToFirestore(
                 creditBalanceYer: targetCredit,
                 zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
                 sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
+                ...(typeof sub.assignedCollectorId === 'string' && sub.assignedCollectorId.trim()
+                  ? { assignedCollectorId: sub.assignedCollectorId.trim().slice(0, 128) }
+                  : {}),
+                ...(typeof sub.collectorCode === 'string' && normalizeCodeForHash(sub.collectorCode).length >= 4
+                  ? { collectorCode: normalizeCodeForHash(sub.collectorCode) }
+                  : {}),
+                ...(sub.subscriberType === 'monthly' || sub.subscriberType === 'semi_monthly'
+                  ? { subscriberType: sub.subscriberType }
+                  : {}),
+                ...(sub.billingCycle === '1-30' || sub.billingCycle === '1-15' || sub.billingCycle === '16-30'
+                  ? { billingCycle: sub.billingCycle }
+                  : {}),
                 ...(mgrCode ? { managerCode: normalizeCodeForHash(mgrCode) } : {}),
                 updatedAt: serverTimestamp(),
               }).catch(() => {});
@@ -895,7 +907,7 @@ export async function syncStaffCachesToFirestore(
       const accessHash = await computeStaffAccessHash(codeRec.code);
       const bucket = stripPhotosFromStationBucket(stationData[codeRec.stationId] ?? {});
       const stationCollectors =
-        codeRec.role === 'manager'
+        codeRec.role === 'manager' || codeRec.role === 'accountant'
           ? codes.filter(
               (c) => c.stationId === codeRec.stationId && c.role === 'collector',
             )
@@ -2404,6 +2416,13 @@ export async function saveStationSubscriberToFirestore(params: {
       return true;
     }
 
+    const explicitAssignedId = String(params.subscriber.assignedCollectorId ?? '')
+      .trim()
+      .slice(0, 128);
+    const explicitColCode = normalizeCodeForHash(
+      params.subscriber.collectorCode || explicitAssignedId || '',
+    );
+
     const payload: Record<string, unknown> = {
       ...(subNum ? { subscriberNumber: subNum } : {}),
       meterNumber: cleanMeter,
@@ -2428,14 +2447,68 @@ export async function saveStationSubscriberToFirestore(params: {
         1,
         Math.min(100000, Math.round(Number(params.subscriber.sequenceOrder) || 1)),
       ),
+      ...(explicitAssignedId ? { assignedCollectorId: explicitAssignedId } : {}),
+      ...(params.subscriber.subscriberType === 'monthly' ||
+      params.subscriber.subscriberType === 'semi_monthly'
+        ? { subscriberType: params.subscriber.subscriberType }
+        : {}),
+      ...(params.subscriber.billingCycle === '1-30' ||
+      params.subscriber.billingCycle === '1-15' ||
+      params.subscriber.billingCycle === '16-30'
+        ? { billingCycle: params.subscriber.billingCycle }
+        : {}),
       ...(mgrCode ? { managerCode: mgrCode } : {}),
       ...(params.accountantId ? { accountantId: params.accountantId } : {}),
       ...(accCode ? { accountantCode: accCode } : {}),
-      ...(colCode ? { collectorCode: colCode } : {}),
+      ...(explicitColCode.length >= 4
+        ? { collectorCode: explicitColCode }
+        : colCode.length >= 4
+          ? { collectorCode: colCode }
+          : {}),
       updatedAt: serverTimestamp(),
     };
     await setDoc(subRef, payload, { merge: true });
     return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function assignSubscriberCollectorInFirestore(params: {
+  stationId: string;
+  subscriber: Subscriber;
+  collectorCode: string; // empty string unassigns
+  managerCode?: string;
+}): Promise<boolean> {
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+  const subId = sanitizeVaultDocId(params.subscriber.id);
+  const normCol = normalizeCodeForHash(params.collectorCode);
+  const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
+  const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
+  try {
+    const snap = await getDocFromServer(subRef)
+      .catch(() => getDoc(subRef))
+      .catch(() => null);
+    const existingData =
+      snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+    if (existingData && String(existingData.subscriberName ?? '').trim().length >= 2) {
+      await updateDoc(subRef, {
+        assignedCollectorId: normCol,
+        collectorCode: normCol.length >= 4 ? normCol : deleteField(),
+        ...(mgrCode ? { managerCode: mgrCode } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    }
+    return await saveStationSubscriberToFirestore({
+      stationId: safeStationId,
+      subscriber: {
+        ...params.subscriber,
+        assignedCollectorId: normCol || undefined,
+        collectorCode: normCol.length >= 4 ? normCol : undefined,
+      },
+      managerCode: params.managerCode,
+    });
   } catch {
     return false;
   }
@@ -2590,6 +2663,14 @@ export function mapSnapshotSubscriberDoc(
     typeof x.subscriberNumber === 'string' && x.subscriberNumber.trim()
       ? x.subscriberNumber.trim()
       : docId.replace(/^sub_/, '');
+  const assignedId =
+    typeof x.assignedCollectorId === 'string' && x.assignedCollectorId.trim()
+      ? x.assignedCollectorId.trim()
+      : undefined;
+  const colCode =
+    typeof x.collectorCode === 'string' && x.collectorCode.trim()
+      ? normalizeCodeForHash(x.collectorCode)
+      : undefined;
   return {
     id: docId,
     subscriberNumber: subNum,
@@ -2611,9 +2692,39 @@ export function mapSnapshotSubscriberDoc(
     creditBalanceYer: Number(x.creditBalanceYer ?? 0),
     zoneStreet: String(x.zoneStreet ?? 'شارع عام'),
     sequenceOrder: Number(x.sequenceOrder ?? 1),
+    ...(assignedId ? { assignedCollectorId: assignedId } : {}),
+    ...(colCode ? { collectorCode: colCode } : {}),
+    ...(x.subscriberType === 'monthly' || x.subscriberType === 'semi_monthly'
+      ? { subscriberType: x.subscriberType }
+      : {}),
+    ...(x.billingCycle === '1-30' || x.billingCycle === '1-15' || x.billingCycle === '16-30'
+      ? { billingCycle: x.billingCycle }
+      : {}),
     syncStatus: 'synced',
     updatedAt: timestampToIso(x.updatedAt),
   };
+}
+
+export async function loadStationCollectorsFromFirestore(
+  stationId: string,
+): Promise<CollectorProfile[]> {
+  try {
+    const safeStationId = sanitizeVaultDocId(stationId);
+    const colRef = collection(db, 'stations', safeStationId, 'collectors');
+    const snap = await getDocsFromServer(colRef).catch((err) => {
+      if (isOfflineFirestoreError(err)) return getDocs(colRef);
+      throw err;
+    });
+    const list: CollectorProfile[] = [];
+    snap.forEach((d) => {
+      list.push(
+        mapSnapshotCollectorProfile(d.id, d.data() as Record<string, unknown>),
+      );
+    });
+    return list;
+  } catch {
+    return [];
+  }
 }
 
 export async function loadStationDocFromFirestore(
@@ -2847,8 +2958,8 @@ export function subscribeRoleRealtimeSync(
     ),
   );
 
-  // 6. Manager collectors permission list listener
-  if (params.role === 'manager') {
+  // 6. Manager & Accountant collectors list live listener
+  if (params.role === 'manager' || params.role === 'accountant') {
     unsubscribers.push(
       onSnapshot(
         collection(db, 'stations', safeStationId, 'collectors'),

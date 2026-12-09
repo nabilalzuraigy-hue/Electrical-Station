@@ -87,6 +87,10 @@ interface SubscriberRecord {
   last3MonthsAvgKwh?: number;
   zoneStreet: string;
   sequenceOrder: number;
+  assignedCollectorId?: string;
+  collectorCode?: string;
+  subscriberType?: 'monthly' | 'semi_monthly';
+  billingCycle?: '1-30' | '1-15' | '16-30';
   appliedReadingIds?: string[];
   appliedReceiptIds?: string[];
   updatedAt: string;
@@ -258,6 +262,8 @@ interface StationPaymentServerRecord {
   method: 'cash' | 'jeeb' | 'floosak' | 'jawali' | 'one_cash' | 'hawala';
   transactionRef: string;
   notes?: string;
+  collectorCode?: string;
+  accountantCode?: string;
   recordedByRole: 'accountant' | 'collector' | 'manager';
   recordedByName: string;
   paidAt: string;
@@ -1007,21 +1013,23 @@ const WILDCARD_ZONES = new Set([
   '*',
 ]);
 
-function filterSubscribersByZones<T extends { zoneStreet: string }>(
-  subscribers: T[],
-  assignedZones: string[],
-): T[] {
-  const effective = assignedZones
+function subscriberBelongsToCollectorServer(
+  sub: Pick<SubscriberRecord, 'zoneStreet' | 'assignedCollectorId' | 'collectorCode'>,
+  collector?: AccessCodeRecord | null,
+): boolean {
+  if (!collector) return false;
+  const colCode = normalizeCode(collector.code);
+  const explicit = normalizeCode(sub.assignedCollectorId || sub.collectorCode || '');
+  if (explicit && explicit !== 'UNASSIGNED') {
+    return Boolean(colCode && explicit === colCode);
+  }
+  const effectiveZones = (collector.assignedZones ?? [])
     .map(normalizeArabicZone)
     .filter((z) => z.length > 0 && !WILDCARD_ZONES.has(z));
-  if (effective.length === 0) return subscribers;
-  return subscribers.filter((sub) => {
-    const subZone = normalizeArabicZone(sub.zoneStreet);
-    if (!subZone) return false;
-    return effective.some(
-      (z) => subZone === z || subZone.includes(z) || z.includes(subZone),
-    );
-  });
+  if (effectiveZones.length === 0) return false;
+  const subZone = normalizeArabicZone(sub.zoneStreet);
+  if (!subZone) return false;
+  return effectiveZones.some((z) => subZone === z);
 }
 
 function buildStationStatePayload(
@@ -1055,19 +1063,31 @@ function buildStationStatePayload(
 
   if (role === 'collector' && collectorCode) {
     const colRecord = store.codes[collectorCode];
-    const zones = colRecord?.assignedZones ?? [];
-    const filteredSubscribers = filterSubscribersByZones(allSubscribers, zones);
+    const normColCode = normalizeCode(collectorCode);
+    const filteredSubscribers = allSubscribers.filter((s) =>
+      subscriberBelongsToCollectorServer(s, colRecord),
+    );
     const subIds = new Set(filteredSubscribers.map((s) => s.id));
     return {
       station,
       collectors: colRecord ? [colRecord] : [],
       subscribers: filteredSubscribers,
       readings: allReadings.filter((r) => subIds.has(r.subscriberId)),
-      receipts: allReceipts.filter((rc) => subIds.has(rc.subscriberId)),
+      receipts: allReceipts.filter(
+        (rc) =>
+          subIds.has(rc.subscriberId) &&
+          (!rc.collectorCode || normalizeCode(rc.collectorCode) === normColCode),
+      ),
       alerts: [],
       expenses: [],
       collectorLocations: [],
-      payments: allPayments.filter((p) => !p.isTest && subIds.has(p.subscriberId)),
+      payments: allPayments.filter(
+        (p) =>
+          !p.isTest &&
+          subIds.has(p.subscriberId) &&
+          p.recordedByRole === 'collector' &&
+          (!p.collectorCode || normalizeCode(p.collectorCode) === normColCode),
+      ),
       ledger: allLedger.filter((l) => !l.isTest && subIds.has(l.subscriberId)),
     };
   }
@@ -1478,6 +1498,12 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
             : 'cash',
         transactionRef: readRestStr(f.transactionRef),
         ...(readRestStr(f.notes) ? { notes: readRestStr(f.notes) } : {}),
+        ...(readRestStr(f.collectorCode)
+          ? { collectorCode: readRestStr(f.collectorCode) }
+          : {}),
+        ...(readRestStr(f.accountantCode)
+          ? { accountantCode: readRestStr(f.accountantCode) }
+          : {}),
         recordedByRole:
           roleRaw === 'collector' || roleRaw === 'manager' ? roleRaw : 'accountant',
         recordedByName: readRestStr(f.recordedByName) || 'المحاسب',
@@ -4515,6 +4541,11 @@ Return JSON with:
       });
     }
 
+    const colRecord =
+      session.role === 'collector' && session.code
+        ? store.codes[session.code]
+        : null;
+
     if (readings.length > 0) {
       if (!perms.canRecordReadings) {
         res.status(403).json({ error: 'ليست لديك صلاحية رفع القراءات.' });
@@ -4525,6 +4556,12 @@ Return JSON with:
         const subId = normalizeId(rd?.subscriberId);
         const sub = findBucketSubscriber(bucket, subId, rd?.meterNumber);
         if (!sub) continue;
+        if (colRecord && !subscriberBelongsToCollectorServer(sub, colRecord)) {
+          res.status(403).json({
+            error: 'غير مسموح: لا يمكنك تسجيل قراءة لمشترك تابع لمحصّل آخر.',
+          });
+          return;
+        }
 
         const prev = Math.max(0, Number(rd?.previousReading) || 0);
         const lowerReason =
@@ -4721,6 +4758,16 @@ Return JSON with:
         }
         const subId = normalizeId(rc?.subscriberId);
         const targetSub = findBucketSubscriber(bucket, subId, rc?.meterNumber);
+        if (
+          colRecord &&
+          targetSub &&
+          !subscriberBelongsToCollectorServer(targetSub, colRecord)
+        ) {
+          res.status(403).json({
+            error: 'غير مسموح: لا يمكنك تسجيل سند سداد لمشترك تابع لمحصّل آخر.',
+          });
+          return;
+        }
         const amountPaidYer = Math.max(1, Number(rc?.amountPaidYer) || 0);
         const remainingBalanceYer = Math.max(
           0,
@@ -5400,6 +5447,47 @@ Return JSON with:
     saveStore(store);
     res.json({ ok: true, station });
   });
+
+  app.post(
+    '/api/stations/:stationId/subscribers/assign-collector',
+    requireStaff,
+    (req, res) => {
+      const session = (req as Request & { session: SessionPayload }).session;
+      if (session.role !== 'manager' && session.role !== 'admin') {
+        res.status(403).json({
+          error: 'تعيين المحصّل للمشتركين متاح لمدير المحطة فقط.',
+        });
+        return;
+      }
+      const station = store.stations[req.params.stationId];
+      if (!station) {
+        res.status(404).json({ error: 'المحطة غير موجودة.' });
+        return;
+      }
+      const bucket = getBucket(req.params.stationId);
+      const subscriberIds = Array.isArray(req.body?.subscriberIds)
+        ? (req.body.subscriberIds as unknown[]).map((id) => normalizeId(id)).filter(Boolean)
+        : [];
+      const colCode = normalizeCode(String(req.body?.collectorCode ?? ''));
+      const nowIso = new Date().toISOString();
+      let updatedCount = 0;
+
+      for (const subId of subscriberIds) {
+        const existing = bucket.subscribers[subId];
+        if (!existing) continue;
+        bucket.subscribers[subId] = {
+          ...existing,
+          assignedCollectorId: colCode || undefined,
+          collectorCode: colCode.length >= 4 ? colCode : undefined,
+          updatedAt: nowIso,
+        };
+        updatedCount++;
+      }
+
+      saveStore(store);
+      res.json({ ok: true, updatedCount, collectorCode: colCode });
+    },
+  );
 
   // ============================================================
   // Vite Middleware (Dev) or Static Assets (Production)

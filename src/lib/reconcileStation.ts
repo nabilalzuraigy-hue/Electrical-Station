@@ -1,5 +1,6 @@
 import {
   PAYMENT_METHOD_LABELS,
+  type CollectorProfile,
   type LedgerEntry,
   type ManagerAlert,
   type MeterReading,
@@ -66,6 +67,17 @@ export function mergeSubscriberRecords(
   const otherMeter = String(other.meterNumber ?? '').trim();
   const mergedMeter = baseName ? base.meterNumber ?? '' : baseMeter || otherMeter;
 
+  const mergedAssignedCollectorId =
+    String(base.assignedCollectorId ?? '').trim() ||
+    String(other.assignedCollectorId ?? '').trim() ||
+    undefined;
+  const mergedCollectorCode =
+    String(base.collectorCode ?? '').trim() ||
+    String(other.collectorCode ?? '').trim() ||
+    undefined;
+  const mergedSubType = base.subscriberType ?? other.subscriberType;
+  const mergedBillingCycle = base.billingCycle ?? other.billingCycle;
+
   return {
     ...other,
     ...base,
@@ -74,6 +86,10 @@ export function mergeSubscriberRecords(
     phone: mergedPhone,
     zoneStreet: mergedZone,
     meterNumber: mergedMeter,
+    ...(mergedAssignedCollectorId ? { assignedCollectorId: mergedAssignedCollectorId } : {}),
+    ...(mergedCollectorCode ? { collectorCode: mergedCollectorCode } : {}),
+    ...(mergedSubType ? { subscriberType: mergedSubType } : {}),
+    ...(mergedBillingCycle ? { billingCycle: mergedBillingCycle } : {}),
     ...(mergedAppliedRd.length > 0 ? { appliedReadingIds: mergedAppliedRd } : {}),
     ...(mergedAppliedRc.length > 0 ? { appliedReceiptIds: mergedAppliedRc } : {}),
     updatedAt: inTs >= exTs ? inTs : exTs,
@@ -856,4 +872,433 @@ export function reconcileSubscribersWithFullLedger(params: {
       ...(latestTs ? { updatedAt: latestTs } : {}),
     };
   });
+}
+
+// ============================================================
+// Collector Isolation, 5-Slot Ordering & Arrears Separation
+// ============================================================
+
+export function normalizeCollectorIdentityCode(raw?: string | null): string {
+  return String(raw ?? '')
+    .trim()
+    .toUpperCase();
+}
+
+export function normalizeArabicMatchText(raw?: string | null): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export function isHameedAdadCollectorName(name?: string | null): boolean {
+  const n = normalizeArabicMatchText(name);
+  if (!n) return false;
+  return (
+    n.includes('حميد عداعد') ||
+    (n.includes('حميد') && n.includes('عداعد')) ||
+    n.includes('عداعد')
+  );
+}
+
+const WILDCARD_ZONE_NAMES = new Set([
+  '*',
+  'الكل',
+  'كل الحارات',
+  'جميع الحارات',
+  'كل المناطق',
+  'all',
+]);
+
+export function filterConcreteAssignedZones(zones?: string[] | null): string[] {
+  if (!Array.isArray(zones)) return [];
+  return zones
+    .map((z) => String(z ?? '').trim())
+    .filter((z) => z.length > 0 && !WILDCARD_ZONE_NAMES.has(normalizeArabicMatchText(z)));
+}
+
+export interface CollectorOwnershipContext {
+  code?: string;
+  id?: string;
+  name?: string;
+  assignedZones?: string[];
+}
+
+export function subscriberBelongsToCollector(
+  sub: Pick<Subscriber, 'id' | 'zoneStreet' | 'assignedCollectorId' | 'collectorCode'>,
+  collector: CollectorOwnershipContext,
+): boolean {
+  const ctxCode = normalizeCollectorIdentityCode(collector.code || collector.id);
+  const ctxId = normalizeCollectorIdentityCode(collector.id || collector.code);
+  const explicitAssigned =
+    normalizeCollectorIdentityCode(sub.assignedCollectorId) ||
+    normalizeCollectorIdentityCode(sub.collectorCode);
+
+  if (explicitAssigned && explicitAssigned !== 'UNASSIGNED') {
+    if (!ctxCode && !ctxId) return false;
+    return explicitAssigned === ctxCode || explicitAssigned === ctxId;
+  }
+
+  const concreteZones = filterConcreteAssignedZones(collector.assignedZones);
+  if (concreteZones.length === 0) {
+    return false;
+  }
+  const subZoneNorm = normalizeArabicMatchText(sub.zoneStreet);
+  if (!subZoneNorm) return false;
+  return concreteZones.some((z) => normalizeArabicMatchText(z) === subZoneNorm);
+}
+
+export function receiptBelongsToCollector(
+  rc: Pick<PaymentReceipt, 'collectorUid' | 'collectorName'>,
+  collector: CollectorOwnershipContext,
+): boolean {
+  const rcUid = normalizeCollectorIdentityCode(rc.collectorUid);
+  const ctxCode = normalizeCollectorIdentityCode(collector.code || collector.id);
+  const ctxId = normalizeCollectorIdentityCode(collector.id || collector.code);
+  if (rcUid && (ctxCode || ctxId)) {
+    return rcUid === ctxCode || rcUid === ctxId;
+  }
+  const rcName = normalizeArabicMatchText(rc.collectorName);
+  const ctxName = normalizeArabicMatchText(collector.name);
+  return Boolean(rcName && ctxName && rcName === ctxName);
+}
+
+export function orderStationCollectorsFiveSlots(
+  collectors: CollectorProfile[],
+): CollectorProfile[] {
+  const uniqueByCode = new Map<string, CollectorProfile>();
+  for (const col of collectors) {
+    const key = normalizeCollectorIdentityCode(col.code || col.id || col.inviteCode || col.name);
+    if (!key) continue;
+    if (!uniqueByCode.has(key)) {
+      uniqueByCode.set(key, col);
+    }
+  }
+  const all = Array.from(uniqueByCode.values());
+  const hameed = all.find((c) => isHameedAdadCollectorName(c.name));
+  const others = all
+    .filter((c) => c !== hameed)
+    .sort((a, b) => {
+      const ta = String(a.createdAt ?? '');
+      const tb = String(b.createdAt ?? '');
+      const cmp = ta.localeCompare(tb);
+      if (cmp !== 0) return cmp;
+      return String(a.code ?? a.id).localeCompare(String(b.code ?? b.id));
+    });
+
+  const ordered = hameed ? [hameed, ...others] : others;
+  return ordered.slice(0, 5);
+}
+
+export interface SubscriberArrearsBreakdown {
+  immutableCurrentInvoiceYer: number;
+  oldArrearsBeforeCurrentYer: number;
+  paidSinceLatestCycleYer: number;
+  paidTowardOldArrearsYer: number;
+  paidTowardCurrentCycleYer: number;
+  remainingOldArrearsYer: number;
+  remainingCurrentCycleArrearsYer: number;
+  totalRemainingDebtYer: number;
+  creditBalanceYer: number;
+}
+
+function collectDedupedSubscriberPaymentsAndReceipts(params: {
+  subscriberId: string;
+  subscriberNumber?: string;
+  meterNumber?: string;
+  needsMeterReview?: boolean;
+  receipts: PaymentReceipt[];
+  payments?: StationPaymentRecord[];
+  isTest?: boolean;
+}): Array<{ id: string; paidAt: string; amountYer: number }> {
+  const events: Array<{ id: string; paidAt: string; amountYer: number }> = [];
+  const seenIds = new Set<string>();
+  const subNum = String(
+    params.subscriberNumber || params.subscriberId.replace(/^sub_/, '').replace(/^test_/, ''),
+  ).trim();
+  const subMeter = String(params.meterNumber ?? '').trim();
+
+  const matchingPayments = (params.payments ?? []).filter((p) => {
+    if (Boolean(p.isTest) !== Boolean(params.isTest)) return false;
+    if (p.isReversal) return false;
+    if (!(Number(p.amountPaidYer) > 0)) return false;
+    return (
+      p.subscriberId === params.subscriberId ||
+      (Boolean(subNum) && String(p.subscriberNumber ?? '').trim() === subNum)
+    );
+  });
+
+  for (const p of matchingPayments) {
+    if (seenIds.has(p.id)) continue;
+    seenIds.add(p.id);
+    events.push({
+      id: p.id,
+      paidAt: String(p.paidAt ?? ''),
+      amountYer: Math.max(0, Math.round(Number(p.amountPaidYer) || 0)),
+    });
+  }
+
+  if (!params.isTest) {
+    for (const rc of params.receipts) {
+      if (!rc?.id || seenIds.has(rc.id)) continue;
+      if (!(Number(rc.amountPaidYer) > 0)) continue;
+      const matchesSub =
+        rc.subscriberId === params.subscriberId ||
+        (!rc.subscriberId &&
+          !params.needsMeterReview &&
+          Boolean(subMeter) &&
+          rc.meterNumber === subMeter);
+      if (!matchesSub) continue;
+
+      const rcAmt = Math.max(0, Math.round(Number(rc.amountPaidYer) || 0));
+      const rcMs = Date.parse(String(rc.paidAt ?? ''));
+      const dupWithPayment = matchingPayments.some(
+        (p) =>
+          Math.abs(Math.round(Number(p.amountPaidYer) || 0) - rcAmt) <= 0.5 &&
+          (!Number.isFinite(rcMs) ||
+            Math.abs(Date.parse(String(p.paidAt ?? '')) - rcMs) < 180000),
+      );
+      if (dupWithPayment) continue;
+
+      seenIds.add(rc.id);
+      events.push({
+        id: rc.id,
+        paidAt: String(rc.paidAt ?? ''),
+        amountYer: rcAmt,
+      });
+    }
+  }
+
+  return events.sort((a, b) => a.paidAt.localeCompare(b.paidAt));
+}
+
+export function computeSubscriberArrearsBreakdown(params: {
+  subscriber: Pick<
+    Subscriber,
+    | 'id'
+    | 'subscriberNumber'
+    | 'meterNumber'
+    | 'needsMeterReview'
+    | 'previousDebtYer'
+    | 'creditBalanceYer'
+  >;
+  latestApprovedReading?: MeterReading | null;
+  receipts: PaymentReceipt[];
+  payments?: StationPaymentRecord[];
+  isTest?: boolean;
+}): SubscriberArrearsBreakdown {
+  const totalRemainingDebtYer = Math.max(
+    0,
+    Math.round(Number(params.subscriber.previousDebtYer) || 0),
+  );
+  const creditBalanceYer = Math.max(
+    0,
+    Math.round(Number(params.subscriber.creditBalanceYer) || 0),
+  );
+  const rd = params.latestApprovedReading;
+  const isApprovedRd =
+    Boolean(rd) &&
+    rd!.approvalStatus !== 'rejected' &&
+    rd!.approvalStatus !== 'pending_manager';
+
+  if (!isApprovedRd || !rd) {
+    return {
+      immutableCurrentInvoiceYer: 0,
+      oldArrearsBeforeCurrentYer: totalRemainingDebtYer,
+      paidSinceLatestCycleYer: 0,
+      paidTowardOldArrearsYer: 0,
+      paidTowardCurrentCycleYer: 0,
+      remainingOldArrearsYer: totalRemainingDebtYer,
+      remainingCurrentCycleArrearsYer: 0,
+      totalRemainingDebtYer,
+      creditBalanceYer,
+    };
+  }
+
+  const immutableCurrentInvoiceYer = Math.max(
+    0,
+    Math.round(Number(rd.currentBillYer) || 0),
+  );
+  const oldArrearsBeforeCurrentYer = Math.max(
+    0,
+    Math.round(Number(rd.previousDebtYer) || 0),
+  );
+  const rdTs = String(rd.recordedAt ?? '');
+  const events = collectDedupedSubscriberPaymentsAndReceipts({
+    subscriberId: params.subscriber.id,
+    subscriberNumber: params.subscriber.subscriberNumber,
+    meterNumber: params.subscriber.meterNumber,
+    needsMeterReview: params.subscriber.needsMeterReview,
+    receipts: params.receipts,
+    payments: params.payments,
+    isTest: params.isTest,
+  });
+
+  const paidSinceLatestCycleYer = events
+    .filter((ev) => !rdTs || ev.paidAt >= rdTs)
+    .reduce((s, ev) => s + ev.amountYer, 0);
+
+  const paidTowardOldArrearsYer = Math.min(
+    oldArrearsBeforeCurrentYer,
+    paidSinceLatestCycleYer,
+  );
+  const leftoverForCurrent = Math.max(
+    0,
+    paidSinceLatestCycleYer - paidTowardOldArrearsYer,
+  );
+  const paidTowardCurrentCycleYer = Math.min(
+    immutableCurrentInvoiceYer,
+    leftoverForCurrent,
+  );
+
+  // Anchor final split to authoritative reconciled totalRemainingDebtYer
+  const remainingCurrentCycleArrearsYer = Math.min(
+    totalRemainingDebtYer,
+    Math.max(0, immutableCurrentInvoiceYer - paidTowardCurrentCycleYer),
+  );
+  const remainingOldArrearsYer = Math.max(
+    0,
+    totalRemainingDebtYer - remainingCurrentCycleArrearsYer,
+  );
+
+  return {
+    immutableCurrentInvoiceYer,
+    oldArrearsBeforeCurrentYer,
+    paidSinceLatestCycleYer,
+    paidTowardOldArrearsYer,
+    paidTowardCurrentCycleYer,
+    remainingOldArrearsYer,
+    remainingCurrentCycleArrearsYer,
+    totalRemainingDebtYer,
+    creditBalanceYer,
+  };
+}
+
+export function allocatePaymentCycleSplits(params: {
+  subscribers: Subscriber[];
+  readings: MeterReading[];
+  receipts: PaymentReceipt[];
+  payments?: StationPaymentRecord[];
+  isTest?: boolean;
+}): {
+  splitByEventKey: Map<string, { currentCycleYer: number; oldArrearsYer: number }>;
+  totalCurrentCycleArrearsYer: number;
+  totalOldArrearsYer: number;
+} {
+  const latestApprovedBySub = new Map<string, MeterReading>();
+  const approvedReadingsBySub = new Map<string, MeterReading[]>();
+
+  for (const r of params.readings) {
+    if (!r?.id) continue;
+    if (r.approvalStatus === 'rejected' || r.approvalStatus === 'pending_manager') {
+      continue;
+    }
+    const list = approvedReadingsBySub.get(r.subscriberId) ?? [];
+    list.push(r);
+    approvedReadingsBySub.set(r.subscriberId, list);
+  }
+
+  for (const [subId, list] of approvedReadingsBySub.entries()) {
+    list.sort((a, b) => String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')));
+    latestApprovedBySub.set(subId, list[list.length - 1]);
+  }
+
+  const splitByEventKey = new Map<
+    string,
+    { currentCycleYer: number; oldArrearsYer: number }
+  >();
+  let totalCurrentCycleArrearsYer = 0;
+  let totalOldArrearsYer = 0;
+
+  for (const sub of params.subscribers) {
+    const rdList = approvedReadingsBySub.get(sub.id) ?? [];
+    const latestRd = latestApprovedBySub.get(sub.id) ?? null;
+    const breakdown = computeSubscriberArrearsBreakdown({
+      subscriber: sub,
+      latestApprovedReading: latestRd,
+      receipts: params.receipts,
+      payments: params.payments,
+      isTest: params.isTest,
+    });
+    totalCurrentCycleArrearsYer += breakdown.remainingCurrentCycleArrearsYer;
+    totalOldArrearsYer += breakdown.remainingOldArrearsYer;
+
+    const events = collectDedupedSubscriberPaymentsAndReceipts({
+      subscriberId: sub.id,
+      subscriberNumber: sub.subscriberNumber,
+      meterNumber: sub.meterNumber,
+      needsMeterReview: sub.needsMeterReview,
+      receipts: params.receipts,
+      payments: params.payments,
+      isTest: params.isTest,
+    });
+
+    if (events.length === 0) continue;
+
+    // Track FIFO balances chronologically for each reading cycle:
+    // before a reading occurs, payments pay off oldDebtPool.
+    // When a new reading occurs, any previously unpaid currentCyclePool rolls into oldDebtPool,
+    // and the new reading's currentBillYer becomes the active currentCyclePool!
+    let oldDebtPool = 0;
+    let currentCyclePool = 0;
+
+    if (rdList.length > 0) {
+      oldDebtPool = Math.max(0, Math.round(Number(rdList[0].previousDebtYer) || 0));
+    } else {
+      oldDebtPool = Math.max(0, Math.round(Number(sub.previousDebtYer) || 0));
+    }
+
+    type ChronoItem =
+      | { kind: 'rd'; ts: string; rd: MeterReading }
+      | { kind: 'ev'; ts: string; ev: { id: string; paidAt: string; amountYer: number } };
+
+    const chrono: ChronoItem[] = [
+      ...rdList.map((rd) => ({ kind: 'rd' as const, ts: String(rd.recordedAt ?? ''), rd })),
+      ...events.map((ev) => ({ kind: 'ev' as const, ts: ev.paidAt, ev })),
+    ].sort((a, b) => {
+      const c = a.ts.localeCompare(b.ts);
+      if (c !== 0) return c;
+      if (a.kind === b.kind) return 0;
+      return a.kind === 'rd' ? -1 : 1;
+    });
+
+    let seenFirstReading = false;
+    for (const item of chrono) {
+      if (item.kind === 'rd') {
+        if (seenFirstReading) {
+          oldDebtPool += currentCyclePool;
+        } else {
+          oldDebtPool = Math.max(
+            oldDebtPool,
+            Math.max(0, Math.round(Number(item.rd.previousDebtYer) || 0)),
+          );
+          seenFirstReading = true;
+        }
+        currentCyclePool = Math.max(0, Math.round(Number(item.rd.currentBillYer) || 0));
+      } else {
+        const payAmt = item.ev.amountYer;
+        const appliedOld = Math.min(oldDebtPool, payAmt);
+        oldDebtPool = Math.max(0, oldDebtPool - appliedOld);
+        const rem = Math.max(0, payAmt - appliedOld);
+        const appliedCur = Math.min(currentCyclePool, rem);
+        currentCyclePool = Math.max(0, currentCyclePool - appliedCur);
+        // Any overpayment/advance after clearing both pools is treated as current-cycle prepayment
+        const leftover = Math.max(0, rem - appliedCur);
+        splitByEventKey.set(item.ev.id, {
+          oldArrearsYer: appliedOld,
+          currentCycleYer: appliedCur + leftover,
+        });
+      }
+    }
+  }
+
+  return {
+    splitByEventKey,
+    totalCurrentCycleArrearsYer: Math.round(totalCurrentCycleArrearsYer),
+    totalOldArrearsYer: Math.round(totalOldArrearsYer),
+  };
 }

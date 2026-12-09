@@ -50,7 +50,13 @@ import {
   mergePaymentLists,
   subscribeAccountingRealtime,
 } from '../lib/accountant';
-import { reconcileSubscribersWithFullLedger } from '../lib/reconcileStation';
+import {
+  computeSubscriberArrearsBreakdown,
+  filterConcreteAssignedZones,
+  receiptBelongsToCollector,
+  reconcileSubscribersWithFullLedger,
+  subscriberBelongsToCollector,
+} from '../lib/reconcileStation';
 import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
@@ -81,49 +87,6 @@ const LOWER_REASON_LABELS: Record<LowerReadingReason, string> = {
   meter_reset: 'تم تصفير العداد',
   previous_error: 'خطأ في القراءة السابقة',
 };
-
-const WILDCARD_ZONES = new Set([
-  'جميع الحارات',
-  'جميع المناطق',
-  'كل الحارات',
-  'كل المناطق',
-  'الكل',
-  'عام',
-  'all',
-  '*',
-]);
-
-function normalizeArabicZone(zone: string | undefined | null): string {
-  return String(zone ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\u064B-\u065F\u0670]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي')
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/\s+/g, ' ');
-}
-
-function subscriberMatchesAssignedZones(
-  subZone: string | undefined | null,
-  assignedZones: string[],
-  importedLocally?: boolean,
-): boolean {
-  if (importedLocally || assignedZones.length === 0) return true;
-  const effectiveAssigned = assignedZones
-    .map((z) => normalizeArabicZone(z))
-    .filter((z) => z.length > 0 && !WILDCARD_ZONES.has(z));
-  if (effectiveAssigned.length === 0) return true;
-  const normalizedSub = normalizeArabicZone(subZone);
-  if (!normalizedSub) return false;
-  return effectiveAssigned.some(
-    (z) =>
-      normalizedSub === z ||
-      normalizedSub.includes(z) ||
-      z.includes(normalizedSub),
-  );
-}
 
 const NO_PHOTO_REASON_PRESETS = [
   'لا يوجد عداد',
@@ -452,34 +415,44 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     state,
   ]);
 
+  const collectorOwnershipContext = useMemo(
+    () => ({
+      code: resolvedCollectorCode,
+      id: activeCollector?.id,
+      name: resolvedCollectorName,
+      assignedZones,
+    }),
+    [resolvedCollectorCode, activeCollector?.id, resolvedCollectorName, assignedZones],
+  );
+
+  const myConcreteZones = useMemo(
+    () => filterConcreteAssignedZones(assignedZones),
+    [assignedZones],
+  );
+
+  const mySubscribers = useMemo(() => {
+    if (isManagerPreview) return effectiveSubscribers;
+    return effectiveSubscribers.filter((sub) =>
+      subscriberBelongsToCollector(sub, collectorOwnershipContext),
+    );
+  }, [isManagerPreview, effectiveSubscribers, collectorOwnershipContext]);
+
+  const mySubscriberIds = useMemo(
+    () => new Set(mySubscribers.map((s) => s.id)),
+    [mySubscribers],
+  );
+
   const zones = useMemo(() => {
     const s = new Set<string>();
-    effectiveSubscribers.forEach((sub) => {
-      if (
-        subscriberMatchesAssignedZones(
-          sub.zoneStreet,
-          assignedZones,
-          sub.importedLocally,
-        )
-      ) {
-        s.add(sub.zoneStreet);
-      }
+    mySubscribers.forEach((sub) => {
+      if (sub.zoneStreet) s.add(sub.zoneStreet);
     });
     return Array.from(s);
-  }, [effectiveSubscribers, assignedZones]);
+  }, [mySubscribers]);
 
   const routeSubscribers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return effectiveSubscribers.filter((sub) => {
-      if (
-        !subscriberMatchesAssignedZones(
-          sub.zoneStreet,
-          assignedZones,
-          sub.importedLocally,
-        )
-      ) {
-        return false;
-      }
+    return mySubscribers.filter((sub) => {
       if (selectedZone !== 'all' && sub.zoneStreet !== selectedZone)
         return false;
       if (!q) return true;
@@ -492,7 +465,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         sub.phone.includes(q)
       );
     });
-  }, [effectiveSubscribers, searchTerm, selectedZone, assignedZones]);
+  }, [mySubscribers, searchTerm, selectedZone]);
 
   const selectedSubscriber: Subscriber | undefined = useMemo(
     () => routeSubscribers.find((s) => s.id === selectedSubscriberId),
@@ -505,7 +478,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       .filter(
         (r) =>
           r.approvalStatus !== 'rejected' &&
-          r.approvalStatus !== 'pending_manager',
+          r.approvalStatus !== 'pending_manager' &&
+          (isManagerPreview || mySubscriberIds.has(r.subscriberId)),
       )
       .sort((a, b) =>
         String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
@@ -519,11 +493,75 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       }
     }
     return map;
-  }, [state.readings]);
+  }, [state.readings, isManagerPreview, mySubscriberIds]);
+
+  const myCollectorReceipts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: PaymentReceipt[] = [];
+    const sorted = [...state.receipts].sort((a, b) =>
+      String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+    );
+    for (const rc of sorted) {
+      if (!rc?.id || seen.has(rc.id)) continue;
+      if (!isManagerPreview) {
+        if (
+          !receiptBelongsToCollector(rc, collectorOwnershipContext) ||
+          !mySubscriberIds.has(rc.subscriberId)
+        ) {
+          continue;
+        }
+      }
+      seen.add(rc.id);
+      list.push(rc);
+    }
+    return list;
+  }, [state.receipts, isManagerPreview, collectorOwnershipContext, mySubscriberIds]);
+
+  const myCollectorKpis = useMemo(() => {
+    let totalBillsYer = 0;
+    let totalOldArrearsYer = 0;
+    let totalCurrentCycleArrearsYer = 0;
+
+    for (const sub of mySubscribers) {
+      const latestRd =
+        latestReadingBySub.get(sub.id) ??
+        (sub.meterNumber ? latestReadingBySub.get(`meter:${sub.meterNumber}`) : undefined);
+      const breakdown = computeSubscriberArrearsBreakdown({
+        subscriber: sub,
+        latestApprovedReading: latestRd,
+        receipts: state.receipts,
+        payments: mergedCollectorPayments,
+      });
+      totalBillsYer += breakdown.immutableCurrentInvoiceYer;
+      totalOldArrearsYer += breakdown.remainingOldArrearsYer;
+      totalCurrentCycleArrearsYer += breakdown.remainingCurrentCycleArrearsYer;
+    }
+
+    const totalReceiptsYer = myCollectorReceipts.reduce(
+      (sum, rc) => sum + Math.max(0, Math.round(Number(rc.amountPaidYer) || 0)),
+      0,
+    );
+
+    return {
+      subscribersCount: mySubscribers.length,
+      totalBillsYer,
+      totalOldArrearsYer,
+      totalCurrentCycleArrearsYer,
+      totalArrearsYer: totalOldArrearsYer + totalCurrentCycleArrearsYer,
+      receiptsCount: myCollectorReceipts.length,
+      totalReceiptsYer,
+    };
+  }, [
+    mySubscribers,
+    latestReadingBySub,
+    state.receipts,
+    mergedCollectorPayments,
+    myCollectorReceipts,
+  ]);
 
   const paidSinceLatestReadingBySub = useMemo(() => {
     const map = new Map<string, number>();
-    for (const sub of effectiveSubscribers) {
+    for (const sub of mySubscribers) {
       const latestRd =
         latestReadingBySub.get(sub.id) ??
         (sub.meterNumber ? latestReadingBySub.get(`meter:${sub.meterNumber}`) : undefined);
@@ -561,21 +599,25 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       map.set(sub.id, Math.round(paid));
     }
     return map;
-  }, [effectiveSubscribers, latestReadingBySub, state.receipts, mergedCollectorPayments]);
+  }, [mySubscribers, latestReadingBySub, state.receipts, mergedCollectorPayments]);
 
   const pendingCount = useMemo(() => {
     const r = state.readings.filter(
+      (x) =>
+        (isManagerPreview || mySubscriberIds.has(x.subscriberId)) &&
+        (x.syncStatus === 'pending' || x.firestoreSynced === false),
+    ).length;
+    const rc = myCollectorReceipts.filter(
       (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
     ).length;
-    const rc = state.receipts.filter(
-      (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
-    ).length;
-    const s = effectiveSubscribers.filter((x) => x.syncStatus === 'pending').length;
+    const s = mySubscribers.filter((x) => x.syncStatus === 'pending').length;
     const al = (state.alerts ?? []).filter(
-      (x) => x.syncStatus === 'pending' || x.firestoreSynced === false,
+      (x) =>
+        (isManagerPreview || mySubscriberIds.has(x.subscriberId)) &&
+        (x.syncStatus === 'pending' || x.firestoreSynced === false),
     ).length;
     return r + rc + s + al;
-  }, [state, effectiveSubscribers]);
+  }, [state.readings, state.alerts, myCollectorReceipts, mySubscribers, mySubscriberIds, isManagerPreview]);
 
   const currentLocalPhotoEntry = useMemo(() => {
     if (currentPhotoEntryId) {
@@ -1095,6 +1137,16 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       })
     : '';
 
+  const selectedSubscriberBreakdown = useMemo(() => {
+    if (!selectedSubscriber) return null;
+    return computeSubscriberArrearsBreakdown({
+      subscriber: selectedSubscriber,
+      latestApprovedReading: latestApprovedForSelected,
+      receipts: state.receipts,
+      payments: mergedCollectorPayments,
+    });
+  }, [selectedSubscriber, latestApprovedForSelected, state.receipts, mergedCollectorPayments]);
+
   const persistCashReceiptOnly = (options?: {
     closeImmediately?: boolean;
     linkedReadingId?: string;
@@ -1108,6 +1160,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       if (options?.closeImmediately) {
         closeSubscriberWorkspace();
       }
+      return;
+    }
+
+    if (!subscriberBelongsToCollector(selectedSubscriber, collectorOwnershipContext)) {
+      setValidationError('غير مسموح: هذا المشترك تابع لمحصّل آخر.');
       return;
     }
 
@@ -1240,6 +1297,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     noPhotoReason?: string;
   }) => {
     if (isManagerPreview || !selectedSubscriber || activeFinalReading === null) {
+      return;
+    }
+
+    if (!subscriberBelongsToCollector(selectedSubscriber, collectorOwnershipContext)) {
+      setValidationError('غير مسموح: هذا المشترك تابع لمحصّل آخر.');
       return;
     }
 
@@ -1810,13 +1872,52 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             <button
               type="button"
               onClick={() =>
-                exportCollectorReadingsExcel(state, resolvedCollectorName)
+                exportCollectorReadingsExcel(state, resolvedCollectorName, {
+                  allowedSubscriberIds: isManagerPreview ? undefined : mySubscriberIds,
+                  collectorCode: resolvedCollectorCode,
+                  collectorId: activeCollector?.id,
+                })
               }
               className="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
             >
               <Download className="w-4 h-4 text-teal-700" />
               حفظ القراءات للكمبيوتر (USB)
             </button>
+          </div>
+        </div>
+
+        {/* Collector Scoped KPI Cards (ONLY MY subscribers, MY invoices, MY arrears, MY receipts) */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100">
+          <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500">مشتركيني المعينين</div>
+            <div className="text-lg font-extrabold text-slate-900 font-mono-nums mt-0.5">
+              {myCollectorKpis.subscribersCount}
+            </div>
+          </div>
+          <div className="rounded-xl bg-teal-50/70 border border-teal-200 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-teal-800">فواتير مشتركيني (الدورة)</div>
+            <div className="text-lg font-extrabold text-teal-900 font-mono-nums mt-0.5">
+              {formatCompactYer(myCollectorKpis.totalBillsYer)}
+            </div>
+          </div>
+          <div className="rounded-xl bg-rose-50/70 border border-rose-200 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-rose-800">متأخرات مشتركيني</div>
+            <div className="text-lg font-extrabold text-rose-900 font-mono-nums mt-0.5">
+              {formatCompactYer(myCollectorKpis.totalArrearsYer)}
+            </div>
+            <div className="text-[10px] text-rose-700 font-mono-nums mt-0.5">
+              قديمة: {formatCompactYer(myCollectorKpis.totalOldArrearsYer)} · حالية:{' '}
+              {formatCompactYer(myCollectorKpis.totalCurrentCycleArrearsYer)}
+            </div>
+          </div>
+          <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-emerald-800">سندات القبض المسجّلة بواسطتي</div>
+            <div className="text-lg font-extrabold text-emerald-900 font-mono-nums mt-0.5">
+              {formatCompactYer(myCollectorKpis.totalReceiptsYer)}
+            </div>
+            <div className="text-[10px] text-emerald-700 font-mono-nums mt-0.5">
+              عدد السندات: {myCollectorKpis.receiptsCount}
+            </div>
           </div>
         </div>
       </div>
@@ -1829,9 +1930,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-bold text-slate-900">
                 خط السير الميداني (
-                {assignedZones.length > 0
-                  ? assignedZones.join('، ')
-                  : 'جميع الحارات'}
+                {myConcreteZones.length > 0
+                  ? myConcreteZones.join('، ')
+                  : isManagerPreview
+                    ? 'جميع الحارات'
+                    : 'مشتركيني المعينين'}
                 )
               </h2>
               <span className="text-xs text-slate-500 font-mono-nums shrink-0">
@@ -2537,20 +2640,41 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     </div>
                     {(permissions.canViewDebts || cashPaidYer > 0 || alreadyPaidOnLatestYer > 0) && (
                       <>
-                        {/* 7. المتأخرات السابقة */}
-                        <div className="flex justify-between">
-                          <span className="text-slate-600">
-                            {isViewingLatestSavedReading
-                              ? 'المتأخرات قبل القراءة'
-                              : 'المتأخرات السابقة'}
-                          </span>
-                          <span className="font-mono-nums text-slate-800">
-                            {formatYer(smsArrearsBeforeReadingYer)}
-                          </span>
-                        </div>
+                        {isViewingLatestSavedReading && selectedSubscriberBreakdown ? (
+                          <>
+                            <div className="flex justify-between">
+                              <span className="text-slate-600">
+                                الفاتورة الحالية (ثابتة لا تتغير بالسداد)
+                              </span>
+                              <span className="font-mono-nums font-semibold text-teal-800">
+                                {formatYer(selectedSubscriberBreakdown.immutableCurrentInvoiceYer)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-slate-600">المتأخرات القديمة المتبقية</span>
+                              <span className="font-mono-nums text-slate-800">
+                                {formatYer(selectedSubscriberBreakdown.remainingOldArrearsYer)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-slate-600">متأخرات الدورة الحالية المتبقية</span>
+                              <span className="font-mono-nums text-slate-800">
+                                {formatYer(selectedSubscriberBreakdown.remainingCurrentCycleArrearsYer)}
+                              </span>
+                            </div>
+                          </>
+                        ) : (
+                          /* 7. المتأخرات السابقة */
+                          <div className="flex justify-between">
+                            <span className="text-slate-600">المتأخرات السابقة</span>
+                            <span className="font-mono-nums text-slate-800">
+                              {formatYer(smsArrearsBeforeReadingYer)}
+                            </span>
+                          </div>
+                        )}
                         {isViewingLatestSavedReading && alreadyPaidOnLatestYer > 0 && (
                           <div className="flex justify-between text-sm font-semibold text-emerald-700">
-                            <span>المدفوع مسبقاً بعد القراءة</span>
+                            <span>المدفوع مسبقاً بعد القراءة (ينقص المتأخرات فقط)</span>
                             <span className="font-mono-nums" dir="ltr">
                               - {formatYer(alreadyPaidOnLatestYer)}
                             </span>
@@ -2567,12 +2691,20 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                         {/* 8. الإجمالي المستحق = المتأخرات + مبلغ الاستهلاك - المدفوع نقداً */}
                         <div className="border-t border-slate-200 pt-2.5 flex justify-between text-base font-extrabold">
                           <span className="text-slate-900">
-                            الإجمالي المستحق
+                            المتبقي النهائي بعد السداد
                           </span>
                           <span className="font-mono-nums text-teal-800">
                             {formatYer(smsRemainingBalanceYer)}
                           </span>
                         </div>
+                        {(selectedSubscriberBreakdown?.creditBalanceYer ?? 0) > 0 && (
+                          <div className="flex justify-between text-xs font-bold text-emerald-700">
+                            <span>رصيد دائن للمشترك</span>
+                            <span className="font-mono-nums">
+                              {formatYer(selectedSubscriberBreakdown!.creditBalanceYer)}
+                            </span>
+                          </div>
+                        )}
                         {cashPaidYer > totalBeforeCashYer && (
                           <p className="text-[11px] font-medium text-amber-800">
                             تنبيه: المبلغ المدفوع ({formatYer(cashPaidYer)}) أكبر من الإجمالي ({formatYer(totalBeforeCashYer)}).
@@ -2666,6 +2798,69 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           )}
         </section>
       </div>
+
+      {/* Personal Collector Receipts Log (ONLY receipts recorded by THIS collector) */}
+      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              سندات القبض المسجّلة بواسطتي ({myCollectorReceipts.length})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              يظهر هنا سجل التحصيل الخاص بك فقط بمشتركيك مع تاريخ السداد والمبلغ المتبقي بعد السداد
+            </p>
+          </div>
+          <span className="px-3 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-extrabold font-mono-nums">
+            الإجمالي: {formatYer(myCollectorKpis.totalReceiptsYer)}
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs sm:text-sm text-right">
+            <thead className="bg-slate-50 text-slate-600 text-xs border-b border-slate-200">
+              <tr>
+                <th className="py-2.5 px-3 font-bold">التاريخ والوقت</th>
+                <th className="py-2.5 px-3 font-bold">المشترك</th>
+                <th className="py-2.5 px-3 font-bold">العداد</th>
+                <th className="py-2.5 px-3 font-bold">المبلغ المقبوض</th>
+                <th className="py-2.5 px-3 font-bold">المتبقي بعد السداد</th>
+                <th className="py-2.5 px-3 font-bold">المحصّل</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {myCollectorReceipts.slice(0, 100).map((rc) => (
+                <tr key={rc.id} className="hover:bg-slate-50/70">
+                  <td className="py-2.5 px-3 font-mono-nums text-xs text-slate-600 whitespace-nowrap">
+                    {new Date(rc.paidAt).toLocaleString('ar-YE')}
+                  </td>
+                  <td className="py-2.5 px-3 font-bold text-slate-900">
+                    #{rc.subscriberId.replace(/^sub_/, '')} · {rc.subscriberName}
+                  </td>
+                  <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                    {rc.meterNumber || '—'}
+                  </td>
+                  <td className="py-2.5 px-3 font-mono-nums font-extrabold text-emerald-700">
+                    {formatYer(rc.amountPaidYer)}
+                  </td>
+                  <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                    {formatYer(rc.remainingBalanceYer)}
+                  </td>
+                  <td className="py-2.5 px-3 text-xs font-semibold text-teal-800">
+                    {rc.collectorName || resolvedCollectorName}
+                  </td>
+                </tr>
+              ))}
+              {myCollectorReceipts.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-6 text-center text-xs text-slate-500">
+                    لم تسجّل أي سندات قبض نقدية لمشتركيك بعد.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Lower-Than-Previous Reading Modal */}
       {lowerModalOpen && selectedSubscriber && (

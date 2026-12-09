@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { idbGet, idbSet } from './indexedDbCache';
 import {
+  assignSubscriberCollectorInFirestore,
   clearDeletedCodeTombstone,
   deleteAccessCodeFromFirestore,
   deleteStationSubscriberFromFirestore,
@@ -11,6 +12,7 @@ import {
   loadDeletedCodeTombstones,
   loadStaffVaultFromFirestore,
   loadStationCloudActivityFromFirestore,
+  loadStationCollectorsFromFirestore,
   loadStationDocFromFirestore,
   loadStationSubscribersFromFirestore,
   loadStationTariffSettingsFromFirestore,
@@ -42,6 +44,8 @@ import {
 import {
   mergeAlertLists,
   mergeSubscriberRecords,
+  normalizeCollectorIdentityCode,
+  receiptBelongsToCollector,
   reconcileSubscribersWithFullLedger,
 } from './reconcileStation';
 import {
@@ -1887,11 +1891,12 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
       }
       const stationId = staffVault.station.stationId;
-      const [activity, tariffDoc, fsStation, fsSubs, localAcc] = await Promise.all([
+      const [activity, tariffDoc, fsStation, fsSubs, fsCollectors, localAcc] = await Promise.all([
         loadStationCloudActivityFromFirestore(stationId).catch(() => null),
         loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
         loadStationDocFromFirestore(stationId).catch(() => null),
         loadStationSubscribersFromFirestore(stationId).catch(() => []),
+        loadStationCollectorsFromFirestore(stationId).catch(() => []),
         loadStationAccountingLocal(stationId).catch(() => ({ payments: [], ledger: [] })),
       ]);
       const mergedStationCfg = fsStation
@@ -1913,6 +1918,12 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         payments: staffVault.payments,
         ledger: staffVault.ledger,
       });
+      if (
+        (staffVault.access.role === 'manager' || staffVault.access.role === 'accountant') &&
+        fsCollectors.length > 0
+      ) {
+        cloudState = { ...cloudState, collectors: fsCollectors };
+      }
       if (tariffDoc) {
         cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
       }
@@ -2100,10 +2111,11 @@ export async function refreshStationState(
 
   if (staffToken.startsWith('cloud_')) {
     if (staffToken.startsWith('cloud_acc_')) {
-      const [stationDoc, tariffDoc, fsSubs, activity] = await Promise.all([
+      const [stationDoc, tariffDoc, fsSubs, fsCollectors, activity] = await Promise.all([
         loadStationDocFromFirestore(stationId).catch(() => null),
         loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
         loadStationSubscribersFromFirestore(stationId).catch(() => []),
+        loadStationCollectorsFromFirestore(stationId).catch(() => []),
         loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       ]);
       const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
@@ -2115,6 +2127,7 @@ export async function refreshStationState(
         let next = mergeRealtimeActivityIntoState(freshestLocal, {
           ...(stationDoc ? { station: stationDoc } : {}),
           ...(allowEmptySubSync ? { subscribers: fsSubs } : {}),
+          ...(fsCollectors.length > 0 ? { collectors: fsCollectors } : {}),
           ...(activity ?? {}),
           payments: mergePaymentLists(activity?.payments ?? [], localAcc.payments),
           ledger: mergeLedgerLists(activity?.ledger ?? [], localAcc.ledger),
@@ -2135,10 +2148,11 @@ export async function refreshStationState(
     }
 
     const code = normalizeActivationCode(staffToken.slice('cloud_'.length));
-    const [staffVault, activity, fsSubs, fsStation, tariffDoc] = await Promise.all([
+    const [staffVault, activity, fsSubs, fsCollectors, fsStation, tariffDoc] = await Promise.all([
       code ? loadStaffVaultFromFirestore(code) : Promise.resolve(null),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       loadStationSubscribersFromFirestore(stationId).catch(() => []),
+      loadStationCollectorsFromFirestore(stationId).catch(() => []),
       loadStationDocFromFirestore(stationId).catch(() => null),
       loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
     ]);
@@ -2163,6 +2177,12 @@ export async function refreshStationState(
         payments: staffVault.payments,
         ledger: staffVault.ledger,
       });
+      if (
+        (staffVault.access.role === 'manager' || staffVault.access.role === 'accountant') &&
+        fsCollectors.length > 0
+      ) {
+        cloudState = { ...cloudState, collectors: fsCollectors };
+      }
       if (tariffDoc) {
         cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
       }
@@ -2687,6 +2707,55 @@ export async function issueCollectorCodeByManager(params: {
   return newCollector;
 }
 
+export async function assignSubscribersCollectorAsManager(params: {
+  stationId: string;
+  subscribers: Subscriber[];
+  collectorCode: string; // empty string unassigns
+  managerCode?: string;
+  staffToken?: string | null;
+}): Promise<Subscriber[]> {
+  const normCol = normalizeCollectorIdentityCode(params.collectorCode);
+  const nowIso = new Date().toISOString();
+  const updatedSubs = params.subscribers.map((sub) => ({
+    ...sub,
+    assignedCollectorId: normCol || undefined,
+    collectorCode: normCol.length >= 4 ? normCol : undefined,
+    updatedAt: nowIso,
+  }));
+
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    await apiRequest(
+      `/api/stations/${encodeURIComponent(params.stationId)}/subscribers/assign-collector`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          subscriberIds: params.subscribers.map((s) => s.id),
+          collectorCode: normCol,
+        }),
+      },
+      params.staffToken,
+    ).catch(() => {});
+  }
+
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    const CHUNK = 20;
+    for (let i = 0; i < updatedSubs.length; i += CHUNK) {
+      await Promise.all(
+        updatedSubs.slice(i, i + CHUNK).map((sub) =>
+          assignSubscriberCollectorInFirestore({
+            stationId: params.stationId,
+            subscriber: sub,
+            collectorCode: normCol,
+            managerCode: params.managerCode,
+          }).catch(() => false),
+        ),
+      );
+    }
+  }
+
+  return updatedSubs;
+}
+
 export async function loadAccountantStationState(
   accountant: AccountantProfile,
   token: string,
@@ -2770,10 +2839,11 @@ export async function loadAccountantStationState(
     }
   }
 
-  const [stationDoc, tariffDoc, fsSubs, activity, local] = await Promise.all([
+  const [stationDoc, tariffDoc, fsSubs, fsCollectors, activity, local] = await Promise.all([
     loadStationDocFromFirestore(stationId).catch(() => null),
     loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
     loadStationSubscribersFromFirestore(stationId).catch(() => []),
+    loadStationCollectorsFromFirestore(stationId).catch(() => []),
     loadStationCloudActivityFromFirestore(stationId).catch(() => null),
     loadStationLocalState(stationId).catch(() => null),
   ]);
@@ -2796,6 +2866,11 @@ export async function loadAccountantStationState(
     payments: mergePaymentLists(activity?.payments ?? [], localAcc.payments),
     ledger: mergeLedgerLists(activity?.ledger ?? [], localAcc.ledger),
   });
+  if (fsCollectors.length > 0) {
+    cloudState = { ...cloudState, collectors: fsCollectors };
+  } else if (local?.collectors && local.collectors.length > 0) {
+    cloudState = { ...cloudState, collectors: local.collectors };
+  }
   if (tariffDoc) {
     cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
   }
@@ -4245,8 +4320,26 @@ export function downloadExcelTemplate(): void {
 export function exportCollectorReadingsExcel(
   state: StationLocalState,
   collectorName?: string,
+  scope?: {
+    allowedSubscriberIds?: Set<string>;
+    collectorCode?: string;
+    collectorId?: string;
+  },
 ): void {
-  const readingRows = state.readings.map((r) => ({
+  const scopedReadings = scope?.allowedSubscriberIds
+    ? state.readings.filter((r) => scope.allowedSubscriberIds!.has(r.subscriberId))
+    : state.readings;
+  const scopedReceipts = scope
+    ? state.receipts.filter((rc) =>
+        receiptBelongsToCollector(rc, {
+          code: scope.collectorCode,
+          id: scope.collectorId,
+          name: collectorName,
+        }),
+      )
+    : state.receipts;
+
+  const readingRows = scopedReadings.map((r) => ({
     'رقم العداد': r.meterNumber,
     'اسم المشترك': r.subscriberName,
     'القراءة السابقة': r.previousReading,
@@ -4262,7 +4355,7 @@ export function exportCollectorReadingsExcel(
     'حالة المزامنة': r.syncStatus === 'synced' ? 'متزامن' : 'محلي غير مرفوع',
   }));
 
-  const receiptRows = state.receipts.map((rc) => ({
+  const receiptRows = scopedReceipts.map((rc) => ({
     'رقم السند': rc.id,
     'رقم العداد': rc.meterNumber,
     'اسم المشترك': rc.subscriberName,

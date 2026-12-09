@@ -465,14 +465,46 @@ export interface TestSubscriberRecord {
   syncStatus: SyncStatus;
 }
 
+export interface CollectorCollectionSlot {
+  slotNumber: number; // 1..5
+  collectorCode: string;
+  collectorName: string;
+  totalYer: number;
+  currentCycleYer: number;
+  oldArrearsYer: number;
+  receiptsCount: number;
+}
+
+export interface UnifiedDailyReceiptRow {
+  id: string;
+  subscriberId: string;
+  subscriberNumber: string;
+  meterNumber: string;
+  subscriberName: string;
+  amountPaidYer: number;
+  paidAt: string;
+  recorderRole: 'collector' | 'accountant' | 'manager';
+  collectorCode?: string;
+  recorderName: string;
+  method: PaymentMethod;
+  appliedToCurrentCycleYer: number;
+  appliedToOldArrearsYer: number;
+  isReversal?: boolean;
+}
+
 export interface DailyReconciliationSummary {
   date: string;
+  collectorSlots: CollectorCollectionSlot[];
   collectorCashTodayYer: number;
   accountantCashTodayYer: number;
+  sevenCardTotalYer: number;
   walletsTodayYer: number;
   totalTodayYer: number;
+  currentCycleCollectedYer: number;
+  oldArrearsCollectedYer: number;
   byMethod: Record<PaymentMethod, number>;
   entriesCount: number;
+  dedupedReceipts: UnifiedDailyReceiptRow[];
 }
 
 export interface MeterMatchRecord {

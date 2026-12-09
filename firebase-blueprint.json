@@ -160,6 +160,8 @@
         "zoneStreet": { "type": "string", "minLength": 1, "maxLength": 120 },
         "sequenceOrder": { "type": "number" },
         "assignedCollectorId": { "type": "string", "maxLength": 128 },
+        "subscriberType": { "type": "string", "enum": ["monthly", "semi_monthly"] },
+        "billingCycle": { "type": "string", "enum": ["1-30", "1-15", "16-30"] },
         "managerCode": { "type": "string", "maxLength": 40 },
         "accountantId": { "type": "string", "maxLength": 128 },
         "accountantCode": { "type": "string", "maxLength": 40 },

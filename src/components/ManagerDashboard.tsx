@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  assignSubscribersCollectorAsManager,
   exportStationReportExcel,
   resolveManagerAlert,
   saveStationLocalState,
@@ -36,13 +37,21 @@ import {
 } from '../lib/silentMatchQueue';
 import { isTestSubscriberNumber } from '../lib/testMode';
 import {
+  computeDailyReconciliation,
   fetchStationAccountingInitial,
   mergeLedgerLists,
   mergePaymentLists,
   subscribeAccountingRealtime,
   syncCorrectedSubscriberBalance,
 } from '../lib/accountant';
-import { reconcileSubscribersWithFullLedger } from '../lib/reconcileStation';
+import {
+  allocatePaymentCycleSplits,
+  computeSubscriberArrearsBreakdown,
+  isHameedAdadCollectorName,
+  normalizeCollectorIdentityCode,
+  orderStationCollectorsFiveSlots,
+  reconcileSubscribersWithFullLedger,
+} from '../lib/reconcileStation';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import {
   ManagerStaffManagementCard,
@@ -50,6 +59,7 @@ import {
 } from './ManagerSetupExtension';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import {
+  PAYMENT_METHOD_LABELS,
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
   type CollectorPermissionMode,
@@ -59,6 +69,7 @@ import {
   type ManagerAlert,
   type MeterMatchRecord,
   type StationPaymentRecord,
+  type Subscriber,
 } from '../types/station';
 
 const LOWER_REASON_AR: Record<LowerReadingReason, string> = {
@@ -162,6 +173,13 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [reviewingMatchId, setReviewingMatchId] = useState<string | null>(null);
   const [stationPayments, setStationPayments] = useState<StationPaymentRecord[]>([]);
   const [stationLedger, setStationLedger] = useState<LedgerEntry[]>([]);
+  const [collectionDateFilter, setCollectionDateFilter] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10),
+  );
+  const [collectionAllDates, setCollectionAllDates] = useState<boolean>(false);
+  const [assigningCollectorId, setAssigningCollectorId] = useState<string | null>(null);
+  const [bulkCollectorTarget, setBulkCollectorTarget] = useState<string>('');
+  const [assignNotice, setAssignNotice] = useState<string | null>(null);
 
   const [stationName, setStationName] = useState(state.station.stationName);
   const [kwhPrice, setKwhPrice] = useState(String(state.station.kwhPriceYer));
@@ -353,6 +371,65 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     [reconciledSubscribers],
   );
 
+  const orderedCollectors = useMemo(
+    () => orderStationCollectorsFiveSlots(state.collectors),
+    [state.collectors],
+  );
+
+  const managerAllTimeSummary = useMemo(
+    () =>
+      computeDailyReconciliation({
+        targetDate: 'all',
+        receipts: state.receipts,
+        payments: mergedPayments,
+        collectors: state.collectors,
+        subscribers: officialSubscribers,
+        readings: state.readings,
+        isTestMode: false,
+      }),
+    [
+      state.receipts,
+      mergedPayments,
+      state.collectors,
+      officialSubscribers,
+      state.readings,
+    ],
+  );
+
+  const managerDailySummary = useMemo(
+    () =>
+      computeDailyReconciliation({
+        targetDate: collectionAllDates ? 'all' : collectionDateFilter,
+        receipts: state.receipts,
+        payments: mergedPayments,
+        collectors: state.collectors,
+        subscribers: officialSubscribers,
+        readings: state.readings,
+        isTestMode: false,
+      }),
+    [
+      collectionAllDates,
+      collectionDateFilter,
+      state.receipts,
+      mergedPayments,
+      state.collectors,
+      officialSubscribers,
+      state.readings,
+    ],
+  );
+
+  const managerArrearsSplit = useMemo(
+    () =>
+      allocatePaymentCycleSplits({
+        subscribers: officialSubscribers,
+        readings: state.readings,
+        receipts: state.receipts,
+        payments: mergedPayments,
+        isTest: false,
+      }),
+    [officialSubscribers, state.readings, state.receipts, mergedPayments],
+  );
+
   const metrics = useMemo(() => {
     const activeSubscribers = officialSubscribers.length;
     const validReadings = state.readings.filter(
@@ -376,14 +453,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       ? (powerLossKwh / mainGen) * 100
       : null;
 
-    const collectorCollectedCash = state.receipts.reduce(
-      (sum, rc) => sum + rc.amountPaidYer,
-      0,
-    );
-    const accountantCollectedCash = mergedPayments
-      .filter((p) => !p.isTest && p.recordedByRole !== 'collector')
-      .reduce((sum, p) => sum + (Number(p.amountPaidYer) || 0), 0);
-    const totalCollectedCash = collectorCollectedCash + accountantCollectedCash;
+    const totalCollectedCash = managerAllTimeSummary.totalTodayYer;
 
     const totalUnpaidDebts = reconciledSubscribers.reduce(
       (sum, s) => sum + s.previousDebtYer,
@@ -406,7 +476,55 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       totalUnpaidDebts,
       pendingSyncCount,
     };
-  }, [state, officialSubscribers.length, mergedPayments, reconciledSubscribers]);
+  }, [state, officialSubscribers.length, managerAllTimeSummary.totalTodayYer, reconciledSubscribers]);
+
+  const handleAssignSubscribersCollector = async (
+    targetSubs: Subscriber[],
+    collectorCode: string,
+  ) => {
+    if (targetSubs.length === 0) return;
+    const targetIds = new Set(targetSubs.map((s) => s.id));
+    setAssigningCollectorId(targetSubs.length === 1 ? targetSubs[0].id : '__bulk__');
+    setAssignNotice(null);
+    try {
+      const updatedTargets = await assignSubscribersCollectorAsManager({
+        stationId: state.station.stationId,
+        subscribers: targetSubs,
+        collectorCode,
+        managerCode: managerCode || state.station.licenseCode,
+        staffToken,
+      });
+      const updatedById = new Map(updatedTargets.map((s) => [s.id, s]));
+      const nextSubscribers = state.subscribers.map(
+        (s) => updatedById.get(s.id) ?? s,
+      );
+      const nextState: StationLocalState = {
+        ...state,
+        subscribers: nextSubscribers,
+      };
+      onUpdateState(nextState);
+      await saveStationLocalState(nextState);
+      const colLabel =
+        orderedCollectors.find(
+          (c) =>
+            normalizeCollectorIdentityCode(c.code || c.id) ===
+            normalizeCollectorIdentityCode(collectorCode),
+        )?.name || collectorCode;
+      setAssignNotice(
+        collectorCode
+          ? `تم تعيين ${updatedTargets.length} مشترك للمحصّل «${colLabel}» وحفظهم فوراً.`
+          : `تم إلغاء تعيين المحصّل لعدد ${updatedTargets.length} مشترك.`,
+      );
+    } catch (err) {
+      setAssignNotice(
+        err instanceof Error ? err.message : 'تعذر حفظ تعيين المحصّل.',
+      );
+    } finally {
+      setAssigningCollectorId((prev) =>
+        prev && (prev === '__bulk__' || targetIds.has(prev)) ? null : prev,
+      );
+    }
+  };
 
   const zones = useMemo(() => {
     const set = new Set<string>();
@@ -1141,8 +1259,185 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <div className="text-lg sm:text-2xl font-extrabold text-rose-200 font-mono-nums truncate">
               {formatCompactYer(metrics.totalUnpaidDebts)}
             </div>
+            <div className="text-[10px] text-rose-100/85 font-mono-nums truncate">
+              دورة حالية: {formatCompactYer(managerArrearsSplit.totalCurrentCycleArrearsYer)} · قديمة:{' '}
+              {formatCompactYer(managerArrearsSplit.totalOldArrearsYer)}
+            </div>
           </div>
         </div>
+      </section>
+
+      {/* 7 Collection Cards + Unified Instant Collector & Accountant Reconciliation */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-200 pb-3">
+          <div>
+            <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+              متابعة تحصيل المحصّلين الـ 5 والمحاسب ({collectionAllDates ? 'تراكمي' : collectionDateFilter})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              مزامنة فورية لكل سند قبض يسجله أي محصّل أو المحاسب دون تكرار، مع فصل نفس الدورة عن المتأخرات القديمة
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="date"
+              value={collectionDateFilter}
+              disabled={collectionAllDates}
+              onChange={(e) => {
+                setCollectionAllDates(false);
+                setCollectionDateFilter(e.target.value);
+              }}
+              className="px-2.5 py-1.5 text-xs font-bold font-mono-nums border border-slate-300 rounded-lg bg-white disabled:opacity-50"
+            />
+            <button
+              type="button"
+              onClick={() => setCollectionAllDates((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                collectionAllDates
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'bg-slate-50 text-slate-800 border-slate-300 hover:bg-slate-100'
+              }`}
+            >
+              {collectionAllDates ? 'عرض اليوم فقط' : 'عرض كل الأيام'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-2.5">
+          {managerDailySummary.collectorSlots.map((slot) => {
+            const isSlot1 = slot.slotNumber === 1;
+            const title =
+              isSlot1 && isHameedAdadCollectorName(slot.collectorName)
+                ? '1. تحصيل محصل حميد عداعد'
+                : `${slot.slotNumber}. تحصيل ${slot.collectorName}`;
+            return (
+              <div
+                key={slot.slotNumber}
+                className={`rounded-xl border p-3 space-y-1 ${
+                  isSlot1
+                    ? 'bg-teal-50/90 border-teal-300'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="text-[11px] font-bold text-slate-700 truncate" title={title}>
+                  {title}
+                </div>
+                <div className="text-base sm:text-lg font-extrabold font-mono-nums text-slate-900">
+                  {formatCompactYer(slot.totalYer)}
+                </div>
+                <div className="text-[10px] text-slate-500 font-mono-nums truncate">
+                  سندات: {slot.receiptsCount} · دورة: {formatCompactYer(slot.currentCycleYer)}
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-3 space-y-1">
+            <div className="text-[11px] font-bold text-sky-900 truncate">
+              6. نقد المحاسب (المكتب)
+            </div>
+            <div className="text-base sm:text-lg font-extrabold font-mono-nums text-sky-950">
+              {formatCompactYer(managerDailySummary.accountantCashTodayYer)}
+            </div>
+            <div className="text-[10px] text-sky-800 font-mono-nums truncate">
+              محافظ وحوالات: {formatCompactYer(managerDailySummary.walletsTodayYer)}
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-emerald-600 text-white border border-emerald-700 p-3 space-y-1 col-span-2 md:col-span-1">
+            <div className="text-[11px] font-extrabold text-emerald-100 truncate">
+              7. الإجمالي الكلي
+            </div>
+            <div className="text-base sm:text-xl font-extrabold font-mono-nums">
+              {formatCompactYer(managerDailySummary.sevenCardTotalYer)}
+            </div>
+            <div className="text-[10px] text-emerald-100 font-mono-nums truncate">
+              5 محصلين + نقد المحاسب
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+          <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-slate-600">تحصيل نفس الدورة</span>
+            <span className="font-mono-nums font-extrabold text-teal-800">
+              {formatCompactYer(managerDailySummary.currentCycleCollectedYer)}
+            </span>
+          </div>
+          <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-slate-600">تحصيل المتأخرات القديمة</span>
+            <span className="font-mono-nums font-extrabold text-amber-800">
+              {formatCompactYer(managerDailySummary.oldArrearsCollectedYer)}
+            </span>
+          </div>
+          <div className="rounded-lg bg-rose-50/70 border border-rose-200 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-rose-800">متأخرات الدورة الحالية</span>
+            <span className="font-mono-nums font-extrabold text-rose-900">
+              {formatCompactYer(managerArrearsSplit.totalCurrentCycleArrearsYer)}
+            </span>
+          </div>
+          <div className="rounded-lg bg-rose-50/70 border border-rose-200 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-rose-800">المتأخرات القديمة المتبقية</span>
+            <span className="font-mono-nums font-extrabold text-rose-900">
+              {formatCompactYer(managerArrearsSplit.totalOldArrearsYer)}
+            </span>
+          </div>
+        </div>
+
+        {managerDailySummary.dedupedReceipts.length > 0 && (
+          <details className="border border-slate-200 rounded-xl bg-slate-50/50">
+            <summary className="px-4 py-2.5 text-xs font-extrabold text-slate-800 cursor-pointer flex items-center justify-between">
+              <span>
+                آخر سندات القبض المزامنة ({managerDailySummary.dedupedReceipts.length}) — اضغط للعرض
+              </span>
+              <span className="text-teal-700 font-mono-nums">
+                بدون تكرار
+              </span>
+            </summary>
+            <div className="overflow-x-auto border-t border-slate-200 bg-white rounded-b-xl">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="py-2 px-3 font-bold">التاريخ</th>
+                    <th className="py-2 px-3 font-bold">المشترك</th>
+                    <th className="py-2 px-3 font-bold">المبلغ</th>
+                    <th className="py-2 px-3 font-bold">نفس الدورة</th>
+                    <th className="py-2 px-3 font-bold">متأخرات قديمة</th>
+                    <th className="py-2 px-3 font-bold">الوسيلة</th>
+                    <th className="py-2 px-3 font-bold">المسجّل</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {managerDailySummary.dedupedReceipts.slice(0, 50).map((rc) => (
+                    <tr key={rc.id}>
+                      <td className="py-2 px-3 font-mono-nums text-slate-600 whitespace-nowrap">
+                        {new Date(rc.paidAt).toLocaleString('ar-YE')}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-900">
+                        #{rc.subscriberNumber} · {rc.subscriberName || '—'}
+                      </td>
+                      <td className="py-2 px-3 font-mono-nums font-extrabold text-emerald-700">
+                        {formatYer(rc.amountPaidYer)}
+                      </td>
+                      <td className="py-2 px-3 font-mono-nums text-teal-800">
+                        {formatCompactYer(rc.appliedToCurrentCycleYer)}
+                      </td>
+                      <td className="py-2 px-3 font-mono-nums text-amber-800">
+                        {formatCompactYer(rc.appliedToOldArrearsYer)}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700">
+                        {PAYMENT_METHOD_LABELS[rc.method]}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-800">
+                        {rc.recorderName}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        )}
       </section>
 
       {/* Centered Workspace Tabs Grid (No Horizontal Scroll) */}
@@ -2228,7 +2523,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       {/* TAB 4: Diesel & Profit/Loss Section */}
       {activeTab === 'finance' && (
         <DieselProfitLossSection
-          state={state}
+          state={{
+            ...state,
+            subscribers: reconciledSubscribers,
+            payments: mergedPayments,
+          }}
           staffToken={staffToken}
           onUpdateState={onUpdateState}
         />
@@ -2243,44 +2542,84 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             managerName={managerName}
             onUpdateState={onUpdateState}
           />
-          <div className="p-5 sm:p-6 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
-              <h2 className="text-lg font-bold text-slate-900">
-                سجل المشتركين والعدادات ({filteredSubscribers.length})
-                {state.receipts.length > 0 && (
-                  <span className="mr-2 text-xs font-semibold text-emerald-700">
-                    · سندات القبض: {state.receipts.length}
-                  </span>
-                )}
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                مرتّب حسب تسلسل خط السير الميداني · تُرفع القراءات من تطبيق المحصّل الميداني فقط (عرض النتائج للمدير فقط)
-              </p>
-            </div>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full md:w-auto">
-              <div className="relative flex-1 sm:flex-initial">
-                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="بحث برقم العداد أو الاسم..."
-                  className="w-full sm:w-64 min-h-[44px] pr-9 pl-3 py-2 text-base sm:text-sm font-bold placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
-                />
+          <div className="p-5 sm:p-6 border-b border-slate-200 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  سجل المشتركين والعدادات ({filteredSubscribers.length})
+                  {state.receipts.length > 0 && (
+                    <span className="mr-2 text-xs font-semibold text-emerald-700">
+                      · سندات القبض: {state.receipts.length}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  مرتّب حسب تسلسل خط السير الميداني · يمكن للمدير تعيين المحصّل المسؤول لكل مشترك أو لكل حارة بالكامل
+                </p>
               </div>
-              <select
-                value={zoneFilter}
-                onChange={(e) => setZoneFilter(e.target.value)}
-                className="w-full sm:w-auto min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="all">كل الحارات والشوارع</option>
-                {zones.map((z) => (
-                  <option key={z} value={z}>
-                    {z}
-                  </option>
-                ))}
-              </select>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full md:w-auto">
+                <div className="relative flex-1 sm:flex-initial">
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="بحث برقم العداد أو الاسم..."
+                    className="w-full sm:w-64 min-h-[44px] pr-9 pl-3 py-2 text-base sm:text-sm font-bold placeholder:font-medium placeholder:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                </div>
+                <select
+                  value={zoneFilter}
+                  onChange={(e) => setZoneFilter(e.target.value)}
+                  className="w-full sm:w-auto min-h-[44px] px-3 py-2 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="all">كل الحارات والشوارع</option>
+                  {zones.map((z) => (
+                    <option key={z} value={z}>
+                      {z}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
+
+            {orderedCollectors.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-bold text-slate-700">توزيع جماعي للظاهرين ({filteredSubscribers.length}):</span>
+                  <select
+                    value={bulkCollectorTarget}
+                    onChange={(e) => setBulkCollectorTarget(e.target.value)}
+                    className="min-h-[38px] px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="">اختر المحصّل من الـ 5 محصلين...</option>
+                    {orderedCollectors.map((c, idx) => {
+                      const codeVal = normalizeCollectorIdentityCode(c.code || c.id);
+                      return (
+                        <option key={c.id} value={codeVal}>
+                          {idx + 1}. {c.name} ({codeVal})
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!bulkCollectorTarget || filteredSubscribers.length === 0 || assigningCollectorId === '__bulk__'}
+                    onClick={() =>
+                      void handleAssignSubscribersCollector(filteredSubscribers, bulkCollectorTarget)
+                    }
+                    className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white rounded-lg cursor-pointer"
+                  >
+                    {assigningCollectorId === '__bulk__'
+                      ? 'جاري التعيين...'
+                      : `تعيين (${filteredSubscribers.length}) للمحصّل`}
+                  </button>
+                </div>
+                {assignNotice && (
+                  <span className="text-xs font-bold text-teal-800">{assignNotice}</span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="overflow-x-auto">
@@ -2291,6 +2630,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   <th className="py-3 px-4 font-medium">رقم العداد</th>
                   <th className="py-3 px-4 font-medium">اسم المشترك</th>
                   <th className="py-3 px-4 font-medium">الحارة / الشارع</th>
+                  <th className="py-3 px-4 font-medium">المحصّل المسؤول</th>
                   <th className="py-3 px-4 font-medium">القراءة السابقة</th>
                   <th className="py-3 px-4 font-medium">القراءة الحالية</th>
                   <th className="py-3 px-4 font-medium">المتأخرات</th>
@@ -2324,6 +2664,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   const displayDate = useLatestApproved
                     ? latestRd.recordedAt
                     : sub.previousReadingDate || '';
+                  const assignedCode =
+                    normalizeCollectorIdentityCode(sub.assignedCollectorId) ||
+                    normalizeCollectorIdentityCode(sub.collectorCode);
+                  const breakdown = computeSubscriberArrearsBreakdown({
+                    subscriber: sub,
+                    latestApprovedReading: useLatestApproved ? latestRd : undefined,
+                    receipts: state.receipts,
+                    payments: mergedPayments,
+                  });
                   return (
                     <tr
                       key={sub.id}
@@ -2345,6 +2694,27 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </td>
                       <td className="py-3 px-4 text-slate-700">
                         {sub.zoneStreet}
+                      </td>
+                      <td className="py-3 px-4">
+                        <select
+                          aria-label={`تعيين محصّل للمشترك ${sub.subscriberName}`}
+                          value={assignedCode}
+                          disabled={assigningCollectorId === sub.id}
+                          onChange={(e) =>
+                            void handleAssignSubscribersCollector([sub], e.target.value)
+                          }
+                          className="min-h-[36px] px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-white max-w-[160px]"
+                        >
+                          <option value="">غير معيّن</option>
+                          {orderedCollectors.map((c, idx) => {
+                            const codeVal = normalizeCollectorIdentityCode(c.code || c.id);
+                            return (
+                              <option key={c.id} value={codeVal}>
+                                {idx + 1}. {c.name}
+                              </option>
+                            );
+                          })}
+                        </select>
                       </td>
                       <td className="py-3 px-4 font-mono-nums text-slate-700">
                         {displayPrev}
@@ -2380,6 +2750,18 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </td>
                       <td className="py-3 px-4 font-mono-nums font-medium text-slate-900">
                         <div>{formatYer(sub.previousDebtYer)}</div>
+                        {(breakdown.remainingOldArrearsYer > 0 ||
+                          breakdown.remainingCurrentCycleArrearsYer > 0) && (
+                          <div className="text-[10px] font-sans text-slate-600">
+                            قديمة: {formatCompactYer(breakdown.remainingOldArrearsYer)} · حالية:{' '}
+                            {formatCompactYer(breakdown.remainingCurrentCycleArrearsYer)}
+                          </div>
+                        )}
+                        {breakdown.immutableCurrentInvoiceYer > 0 && (
+                          <div className="text-[10px] font-sans text-teal-800 font-semibold">
+                            الفاتورة (ثابتة): {formatCompactYer(breakdown.immutableCurrentInvoiceYer)}
+                          </div>
+                        )}
                         {(() => {
                           const latestRc =
                             latestReceiptBySubscriber.get(sub.id) ??
@@ -2407,7 +2789,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 })}
                 {filteredSubscribers.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-500">
+                    <td colSpan={9} className="py-10 text-center text-slate-500">
                       لا يوجد مشتركين في هذه المحطة بعد. يرفع الأدمن المطور كشف Excel للمحطة.
                     </td>
                   </tr>

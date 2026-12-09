@@ -40,6 +40,11 @@ import {
   saveLocalTestModeBundle,
   subscribeTestSubscribersRealtime,
 } from '../lib/testMode';
+import {
+  allocatePaymentCycleSplits,
+  computeSubscriberArrearsBreakdown,
+  isHameedAdadCollectorName,
+} from '../lib/reconcileStation';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import { formatFirestoreUserMessage } from '../lib/firebase';
 import {
@@ -94,6 +99,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10),
   );
+  const [showAllDatesSummary, setShowAllDatesSummary] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [zoneFilter, setZoneFilter] = useState<string>('all');
   const [subFilter, setSubFilter] = useState<SubFilterMode>('all');
@@ -453,15 +459,47 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     });
   }, [activeSubscribersSource, subscriberBalanceMap, zoneFilter, subFilter, searchQuery]);
 
+  const stationArrearsSplit = useMemo(
+    () =>
+      allocatePaymentCycleSplits({
+        subscribers: activeSubscribersSource as Subscriber[],
+        readings: useTestLedger && !officialStarted ? [] : state.readings,
+        receipts: useTestLedger && !officialStarted ? [] : state.receipts,
+        payments,
+        isTest: useTestLedger && !officialStarted,
+      }),
+    [
+      activeSubscribersSource,
+      state.readings,
+      state.receipts,
+      payments,
+      useTestLedger,
+      officialStarted,
+    ],
+  );
+
   const dailySummary = useMemo(
     () =>
       computeDailyReconciliation({
-        targetDate: selectedDate,
+        targetDate: showAllDatesSummary ? 'all' : selectedDate,
         receipts: state.receipts,
         payments,
+        collectors: state.collectors,
+        subscribers: activeSubscribersSource as Subscriber[],
+        readings: state.readings,
         isTestMode: useTestLedger && !officialStarted,
       }),
-    [selectedDate, state.receipts, payments, useTestLedger, officialStarted],
+    [
+      showAllDatesSummary,
+      selectedDate,
+      state.receipts,
+      payments,
+      state.collectors,
+      activeSubscribersSource,
+      state.readings,
+      useTestLedger,
+      officialStarted,
+    ],
   );
 
   const selectedLedgerSubscriber = useMemo(() => {
@@ -894,18 +932,33 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         </div>
       </div>
 
-      {/* Daily Reconciliation Summary Bar (Above Tabs) */}
+      {/* Daily Reconciliation Summary Bar (7 Collection Cards + Arrears Separation) */}
       <section className="rounded-2xl bg-gradient-to-br from-[#062738] via-[#083545] to-[#0F766E] text-white p-4 sm:p-5 shadow-lg space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-sm sm:text-base font-extrabold">
             <Wallet className="w-5 h-5 text-emerald-300 shrink-0" />
-            <span>مطابقة تحصيل اليوم</span>
+            <span>مطابقة التحصيل ({showAllDatesSummary ? 'تراكمي كل الأيام' : 'اليوم'})</span>
             <input
               type="date"
               value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="px-2.5 py-1.5 text-base sm:text-sm font-mono-nums font-bold rounded-lg bg-white/15 border border-white/25 text-white focus:outline-none"
+              disabled={showAllDatesSummary}
+              onChange={(e) => {
+                setShowAllDatesSummary(false);
+                setSelectedDate(e.target.value);
+              }}
+              className="px-2.5 py-1.5 text-base sm:text-sm font-mono-nums font-bold rounded-lg bg-white/15 border border-white/25 text-white focus:outline-none disabled:opacity-50"
             />
+            <button
+              type="button"
+              onClick={() => setShowAllDatesSummary((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                showAllDatesSummary
+                  ? 'bg-emerald-400 text-slate-950 border-emerald-300'
+                  : 'bg-white/10 text-white border-white/25 hover:bg-white/20'
+              }`}
+            >
+              {showAllDatesSummary ? 'الرجوع لليوم المحدد' : 'عرض كل الأيام'}
+            </button>
           </div>
           <div className="flex flex-wrap items-center gap-2 print:hidden">
             <button
@@ -922,7 +975,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-white text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
             >
               <Download className="w-4 h-4 text-teal-700" />
-              طباعة كشف اليوم (Excel)
+              طباعة كشف التحصيل (Excel)
             </button>
             <button
               type="button"
@@ -935,30 +988,86 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="rounded-xl bg-white/10 border border-white/15 p-3">
-            <div className="text-[11px] text-emerald-100/80">محصلون اليوم (نقد ميداني)</div>
-            <div className="text-lg sm:text-xl font-extrabold font-mono-nums mt-1">
-              {formatCompactYer(dailySummary.collectorCashTodayYer)}
+        {/* 7 Collection Cards: Collectors 1..5 + Accountant Cash + Grand Total */}
+        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-2.5">
+          {dailySummary.collectorSlots.map((slot) => {
+            const isSlot1 = slot.slotNumber === 1;
+            const title =
+              isSlot1 && isHameedAdadCollectorName(slot.collectorName)
+                ? '1. تحصيل محصل حميد عداعد'
+                : `${slot.slotNumber}. تحصيل ${slot.collectorName}`;
+            return (
+              <div
+                key={slot.slotNumber}
+                className={`rounded-xl border p-3 space-y-1 ${
+                  isSlot1
+                    ? 'bg-teal-400/15 border-teal-300/40'
+                    : 'bg-white/10 border-white/15'
+                }`}
+              >
+                <div className="text-[11px] font-bold text-emerald-100 truncate" title={title}>
+                  {title}
+                </div>
+                <div className="text-base sm:text-lg font-extrabold font-mono-nums text-white">
+                  {formatCompactYer(slot.totalYer)}
+                </div>
+                <div className="text-[10px] text-emerald-100/75 font-mono-nums truncate">
+                  سندات: {slot.receiptsCount} · دورة: {formatCompactYer(slot.currentCycleYer)}
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="rounded-xl bg-white/10 border border-white/20 p-3 space-y-1">
+            <div className="text-[11px] font-bold text-emerald-100 truncate">
+              6. نقد المحاسب (المكتب)
             </div>
-          </div>
-          <div className="rounded-xl bg-white/10 border border-white/15 p-3">
-            <div className="text-[11px] text-emerald-100/80">محاسب نقد اليوم</div>
-            <div className="text-lg sm:text-xl font-extrabold font-mono-nums mt-1">
+            <div className="text-base sm:text-lg font-extrabold font-mono-nums text-white">
               {formatCompactYer(dailySummary.accountantCashTodayYer)}
             </div>
-          </div>
-          <div className="rounded-xl bg-white/10 border border-white/15 p-3">
-            <div className="text-[11px] text-emerald-100/80">محافظ اليوم وحوالات (5 قنوات)</div>
-            <div className="text-lg sm:text-xl font-extrabold font-mono-nums mt-1">
-              {formatCompactYer(dailySummary.walletsTodayYer)}
+            <div className="text-[10px] text-emerald-100/75 font-mono-nums truncate">
+              محافظ وحوالات: {formatCompactYer(dailySummary.walletsTodayYer)}
             </div>
           </div>
-          <div className="rounded-xl bg-emerald-400/20 border border-emerald-300/40 p-3">
-            <div className="text-[11px] text-emerald-100 font-bold">الإجمالي الكلي لليوم</div>
-            <div className="text-lg sm:text-2xl font-extrabold text-emerald-200 font-mono-nums mt-1">
-              {formatCompactYer(dailySummary.totalTodayYer)}
+
+          <div className="rounded-xl bg-emerald-400/20 border border-emerald-300/50 p-3 space-y-1 col-span-2 md:col-span-1">
+            <div className="text-[11px] text-emerald-100 font-extrabold truncate">
+              7. الإجمالي الكلي
             </div>
+            <div className="text-base sm:text-xl font-extrabold text-emerald-200 font-mono-nums">
+              {formatCompactYer(dailySummary.sevenCardTotalYer)}
+            </div>
+            <div className="text-[10px] text-emerald-100/90 font-mono-nums truncate">
+              5 محصلين + نقد المحاسب
+            </div>
+          </div>
+        </div>
+
+        {/* Arrears & Cycle Separation Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-emerald-100/90">تحصيل نفس الدورة</span>
+            <span className="font-mono-nums font-extrabold text-emerald-200">
+              {formatCompactYer(dailySummary.currentCycleCollectedYer)}
+            </span>
+          </div>
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-emerald-100/90">تحصيل المتأخرات القديمة</span>
+            <span className="font-mono-nums font-extrabold text-amber-200">
+              {formatCompactYer(dailySummary.oldArrearsCollectedYer)}
+            </span>
+          </div>
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-emerald-100/90">متأخرات الدورة الحالية</span>
+            <span className="font-mono-nums font-extrabold text-rose-200">
+              {formatCompactYer(stationArrearsSplit.totalCurrentCycleArrearsYer)}
+            </span>
+          </div>
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-emerald-100/90">المتأخرات القديمة المتبقية</span>
+            <span className="font-mono-nums font-extrabold text-rose-200">
+              {formatCompactYer(stationArrearsSplit.totalOldArrearsYer)}
+            </span>
           </div>
         </div>
 
@@ -1201,8 +1310,45 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           );
                         })()}
                       </td>
-                      <td className="py-3 px-3 font-mono-nums font-extrabold text-rose-700">
-                        {formatYer(subscriberBalanceMap.get(sub.id)?.debtYer ?? sub.previousDebtYer)}
+                      <td className="py-3 px-3 font-mono-nums">
+                        {(() => {
+                          const totalDebt =
+                            subscriberBalanceMap.get(sub.id)?.debtYer ?? sub.previousDebtYer;
+                          const latestRd =
+                            latestApprovedReadingBySub.get(sub.id) ??
+                            (sub.meterNumber
+                              ? latestApprovedReadingBySub.get(`meter:${sub.meterNumber}`)
+                              : undefined);
+                          const breakdown = computeSubscriberArrearsBreakdown({
+                            subscriber: {
+                              ...sub,
+                              previousDebtYer: totalDebt,
+                            },
+                            latestApprovedReading: latestRd,
+                            receipts: useTestLedger && !officialStarted ? [] : state.receipts,
+                            payments,
+                            isTest: useTestLedger && !officialStarted,
+                          });
+                          return (
+                            <div className="space-y-0.5">
+                              <div className="font-extrabold text-rose-700">
+                                {formatYer(totalDebt)}
+                              </div>
+                              {(breakdown.remainingOldArrearsYer > 0 ||
+                                breakdown.remainingCurrentCycleArrearsYer > 0) && (
+                                <div className="text-[10px] font-sans text-slate-600">
+                                  قديمة: {formatCompactYer(breakdown.remainingOldArrearsYer)} · حالية:{' '}
+                                  {formatCompactYer(breakdown.remainingCurrentCycleArrearsYer)}
+                                </div>
+                              )}
+                              {breakdown.immutableCurrentInvoiceYer > 0 && (
+                                <div className="text-[10px] font-sans text-teal-800 font-semibold">
+                                  الفاتورة (ثابتة): {formatCompactYer(breakdown.immutableCurrentInvoiceYer)}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 px-3 font-mono-nums font-bold text-emerald-700">
                         {formatYer(subscriberBalanceMap.get(sub.id)?.creditYer ?? (sub.creditBalanceYer ?? 0))}
@@ -1256,6 +1402,79 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 )}
               </tbody>
             </table>
+          </div>
+
+          {/* Unified Real-Time Deduped Receipts Log (Collectors + Accountant) */}
+          <div className="border-t border-slate-200 p-4 sm:p-5 space-y-3 bg-slate-50/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                  سجل سندات التحصيل الموحّد ({dailySummary.dedupedReceipts.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  تظهر سندات المحصلين الخمسة والمحاسب لحظياً باسم المسجّل وتاريخ السداد دون تكرار، مع فصل سداد الدورة عن المتأخرات القديمة
+                </p>
+              </div>
+              <span className="text-xs font-bold text-teal-800 font-mono-nums">
+                {showAllDatesSummary ? 'كل الأيام' : selectedDate}
+              </span>
+            </div>
+
+            <div className="overflow-x-auto bg-white border border-slate-200 rounded-xl">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="py-2.5 px-3 font-bold">التاريخ والوقت</th>
+                    <th className="py-2.5 px-3 font-bold">المشترك</th>
+                    <th className="py-2.5 px-3 font-bold">المبلغ</th>
+                    <th className="py-2.5 px-3 font-bold">نفس الدورة</th>
+                    <th className="py-2.5 px-3 font-bold">متأخرات قديمة</th>
+                    <th className="py-2.5 px-3 font-bold">الوسيلة</th>
+                    <th className="py-2.5 px-3 font-bold">المسجّل</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {dailySummary.dedupedReceipts.slice(0, 120).map((rc) => (
+                    <tr key={rc.id} className="hover:bg-slate-50/70">
+                      <td className="py-2 px-3 font-mono-nums text-slate-600 whitespace-nowrap">
+                        {new Date(rc.paidAt).toLocaleString('ar-YE')}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-900">
+                        #{rc.subscriberNumber} · {rc.subscriberName || '—'}
+                      </td>
+                      <td
+                        className={`py-2 px-3 font-mono-nums font-extrabold ${
+                          rc.isReversal ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {rc.amountPaidYer < 0
+                          ? `-${formatYer(Math.abs(rc.amountPaidYer))}`
+                          : formatYer(rc.amountPaidYer)}
+                      </td>
+                      <td className="py-2 px-3 font-mono-nums text-teal-800">
+                        {formatCompactYer(rc.appliedToCurrentCycleYer)}
+                      </td>
+                      <td className="py-2 px-3 font-mono-nums text-amber-800">
+                        {formatCompactYer(rc.appliedToOldArrearsYer)}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700">
+                        {PAYMENT_METHOD_LABELS[rc.method]}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-800">
+                        {rc.recorderName}
+                      </td>
+                    </tr>
+                  ))}
+                  {dailySummary.dedupedReceipts.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-500">
+                        لا توجد سندات تحصيل مسجلة في هذا النطاق الزمني.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </section>
       )}

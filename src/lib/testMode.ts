@@ -887,6 +887,24 @@ const FOUNDATIONAL_HEADER_ALIASES = {
     'تاريخالقراءهالسابقه',
     'تاريخالقراءه',
   ],
+  collectorCode: [
+    'collectorcode',
+    'collector',
+    'كودالمحصل',
+    'المحصل',
+    'رقممالمحصل',
+    'رقمالمحصل',
+  ],
+  subscriberType: [
+    'subscribertype',
+    'نوعالمشترك',
+    'نوعالدوره',
+  ],
+  billingCycle: [
+    'billingcycle',
+    'cycle',
+    'الدوره',
+  ],
 };
 
 export interface FoundationalExcelParseResult {
@@ -941,6 +959,9 @@ export async function parseFoundationalSubscribersExcelFile(
   const idxZone = findIdx(FOUNDATIONAL_HEADER_ALIASES.zoneStreet);
   const idxSeq = findIdx(FOUNDATIONAL_HEADER_ALIASES.sequenceOrder);
   const idxPrevDate = findIdx(FOUNDATIONAL_HEADER_ALIASES.previousReadingDate);
+  const idxCollector = findIdx(FOUNDATIONAL_HEADER_ALIASES.collectorCode);
+  const idxSubType = findIdx(FOUNDATIONAL_HEADER_ALIASES.subscriberType);
+  const idxCycle = findIdx(FOUNDATIONAL_HEADER_ALIASES.billingCycle);
 
   if (idxSubNum === -1) {
     throw new Error('عمود "رقم المشترك" إلزامي في كشف التأسيس الأساسي.');
@@ -1005,6 +1026,24 @@ export async function parseFoundationalSubscribersExcelFile(
         : rawRows.length + 1;
     const previousReadingDate =
       idxPrevDate >= 0 ? normalizeDigits(row[idxPrevDate]).slice(0, 40) : '';
+    const rawCollectorCell =
+      idxCollector >= 0
+        ? normalizeDigits(row[idxCollector]).trim().toUpperCase().slice(0, 60)
+        : '';
+    const rawTypeCell =
+      idxSubType >= 0 ? String(row[idxSubType] ?? '').trim().toLowerCase() : '';
+    const subscriberType: 'monthly' | 'semi_monthly' | undefined =
+      rawTypeCell.includes('نصف') || rawTypeCell.includes('semi')
+        ? 'semi_monthly'
+        : rawTypeCell.includes('شهر') || rawTypeCell.includes('month')
+          ? 'monthly'
+          : undefined;
+    const rawCycleCell =
+      idxCycle >= 0 ? normalizeDigits(row[idxCycle]).trim() : '';
+    const billingCycle: '1-30' | '1-15' | '16-30' | undefined =
+      rawCycleCell === '1-15' || rawCycleCell === '16-30' || rawCycleCell === '1-30'
+        ? rawCycleCell
+        : undefined;
 
     rawRows.push({
       id: `sub_${normalizedSubNum}`,
@@ -1017,6 +1056,14 @@ export async function parseFoundationalSubscribersExcelFile(
       previousReading,
       currentReading: previousReading,
       ...(previousReadingDate ? { previousReadingDate } : {}),
+      ...(rawCollectorCell
+        ? {
+            assignedCollectorId: rawCollectorCell,
+            ...(rawCollectorCell.length >= 4 ? { collectorCode: rawCollectorCell } : {}),
+          }
+        : {}),
+      ...(subscriberType ? { subscriberType } : {}),
+      ...(billingCycle ? { billingCycle } : {}),
       previousDebtYer,
       creditBalanceYer: 0,
       zoneStreet,

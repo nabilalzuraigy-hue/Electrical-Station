@@ -17,7 +17,12 @@ import {
   normalizeCodeForHash,
 } from './firebase';
 import {
+  allocatePaymentCycleSplits,
   computeSubscriberStatement,
+  isHameedAdadCollectorName,
+  normalizeArabicMatchText,
+  normalizeCollectorIdentityCode,
+  orderStationCollectorsFiveSlots,
   reconcileSubscribersWithFullLedger,
 } from './reconcileStation';
 import { idbGet, idbSet } from './indexedDbCache';
@@ -31,6 +36,8 @@ import {
 import {
   PAYMENT_METHOD_LABELS,
   type AccountantProfile,
+  type CollectorCollectionSlot,
+  type CollectorProfile,
   type DailyReconciliationSummary,
   type LedgerEntry,
   type MeterReading,
@@ -39,6 +46,7 @@ import {
   type StationPaymentRecord,
   type Subscriber,
   type TestSubscriberRecord,
+  type UnifiedDailyReceiptRow,
 } from '../types/station';
 
 const IDB_PAYMENTS_PREFIX = 'station_payments_v1_';
@@ -1220,12 +1228,17 @@ export async function createRealSubscriberAsStaff(params: {
 }
 
 export function computeDailyReconciliation(params: {
-  targetDate?: string; // YYYY-MM-DD
+  targetDate?: string; // YYYY-MM-DD or 'all'
   receipts: PaymentReceipt[];
   payments: StationPaymentRecord[];
+  collectors?: CollectorProfile[];
+  subscribers?: Subscriber[];
+  readings?: MeterReading[];
   isTestMode?: boolean;
 }): DailyReconciliationSummary {
   const date = params.targetDate || new Date().toISOString().slice(0, 10);
+  const matchAllDates = date === 'all';
+
   const byMethod: Record<PaymentMethod, number> = {
     cash: 0,
     jeeb: 0,
@@ -1235,35 +1248,193 @@ export function computeDailyReconciliation(params: {
     hawala: 0,
   };
 
+  const orderedCollectors = orderStationCollectorsFiveSlots(params.collectors ?? []);
+  const slots: CollectorCollectionSlot[] = [0, 1, 2, 3, 4].map((idx) => {
+    const col = orderedCollectors[idx];
+    const slotNumber = idx + 1;
+    const defaultTitle =
+      slotNumber === 1
+        ? col?.name || 'حميد عداعد'
+        : col?.name || `محصل ${slotNumber}`;
+    return {
+      slotNumber,
+      collectorCode: normalizeCollectorIdentityCode(col?.code || col?.id || ''),
+      collectorName: defaultTitle,
+      totalYer: 0,
+      currentCycleYer: 0,
+      oldArrearsYer: 0,
+      receiptsCount: 0,
+    };
+  });
+
+  const cycleSplits =
+    params.subscribers && params.readings
+      ? allocatePaymentCycleSplits({
+          subscribers: params.subscribers,
+          readings: params.readings,
+          receipts: params.receipts,
+          payments: params.payments,
+          isTest: params.isTestMode,
+        })
+      : null;
+
+  const findCollectorSlotIndex = (
+    collectorCodeOrUid?: string,
+    collectorName?: string,
+  ): number => {
+    const normCode = normalizeCollectorIdentityCode(collectorCodeOrUid);
+    if (normCode) {
+      const idx = slots.findIndex((s) => s.collectorCode && s.collectorCode === normCode);
+      if (idx >= 0) return idx;
+    }
+    if (isHameedAdadCollectorName(collectorName)) {
+      return 0;
+    }
+    const normName = normalizeArabicMatchText(collectorName);
+    if (normName) {
+      const idx = slots.findIndex(
+        (s) => normalizeArabicMatchText(s.collectorName) === normName,
+      );
+      if (idx >= 0) return idx;
+    }
+    // Check collectors list outside slots (by code -> slot 0..4) or claim first unassigned slot if collector exists on receipt
+    const emptyIdx = slots.findIndex((s, i) => i > 0 && !s.collectorCode && !s.receiptsCount);
+    if (emptyIdx >= 0 && (normCode || normName)) {
+      if (normCode) slots[emptyIdx].collectorCode = normCode;
+      if (collectorName?.trim()) slots[emptyIdx].collectorName = collectorName.trim();
+      return emptyIdx;
+    }
+    return 0;
+  };
+
+  const subById = new Map<string, Subscriber>();
+  for (const s of params.subscribers ?? []) {
+    subById.set(s.id, s);
+  }
+
   let collectorCashTodayYer = 0;
   let accountantCashTodayYer = 0;
   let walletsTodayYer = 0;
+  let currentCycleCollectedYer = 0;
+  let oldArrearsCollectedYer = 0;
   let entriesCount = 0;
 
-  const seenCollectorIds = new Set<string>();
+  const dedupedReceipts: UnifiedDailyReceiptRow[] = [];
+  const seenReceiptIds = new Set<string>();
+  const recordedCollectorSignatures: Array<{
+    subscriberId: string;
+    meterNumber: string;
+    amountYer: number;
+    tsMs: number;
+  }> = [];
 
   if (!params.isTestMode) {
     for (const rc of params.receipts) {
-      if (!rc?.paidAt?.startsWith(date)) continue;
-      const amt = Math.max(0, Number(rc.amountPaidYer) || 0);
+      if (!rc?.id || seenReceiptIds.has(rc.id)) continue;
+      if (!matchAllDates && !rc?.paidAt?.startsWith(date)) continue;
+      const amt = Math.max(0, Math.round(Number(rc.amountPaidYer) || 0));
       if (amt <= 0) continue;
-      seenCollectorIds.add(rc.id);
+
+      const rcMs = Date.parse(String(rc.paidAt ?? ''));
+      const isDuplicateNearTime = recordedCollectorSignatures.some(
+        (sig) =>
+          (sig.subscriberId === rc.subscriberId ||
+            (sig.meterNumber && sig.meterNumber === rc.meterNumber)) &&
+          Math.abs(sig.amountYer - amt) <= 0.5 &&
+          Number.isFinite(rcMs) &&
+          Number.isFinite(sig.tsMs) &&
+          Math.abs(rcMs - sig.tsMs) < 30000,
+      );
+      if (isDuplicateNearTime) continue;
+
+      seenReceiptIds.add(rc.id);
+      recordedCollectorSignatures.push({
+        subscriberId: rc.subscriberId,
+        meterNumber: rc.meterNumber,
+        amountYer: amt,
+        tsMs: rcMs,
+      });
+
+      const split = cycleSplits?.splitByEventKey.get(rc.id) ?? {
+        currentCycleYer: amt,
+        oldArrearsYer: 0,
+      };
+
+      const slotIdx = findCollectorSlotIndex(rc.collectorUid, rc.collectorName);
+      slots[slotIdx].totalYer += amt;
+      slots[slotIdx].currentCycleYer += split.currentCycleYer;
+      slots[slotIdx].oldArrearsYer += split.oldArrearsYer;
+      slots[slotIdx].receiptsCount += 1;
+
       collectorCashTodayYer += amt;
+      currentCycleCollectedYer += split.currentCycleYer;
+      oldArrearsCollectedYer += split.oldArrearsYer;
       byMethod.cash += amt;
       entriesCount++;
+
+      const matchedSub = subById.get(rc.subscriberId);
+      const subNum =
+        matchedSub?.subscriberNumber || rc.subscriberId.replace(/^sub_/, '');
+      dedupedReceipts.push({
+        id: rc.id,
+        subscriberId: rc.subscriberId,
+        subscriberNumber: subNum,
+        meterNumber: rc.meterNumber || matchedSub?.meterNumber || '',
+        subscriberName: rc.subscriberName || matchedSub?.subscriberName || '',
+        amountPaidYer: amt,
+        paidAt: rc.paidAt,
+        recorderRole: 'collector',
+        collectorCode: normalizeCollectorIdentityCode(rc.collectorUid) || slots[slotIdx].collectorCode,
+        recorderName: rc.collectorName || slots[slotIdx].collectorName,
+        method: 'cash',
+        appliedToCurrentCycleYer: split.currentCycleYer,
+        appliedToOldArrearsYer: split.oldArrearsYer,
+      });
     }
   }
 
+  const seenPaymentIds = new Set<string>();
   for (const p of params.payments) {
+    if (!p?.id || seenPaymentIds.has(p.id)) continue;
     if (Boolean(p.isTest) !== Boolean(params.isTestMode)) continue;
-    if (!p?.paidAt?.startsWith(date)) continue;
-    if (p.recordedByRole === 'collector' && seenCollectorIds.has(p.id)) continue;
+    if (!matchAllDates && !p?.paidAt?.startsWith(date)) continue;
 
-    const amt = Number(p.amountPaidYer) || 0;
+    if (p.recordedByRole === 'collector') {
+      if (seenReceiptIds.has(p.id)) continue;
+      const pAmt = Math.abs(Math.round(Number(p.amountPaidYer) || 0));
+      const pMs = Date.parse(String(p.paidAt ?? ''));
+      const alreadyCounted = recordedCollectorSignatures.some(
+        (sig) =>
+          (sig.subscriberId === p.subscriberId ||
+            (sig.meterNumber && sig.meterNumber === p.meterNumber)) &&
+          Math.abs(sig.amountYer - pAmt) <= 0.5 &&
+          Number.isFinite(pMs) &&
+          Number.isFinite(sig.tsMs) &&
+          Math.abs(pMs - sig.tsMs) < 180000,
+      );
+      if (alreadyCounted) continue;
+    }
+
+    seenPaymentIds.add(p.id);
+    const amt = Math.round(Number(p.amountPaidYer) || 0);
     if (amt === 0) continue;
+
+    const split =
+      amt > 0
+        ? cycleSplits?.splitByEventKey.get(p.id) ?? {
+            currentCycleYer: amt,
+            oldArrearsYer: 0,
+          }
+        : { currentCycleYer: 0, oldArrearsYer: 0 };
 
     entriesCount++;
     if (p.recordedByRole === 'collector') {
+      const slotIdx = findCollectorSlotIndex(p.collectorCode, p.recordedByName);
+      slots[slotIdx].totalYer += amt;
+      slots[slotIdx].currentCycleYer += split.currentCycleYer;
+      slots[slotIdx].oldArrearsYer += split.oldArrearsYer;
+      slots[slotIdx].receiptsCount += 1;
+
       collectorCashTodayYer += amt;
       byMethod.cash += amt;
     } else if (p.method === 'cash') {
@@ -1273,18 +1444,60 @@ export function computeDailyReconciliation(params: {
       walletsTodayYer += amt;
       byMethod[p.method] = (byMethod[p.method] ?? 0) + amt;
     }
+
+    if (amt > 0) {
+      currentCycleCollectedYer += split.currentCycleYer;
+      oldArrearsCollectedYer += split.oldArrearsYer;
+    }
+
+    dedupedReceipts.push({
+      id: p.id,
+      subscriberId: p.subscriberId,
+      subscriberNumber: p.subscriberNumber || p.subscriberId.replace(/^sub_/, ''),
+      meterNumber: p.meterNumber || '',
+      subscriberName: p.subscriberName || '',
+      amountPaidYer: amt,
+      paidAt: p.paidAt,
+      recorderRole: p.recordedByRole,
+      ...(p.collectorCode ? { collectorCode: normalizeCollectorIdentityCode(p.collectorCode) } : {}),
+      recorderName:
+        p.recordedByName ||
+        (p.recordedByRole === 'manager'
+          ? 'مدير المحطة'
+          : p.recordedByRole === 'collector'
+            ? 'محصّل'
+            : 'المحاسب'),
+      method: p.method,
+      appliedToCurrentCycleYer: split.currentCycleYer,
+      appliedToOldArrearsYer: split.oldArrearsYer,
+      ...(p.isReversal ? { isReversal: true } : {}),
+    });
   }
+
+  dedupedReceipts.sort((a, b) => String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')));
+  const slotsTotal = slots.reduce((sum, s) => sum + Math.round(s.totalYer), 0);
+  const roundedCollectorCash = Math.round(collectorCashTodayYer || slotsTotal);
+  const roundedAccountantCash = Math.round(accountantCashTodayYer);
+  const sevenCardTotalYer = roundedCollectorCash + roundedAccountantCash;
 
   return {
     date,
-    collectorCashTodayYer: Math.round(collectorCashTodayYer),
-    accountantCashTodayYer: Math.round(accountantCashTodayYer),
+    collectorSlots: slots.map((s) => ({
+      ...s,
+      totalYer: Math.round(s.totalYer),
+      currentCycleYer: Math.round(s.currentCycleYer),
+      oldArrearsYer: Math.round(s.oldArrearsYer),
+    })),
+    collectorCashTodayYer: roundedCollectorCash,
+    accountantCashTodayYer: roundedAccountantCash,
+    sevenCardTotalYer,
     walletsTodayYer: Math.round(walletsTodayYer),
-    totalTodayYer: Math.round(
-      collectorCashTodayYer + accountantCashTodayYer + walletsTodayYer,
-    ),
+    totalTodayYer: Math.round(sevenCardTotalYer + walletsTodayYer),
+    currentCycleCollectedYer: Math.round(currentCycleCollectedYer),
+    oldArrearsCollectedYer: Math.round(oldArrearsCollectedYer),
     byMethod,
     entriesCount,
+    dedupedReceipts,
   };
 }
 
@@ -1314,57 +1527,49 @@ export function exportDailyReconciliationExcel(params: {
   isTest?: boolean;
 }): void {
   const rows: Record<string, string | number>[] = [
+    ...params.summary.collectorSlots.map((slot) => ({
+      'البند':
+        slot.slotNumber === 1 && isHameedAdadCollectorName(slot.collectorName)
+          ? `1. تحصيل محصل حميد عداعد`
+          : `${slot.slotNumber}. تحصيل ${slot.collectorName}`,
+      'المبلغ (ر.ي)': slot.totalYer,
+    })),
     {
-      'البند': 'محصلون اليوم (نقد ميداني)',
-      'المبلغ (ر.ي)': params.summary.collectorCashTodayYer,
-    },
-    {
-      'البند': 'محاسب نقد اليوم',
+      'البند': '6. نقد المحاسب (المكتب)',
       'المبلغ (ر.ي)': params.summary.accountantCashTodayYer,
     },
     {
-      'البند': 'محافظ اليوم وحوالات',
+      'البند': '7. الإجمالي الكلي (5 محصلين + نقد المحاسب)',
+      'المبلغ (ر.ي)': params.summary.sevenCardTotalYer,
+    },
+    {
+      'البند': 'محافظ وحوالات (قنوات إلكترونية)',
       'المبلغ (ر.ي)': params.summary.walletsTodayYer,
     },
     {
-      'البند': 'الإجمالي الكلي لليوم',
-      'المبلغ (ر.ي)': params.summary.totalTodayYer,
+      'البند': 'تحصيل نفس الدورة',
+      'المبلغ (ر.ي)': params.summary.currentCycleCollectedYer,
+    },
+    {
+      'البند': 'تحصيل المتأخرات القديمة',
+      'المبلغ (ر.ي)': params.summary.oldArrearsCollectedYer,
     },
   ];
 
-  const txRows: Record<string, string | number>[] = [];
-  if (!params.isTest) {
-    for (const rc of params.receipts) {
-      if (!rc.paidAt.startsWith(params.summary.date)) continue;
-      txRows.push({
-        'التاريخ': new Date(rc.paidAt).toLocaleString('ar-YE'),
-        'رقم المشترك': rc.subscriberId.replace(/^sub_/, ''),
-        'رقم العداد': rc.meterNumber || 'بدون عداد',
-        'اسم المشترك': rc.subscriberName,
-        'الوسيلة': 'نقد (محصّل)',
-        'رقم العملية': rc.id,
-        'المبلغ (ر.ي)': rc.amountPaidYer,
-        'الرصيد بعد (ر.ي)': rc.remainingBalanceYer,
-        'المسجل': rc.collectorName,
-      });
-    }
-  }
-
-  for (const p of params.payments) {
-    if (Boolean(p.isTest) !== Boolean(params.isTest)) continue;
-    if (!p.paidAt.startsWith(params.summary.date)) continue;
-    txRows.push({
-      'التاريخ': new Date(p.paidAt).toLocaleString('ar-YE'),
-      'رقم المشترك': p.subscriberNumber,
-      'رقم العداد': p.meterNumber || 'بدون عداد',
-      'اسم المشترك': p.subscriberName,
-      'الوسيلة': PAYMENT_METHOD_LABELS[p.method],
-      'رقم العملية': p.transactionRef || p.id,
-      'المبلغ (ر.ي)': p.amountPaidYer,
-      'الرصيد بعد (ر.ي)': p.balanceAfterYer,
-      'المسجل': p.recordedByName,
-    });
-  }
+  const txRows: Record<string, string | number>[] = params.summary.dedupedReceipts.map(
+    (item) => ({
+      'التاريخ': new Date(item.paidAt).toLocaleString('ar-YE'),
+      'رقم المشترك': item.subscriberNumber,
+      'رقم العداد': item.meterNumber || 'بدون عداد',
+      'اسم المشترك': item.subscriberName,
+      'الوسيلة': PAYMENT_METHOD_LABELS[item.method],
+      'رقم السند': item.id,
+      'المبلغ (ر.ي)': item.amountPaidYer,
+      'من نفس الدورة (ر.ي)': item.appliedToCurrentCycleYer,
+      'من المتأخرات القديمة (ر.ي)': item.appliedToOldArrearsYer,
+      'المسجّل': item.recorderName,
+    }),
+  );
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'ملخص_مطابقة_اليوم');
