@@ -116,11 +116,22 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [zoneFilter, setZoneFilter] = useState<string>('all');
   const [lossZoneFilter, setLossZoneFilter] = useState<string>('all');
-  const [zoneShareDrafts, setZoneShareDrafts] = useState<Record<string, string>>(
+  const [lossCycleFilter, setLossCycleFilter] = useState<string>('all');
+  const [zoneCycleShareDrafts, setZoneCycleShareDrafts] = useState<Record<string, string>>(
     () => {
       const init: Record<string, string> = {};
+      const cycleShares = state.station.zoneCycleGeneratorKwh ?? {};
+      Object.entries(cycleShares).forEach(([zName, cyclesObj]) => {
+        if (cyclesObj && typeof cyclesObj === 'object') {
+          Object.entries(cyclesObj).forEach(([cName, val]) => {
+            init[`${zName}_${cName}`] = String(val);
+          });
+        }
+      });
       Object.entries(state.station.zoneGeneratorKwh ?? {}).forEach(([k, v]) => {
-        init[k] = String(v);
+        if (!init[`${k}_1-30`]) {
+          init[`${k}_1-30`] = String(v);
+        }
       });
       return init;
     },
@@ -404,84 +415,94 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   }, [reconciledSubscribers]);
 
   const zoneLossRows = useMemo(() => {
-    const subsByZone = new Map<string, number>();
-    const subToZone = new Map<string, string>();
+    const rowMap = new Map<string, {
+      zoneName: string;
+      subscriberType: 'monthly' | 'semi_monthly';
+      billingCycle: '1-30' | '1-15' | '16-30';
+      subscribersCount: number;
+      soldKwh: number;
+    }>();
+
+    const getRowKey = (zone: string, type: string, cycle: string) => `${zone}__${type}__${cycle}`;
 
     reconciledSubscribers.forEach((sub) => {
-      const z = sub.zoneStreet?.trim() || 'عام';
-      subToZone.set(sub.id, z);
-      subsByZone.set(z, (subsByZone.get(z) ?? 0) + 1);
+      const zoneName = sub.zoneStreet?.trim() || 'عام';
+      const subscriberType = sub.subscriberType || 'monthly';
+      const billingCycle = sub.billingCycle || (subscriberType === 'semi_monthly' ? '1-15' : '1-30');
+      const key = getRowKey(zoneName, subscriberType, billingCycle);
+
+      let item = rowMap.get(key);
+      if (!item) {
+        item = {
+          zoneName,
+          subscriberType,
+          billingCycle,
+          subscribersCount: 0,
+          soldKwh: 0,
+        };
+        rowMap.set(key, item);
+      }
+      item.subscribersCount++;
     });
 
-    const soldByZone = new Map<string, number>();
-    const readingCountByZone = new Map<string, number>();
+    const subToKey = new Map<string, string>();
+    reconciledSubscribers.forEach((sub) => {
+      const zoneName = sub.zoneStreet?.trim() || 'عام';
+      const subscriberType = sub.subscriberType || 'monthly';
+      const billingCycle = sub.billingCycle || (subscriberType === 'semi_monthly' ? '1-15' : '1-30');
+      subToKey.set(sub.id, getRowKey(zoneName, subscriberType, billingCycle));
+    });
+
     state.readings.forEach((rd) => {
       if (rd.approvalStatus === 'rejected') return;
-      const z = subToZone.get(rd.subscriberId) || 'عام';
-      soldByZone.set(z, (soldByZone.get(z) ?? 0) + rd.consumptionKwh);
-      readingCountByZone.set(z, (readingCountByZone.get(z) ?? 0) + 1);
-    });
-
-    const customShares = state.station.zoneGeneratorKwh ?? {};
-    const allZoneNames = Array.from(
-      new Set([...subsByZone.keys(), ...Object.keys(customShares)]),
-    );
-
-    let customTotalKwh = 0;
-    let autoSubscribersTotal = 0;
-
-    allZoneNames.forEach((z) => {
-      const draftStr = zoneShareDrafts[z];
-      const hasDraft = draftStr !== undefined && draftStr.trim() !== '';
-      const val = hasDraft ? Number(draftStr) : customShares[z];
-      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
-        customTotalKwh += val;
-      } else {
-        autoSubscribersTotal += subsByZone.get(z) ?? 0;
+      const key = subToKey.get(rd.subscriberId);
+      if (key && rowMap.has(key)) {
+        const item = rowMap.get(key)!;
+        item.soldKwh += rd.consumptionKwh;
       }
     });
 
-    const remainingPool = Math.max(
-      0,
-      state.station.mainGeneratorKwh - customTotalKwh,
-    );
+    const activeZones = Array.from(zones);
+    activeZones.forEach((z) => {
+      const cycles: Array<{ type: 'monthly' | 'semi_monthly'; cycle: '1-30' | '1-15' | '16-30' }> = [
+        { type: 'semi_monthly', cycle: '1-15' },
+        { type: 'semi_monthly', cycle: '16-30' },
+        { type: 'monthly', cycle: '1-30' },
+      ];
+      cycles.forEach(({ type, cycle }) => {
+        const key = getRowKey(z, type, cycle);
+        if (!rowMap.has(key)) {
+          const customVal = state.station.zoneCycleGeneratorKwh?.[z]?.[cycle] ?? zoneCycleShareDrafts[`${z}_${cycle}`];
+          if (customVal !== undefined && Number(customVal) > 0) {
+            rowMap.set(key, {
+              zoneName: z,
+              subscriberType: type,
+              billingCycle: cycle,
+              subscribersCount: 0,
+              soldKwh: 0,
+            });
+          }
+        }
+      });
+    });
 
-    const rows = allZoneNames.map((zoneName) => {
-      const subscribersCount = subsByZone.get(zoneName) ?? 0;
-      const zoneReadingsCount = readingCountByZone.get(zoneName) ?? 0;
-      const soldKwh =
-        Math.round((soldByZone.get(zoneName) ?? 0) * 100) / 100;
+    const cycleShares = state.station.zoneCycleGeneratorKwh ?? {};
 
-      const readingState: ReadingEvaluationState =
-        zoneReadingsCount === 0
-          ? 'no_reading'
-          : soldKwh <= 0
-            ? 'zero_consumption'
-            : 'normal';
+    const rows = Array.from(rowMap.values()).map((item) => {
+      const { zoneName, subscriberType, billingCycle, subscribersCount, soldKwh } = item;
+      const soldRounded = Math.round(soldKwh * 100) / 100;
 
-      const draftStr = zoneShareDrafts[zoneName];
+      const draftKey = `${zoneName}_${billingCycle}`;
+      const draftStr = zoneCycleShareDrafts[draftKey];
       const hasDraft = draftStr !== undefined && draftStr.trim() !== '';
-      const rawCustom = hasDraft ? Number(draftStr) : customShares[zoneName];
-      const isCustomShare =
-        typeof rawCustom === 'number' &&
-        Number.isFinite(rawCustom) &&
-        rawCustom >= 0;
-
-      const generatorShareKwh = isCustomShare
+      const rawCustom = hasDraft ? Number(draftStr) : cycleShares[zoneName]?.[billingCycle];
+      const generatorShareKwh = typeof rawCustom === 'number' && Number.isFinite(rawCustom) && rawCustom >= 0
         ? Math.round(rawCustom * 100) / 100
-        : autoSubscribersTotal > 0
-          ? Math.round(
-              remainingPool * (subscribersCount / autoSubscribersTotal) * 100,
-            ) / 100
-          : 0;
+        : 0;
 
-      // Only compute loss in 'normal' state when generator share > 0
-      const canComputeLoss = readingState === 'normal' && generatorShareKwh > 0;
+      const canComputeLoss = generatorShareKwh > 0;
       const lossKwh = canComputeLoss
-        ? Math.max(
-            0,
-            Math.round((generatorShareKwh - soldKwh) * 100) / 100,
-          )
+        ? Math.max(0, Math.round((generatorShareKwh - soldRounded) * 100) / 100)
         : 0;
       const lossPercent: number | null = canComputeLoss
         ? Math.round((lossKwh / generatorShareKwh) * 100 * 10) / 10
@@ -497,13 +518,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               : 'ok';
 
       return {
+        rowKey: getRowKey(zoneName, subscriberType, billingCycle),
         zoneName,
+        subscriberTypeLabel: subscriberType === 'monthly' ? 'شهري' : 'نصف شهري',
+        subscriberType,
+        billingCycle,
         subscribersCount,
-        zoneReadingsCount,
-        readingState,
-        soldKwh,
+        soldKwh: soldRounded,
         generatorShareKwh,
-        isCustomShare,
         lossKwh,
         lossPercent,
         severity,
@@ -516,24 +538,21 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       if (aCrit !== bCrit) return bCrit - aCrit;
       return (b.lossPercent ?? -1) - (a.lossPercent ?? -1);
     });
-  }, [
-    reconciledSubscribers,
-    state.readings,
-    state.station.mainGeneratorKwh,
-    state.station.zoneGeneratorKwh,
-    zoneShareDrafts,
-  ]);
+  }, [reconciledSubscribers, state.readings, state.station.zoneCycleGeneratorKwh, zoneCycleShareDrafts, zones]);
 
   const filteredZoneLossRows = useMemo(() => {
-    if (lossZoneFilter === 'all') return zoneLossRows;
-    return zoneLossRows.filter((r) => r.zoneName === lossZoneFilter);
-  }, [zoneLossRows, lossZoneFilter]);
+    return zoneLossRows.filter((r) => {
+      if (lossZoneFilter !== 'all' && r.zoneName !== lossZoneFilter) return false;
+      if (lossCycleFilter !== 'all' && r.billingCycle !== lossCycleFilter) return false;
+      return true;
+    });
+  }, [zoneLossRows, lossZoneFilter, lossCycleFilter]);
 
   const criticalLossZonesCount = useMemo(
     () =>
       zoneLossRows.filter(
         (r) =>
-          r.readingState === 'normal' &&
+          r.generatorShareKwh > 0 &&
           r.lossPercent !== null &&
           r.lossPercent > 20,
       ).length,
@@ -648,7 +667,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
     for (const row of zoneLossRows) {
       if (
-        row.readingState === 'normal' &&
+        row.generatorShareKwh > 0 &&
         row.lossPercent !== null &&
         (row.severity === 'critical' || row.severity === 'warn')
       ) {
@@ -893,22 +912,32 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
-  const handleSaveZoneShares = async () => {
+  const handleSaveZoneCycleShares = async () => {
     setSavingZoneShares(true);
     setZoneShareSavedNotice(null);
-    const nextMap: Record<string, number> = {};
-    Object.entries(zoneShareDrafts).forEach(([zoneName, rawVal]) => {
+    const nextCycleShares: Record<string, Record<string, number>> = {
+      ...(state.station.zoneCycleGeneratorKwh || {}),
+    };
+
+    Object.entries(zoneCycleShareDrafts).forEach(([draftKey, rawVal]) => {
       if (rawVal.trim() !== '') {
         const parsed = parseTariffInput(rawVal);
-        if (parsed !== null) {
-          nextMap[zoneName] = parsed;
+        if (parsed !== null && parsed >= 0) {
+          const lastUnderscore = draftKey.lastIndexOf('_');
+          if (lastUnderscore !== -1) {
+            const zName = draftKey.slice(0, lastUnderscore);
+            const cName = draftKey.slice(lastUnderscore + 1);
+            if (!nextCycleShares[zName]) nextCycleShares[zName] = {};
+            nextCycleShares[zName][cName] = parsed;
+          }
         }
       }
     });
+
     const nextVersion = Math.max(1, (state.station.tariffVersion ?? 0) + 1);
     const nextStation = {
       ...state.station,
-      zoneGeneratorKwh: nextMap,
+      zoneCycleGeneratorKwh: nextCycleShares,
       tariffVersion: nextVersion,
       tariffUpdatedBy: managerName,
       updatedAt: new Date().toISOString(),
@@ -927,7 +956,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         managerName,
         managerCode,
       );
-      setZoneShareSavedNotice('تم حفظ حصص المولد لكل حارة.');
+      setZoneShareSavedNotice('تم حفظ حصص المولد للحارات والدورات بنجاح.');
     } catch {
       setZoneShareSavedNotice('تم حفظ حصص المولد محلياً.');
     } finally {
@@ -1261,34 +1290,35 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   onChange={(e) => setLossZoneFilter(e.target.value)}
                   className="w-full sm:w-auto min-h-[44px] px-3 py-1.5 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
                 >
-                  <option value="all">كل الحارات ({zoneLossRows.length})</option>
-                  {zoneLossRows.map((row) => (
-                    <option key={row.zoneName} value={row.zoneName}>
-                      {row.zoneName}
+                  <option value="all">كل الحارات ({zones.length})</option>
+                  {zones.map((z) => (
+                    <option key={z} value={z}>
+                      {z}
                     </option>
                   ))}
+                </select>
+
+                <select
+                  value={lossCycleFilter}
+                  onChange={(e) => setLossCycleFilter(e.target.value)}
+                  className="w-full sm:w-auto min-h-[44px] px-3 py-1.5 text-base sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="all">كل الدورات (1-30 / 1-15 / 16-30)</option>
+                  <option value="1-30">دورة 1-30 (شهري)</option>
+                  <option value="1-15">دورة 1-15 (نصف شهري)</option>
+                  <option value="16-30">دورة 16-30 (نصف شهري)</option>
                 </select>
 
                 <button
                   type="button"
                   disabled={savingZoneShares}
-                  onClick={() => void handleSaveZoneShares()}
+                  onClick={() => void handleSaveZoneCycleShares()}
                   className="min-h-[42px] px-4 py-2 text-xs font-bold bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {savingZoneShares ? 'جاري الحفظ...' : 'حفظ حصص الحارات'}
+                  {savingZoneShares ? 'جاري الحفظ...' : 'حفظ حصص الحارات والدورات'}
                 </button>
               </div>
             </div>
-
-            {(metrics.mainGen > 0 || Number(mainGenKwh) > 0) &&
-              metrics.stationReadingState !== 'normal' && (
-                <div className="flex items-start gap-2.5 text-xs sm:text-sm font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <span>
-                    تجربة غير مكتملة: أدخل قراءات المشتركين أولاً لحساب الفاقد بشكل صحيح
-                  </span>
-                </div>
-              )}
 
             {zoneShareSavedNotice && (
               <div className="text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2">
@@ -1301,6 +1331,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 <thead className="bg-slate-50 text-slate-700 text-xs border-b border-slate-200">
                   <tr>
                     <th className="py-3 px-3 font-bold">الحارة</th>
+                    <th className="py-3 px-3 font-bold">نوع المشترك</th>
+                    <th className="py-3 px-3 font-bold">الدورة</th>
                     <th className="py-3 px-3 font-bold">المشتركين</th>
                     <th className="py-3 px-3 font-bold">المباع (ك.و)</th>
                     <th className="py-3 px-3 font-bold">حصة المولد</th>
@@ -1326,18 +1358,26 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                             ? 'bg-amber-100 text-amber-900 border-amber-300'
                             : 'bg-emerald-100 text-emerald-900 border-emerald-300';
                     const statusLabel =
-                      row.readingState !== 'normal' || row.lossPercent === null
-                        ? 'بانتظار قراءات المحصل'
+                      row.lossPercent === null
+                        ? 'بانتظار حصة المولد'
                         : row.severity === 'critical'
-                          ? 'يوجد سرقة محتملة - راجع الحارة'
+                          ? 'فاقد مرتفع (سرقة محتملة > 20%)'
                           : row.severity === 'warn'
-                            ? 'انتبه'
+                            ? 'فاقد طبيعي (10% - 15%)'
                             : 'سليم';
 
+                    const draftKey = `${row.zoneName}_${row.billingCycle}`;
+
                     return (
-                      <tr key={row.zoneName} className={rowHighlight}>
+                      <tr key={row.rowKey} className={rowHighlight}>
                         <td className="py-3 px-3 font-bold text-slate-900">
                           {row.zoneName}
+                        </td>
+                        <td className="py-3 px-3 font-semibold text-slate-800">
+                          {row.subscriberTypeLabel}
+                        </td>
+                        <td className="py-3 px-3 font-mono-nums font-bold text-teal-800">
+                          {row.billingCycle}
                         </td>
                         <td className="py-3 px-3 font-mono-nums font-semibold text-slate-800">
                           {row.subscribersCount}
@@ -1351,26 +1391,23 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                               type="number"
                               min={0}
                               step="any"
-                              value={zoneShareDrafts[row.zoneName] ?? ''}
+                              value={zoneCycleShareDrafts[draftKey] ?? ''}
                               onChange={(e) =>
-                                setZoneShareDrafts((prev) => ({
+                                setZoneCycleShareDrafts((prev) => ({
                                   ...prev,
-                                  [row.zoneName]: e.target.value,
+                                  [draftKey]: e.target.value,
                                 }))
                               }
-                              placeholder={String(row.generatorShareKwh)}
+                              placeholder="0"
                               className="w-24 min-h-[36px] px-2 py-1 text-xs sm:text-sm font-bold font-mono-nums border border-slate-300 rounded-lg bg-white"
                             />
                             <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                              {row.isCustomShare ? 'مخصص' : 'نسبي'}
+                              ك.و
                             </span>
                           </div>
                         </td>
                         <td className="py-3 px-3 font-mono-nums font-bold text-slate-900">
-                          {row.readingState === 'normal' &&
-                          row.lossPercent !== null
-                            ? formatKwh(row.lossKwh)
-                            : '—'}
+                          {row.lossPercent !== null ? formatKwh(row.lossKwh) : '—'}
                         </td>
                         <td
                           className={`py-3 px-3 font-mono-nums font-extrabold ${
@@ -1383,10 +1420,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                                   : 'text-emerald-800'
                           }`}
                         >
-                          {row.readingState === 'normal' &&
-                          row.lossPercent !== null
-                            ? `${row.lossPercent.toFixed(1)}%`
-                            : '—'}
+                          {row.lossPercent !== null ? `${row.lossPercent.toFixed(1)}%` : '—'}
                         </td>
                         <td className="py-3 px-3">
                           <span
@@ -1401,10 +1435,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   {filteredZoneLossRows.length === 0 && (
                     <tr>
                       <td
-                        colSpan={7}
+                        colSpan={9}
                         className="py-8 text-center text-xs text-slate-500"
                       >
-                        لا توجد بيانات حارات مسجلة لعرض الفاقد بعد.
+                        لا توجد بيانات حارات أو دورات مطابقة لعرض الفاقد بعد.
                       </td>
                     </tr>
                   )}

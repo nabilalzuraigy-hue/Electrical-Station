@@ -151,6 +151,7 @@ export interface StationConfig {
   tariffVersion?: number;
   tariffUpdatedBy?: string;
   zoneGeneratorKwh?: Record<string, number>;
+  zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
   zoneMeterReadings?: Record<string, { prev: number; new: number }>;
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
@@ -281,6 +282,8 @@ export interface Subscriber {
   zoneStreet: string;
   sequenceOrder: number;
   assignedCollectorId?: string;
+  subscriberType?: 'monthly' | 'semi_monthly';
+  billingCycle?: '1-30' | '1-15' | '16-30';
   importedLocally?: boolean;
   appliedReadingIds?: string[];
   appliedReceiptIds?: string[];
