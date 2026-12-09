@@ -56,6 +56,8 @@ interface StationRecord {
   maxCollectors: number;
   maxSubscribers: number;
   zoneGeneratorKwh?: Record<string, number>;
+  zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
+  generators?: unknown[];
   tariffVersion?: number;
   tariffUpdatedBy?: string;
   aiPhotoVerificationEnabled?: boolean;
@@ -3256,6 +3258,31 @@ async function startServer() {
         }
       }
       station.zoneGeneratorKwh = sanitized;
+    }
+    if (
+      req.body?.zoneCycleGeneratorKwh &&
+      typeof req.body.zoneCycleGeneratorKwh === 'object' &&
+      !Array.isArray(req.body.zoneCycleGeneratorKwh)
+    ) {
+      const sanitizedCycle: Record<string, Record<string, number>> = {};
+      for (const [zKey, cObj] of Object.entries(req.body.zoneCycleGeneratorKwh)) {
+        const zoneName = String(zKey ?? '').trim().slice(0, 120);
+        if (!zoneName || !cObj || typeof cObj !== 'object' || Array.isArray(cObj)) continue;
+        const inner: Record<string, number> = {};
+        for (const [cKey, cVal] of Object.entries(cObj as Record<string, unknown>)) {
+          const val = Number(cVal);
+          if (['1-15', '16-30', '1-30'].includes(cKey) && Number.isFinite(val) && val >= 0) {
+            inner[cKey] = val;
+          }
+        }
+        if (Object.keys(inner).length > 0) {
+          sanitizedCycle[zoneName] = inner;
+        }
+      }
+      station.zoneCycleGeneratorKwh = sanitizedCycle;
+    }
+    if (Array.isArray(req.body?.generators)) {
+      station.generators = req.body.generators.slice(0, 50);
     }
     if (!station.licenseCode && session.code) {
       station.licenseCode = session.code;

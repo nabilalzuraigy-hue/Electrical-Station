@@ -123,12 +123,36 @@ export interface AccessCodeRecord {
   updatedAt: string;
 }
 
+export type GeneratorCycleKey = '1-15' | '16-30';
+export type OfficialBillingCycle = '1-15' | '16-30' | '1-30';
+
+export interface GeneratorCycleEntry {
+  startReading: number | null;
+  endReading: number | null;
+  generationKwh: number;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface StationGenerator {
+  id: string;
+  name: string;
+  meterNumber: string;
+  assignedZones: string[];
+  assignedSubscriberIds?: string[];
+  cycles: Record<GeneratorCycleKey, GeneratorCycleEntry>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StationTariffSettings {
   pricePerKwh: number;
   minCharge: number;
   stationName: string;
   mainGeneratorKwh: number;
   zoneGeneratorKwh?: Record<string, number>;
+  zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
+  generators?: StationGenerator[];
   updatedAt: string;
   updatedBy: string;
   version: number;
@@ -153,6 +177,7 @@ export interface StationConfig {
   zoneGeneratorKwh?: Record<string, number>;
   zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
   zoneMeterReadings?: Record<string, { prev: number; new: number }>;
+  generators?: StationGenerator[];
   aiPhotoVerificationEnabled?: boolean;
   aiPhotoVerificationSealed?: string;
   aiPhotoVerificationSealedAt?: string;
@@ -335,6 +360,7 @@ export interface MeterReading {
   collectorUid: string;
   collectorName: string;
   recordedAt: string;
+  readingCycle?: OfficialBillingCycle;
   syncStatus: SyncStatus;
   serverSynced?: boolean;
   firestoreSynced?: boolean;

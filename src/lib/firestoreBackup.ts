@@ -33,6 +33,7 @@ import {
   mapFirestorePaymentDoc,
 } from './accountant';
 import { idbGet, idbSet } from './indexedDbCache';
+import { sanitizeGeneratorList } from './generationLoss';
 import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
@@ -2157,6 +2158,26 @@ function mapSnapshotCollectorProfile(
   };
 }
 
+function sanitizeZoneCycleMap(raw: unknown): Record<string, Record<string, number>> {
+  const out: Record<string, Record<string, number>> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [zKey, cObj] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanZone = zKey.trim().slice(0, 60);
+    if (!cleanZone || !cObj || typeof cObj !== 'object' || Array.isArray(cObj)) continue;
+    const inner: Record<string, number> = {};
+    for (const [cKey, cVal] of Object.entries(cObj as Record<string, unknown>)) {
+      const n = Number(cVal);
+      if (['1-15', '16-30', '1-30'].includes(cKey) && Number.isFinite(n) && n >= 0) {
+        inner[cKey] = n;
+      }
+    }
+    if (Object.keys(inner).length > 0) {
+      out[cleanZone] = inner;
+    }
+  }
+  return out;
+}
+
 function mapSnapshotTariffSettings(x: Record<string, unknown>): StationTariffSettings {
   const zoneGen: Record<string, number> = {};
   if (x.zoneGeneratorKwh && typeof x.zoneGeneratorKwh === 'object' && !Array.isArray(x.zoneGeneratorKwh)) {
@@ -2165,12 +2186,16 @@ function mapSnapshotTariffSettings(x: Record<string, unknown>): StationTariffSet
       if (Number.isFinite(n) && n >= 0) zoneGen[k] = n;
     }
   }
+  const zoneCycleGen = sanitizeZoneCycleMap(x.zoneCycleGeneratorKwh);
+  const generators = sanitizeGeneratorList(x.generators);
   return {
     pricePerKwh: Math.max(0, Number(x.pricePerKwh ?? 0)),
     minCharge: Math.max(0, Number(x.minCharge ?? 0)),
     stationName: String(x.stationName ?? ''),
     mainGeneratorKwh: Math.max(0, Number(x.mainGeneratorKwh ?? 0)),
     ...(Object.keys(zoneGen).length > 0 ? { zoneGeneratorKwh: zoneGen } : {}),
+    ...(Object.keys(zoneCycleGen).length > 0 ? { zoneCycleGeneratorKwh: zoneCycleGen } : {}),
+    ...(generators.length > 0 ? { generators } : {}),
     updatedAt: timestampToIso(x.updatedAt),
     updatedBy: String(x.updatedBy ?? 'manager'),
     version: Math.max(1, Number(x.version ?? 1)),
@@ -2196,7 +2221,10 @@ export async function saveStationTariffSettingsToFirestore(params: {
         }
       }
     }
-    const payload: Record<string, unknown> = {
+    const cleanZoneCycleGen = sanitizeZoneCycleMap(params.station.zoneCycleGeneratorKwh);
+    const cleanGenerators = sanitizeGeneratorList(params.station.generators).slice(0, 50);
+
+    const legacyPayload: Record<string, unknown> = {
       pricePerKwh: Math.max(0, Number(params.station.kwhPriceYer) || 0),
       minCharge: Math.max(0, Number(params.station.minimumFeeYer) || 0),
       stationName: (params.station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
@@ -2206,22 +2234,35 @@ export async function saveStationTariffSettingsToFirestore(params: {
       version: Math.max(1, Number(params.station.tariffVersion ?? 1)),
     };
     if (Object.keys(cleanZoneGen).length > 0) {
-      payload.zoneGeneratorKwh = cleanZoneGen;
+      legacyPayload.zoneGeneratorKwh = cleanZoneGen;
     }
     if (params.managerCode) {
-      payload.managerCode = normalizeCodeForHash(params.managerCode);
+      legacyPayload.managerCode = normalizeCodeForHash(params.managerCode);
     }
-    await setDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff'), payload, {
-      merge: true,
-    });
+
+    const payload: Record<string, unknown> = {
+      ...legacyPayload,
+      ...(Object.keys(cleanZoneCycleGen).length > 0
+        ? { zoneCycleGeneratorKwh: cleanZoneCycleGen }
+        : {}),
+      ...(cleanGenerators.length > 0 ? { generators: cleanGenerators } : {}),
+    };
+
+    const tariffRef = doc(db, 'stations', safeStationId, 'settings', 'tariff');
+    try {
+      await setDoc(tariffRef, payload, { merge: true });
+    } catch {
+      await setDoc(tariffRef, legacyPayload, { merge: true });
+    }
+
     const stationRef = doc(db, 'stations', safeStationId);
     const stationSnap = await getDoc(stationRef).catch(() => null);
     if (stationSnap && stationSnap.exists()) {
-      const stationPatch: Record<string, unknown> = {
-        stationName: payload.stationName,
-        kwhPriceYer: payload.pricePerKwh,
-        minimumFeeYer: payload.minCharge,
-        mainGeneratorKwh: payload.mainGeneratorKwh,
+      const legacyStationPatch: Record<string, unknown> = {
+        stationName: legacyPayload.stationName,
+        kwhPriceYer: legacyPayload.pricePerKwh,
+        minimumFeeYer: legacyPayload.minCharge,
+        mainGeneratorKwh: legacyPayload.mainGeneratorKwh,
         ...(Object.keys(cleanZoneGen).length > 0 ? { zoneGeneratorKwh: cleanZoneGen } : {}),
         ...(typeof params.station.aiPhotoVerificationEnabled === 'boolean'
           ? { aiPhotoVerificationEnabled: params.station.aiPhotoVerificationEnabled }
@@ -2229,16 +2270,25 @@ export async function saveStationTariffSettingsToFirestore(params: {
         ...(params.managerCode ? { managerCode: normalizeCodeForHash(params.managerCode) } : {}),
         updatedAt: serverTimestamp(),
       };
-      await updateDoc(stationRef, stationPatch).catch(() => {});
+      const extendedStationPatch: Record<string, unknown> = {
+        ...legacyStationPatch,
+        ...(Object.keys(cleanZoneCycleGen).length > 0
+          ? { zoneCycleGeneratorKwh: cleanZoneCycleGen }
+          : {}),
+        ...(cleanGenerators.length > 0 ? { generators: cleanGenerators } : {}),
+      };
+      await updateDoc(stationRef, extendedStationPatch).catch(() =>
+        updateDoc(stationRef, legacyStationPatch).catch(() => {}),
+      );
     } else {
       const licCode = normalizeCodeForHash(
         params.station.licenseCode || params.managerCode || 'STN-0000',
       );
-      await setDoc(stationRef, {
-        stationName: payload.stationName,
-        kwhPriceYer: payload.pricePerKwh,
-        minimumFeeYer: payload.minCharge,
-        mainGeneratorKwh: payload.mainGeneratorKwh,
+      const legacyDoc: Record<string, unknown> = {
+        stationName: legacyPayload.stationName,
+        kwhPriceYer: legacyPayload.pricePerKwh,
+        minimumFeeYer: legacyPayload.minCharge,
+        mainGeneratorKwh: legacyPayload.mainGeneratorKwh,
         ...(Object.keys(cleanZoneGen).length > 0 ? { zoneGeneratorKwh: cleanZoneGen } : {}),
         licenseCode: licCode.length >= 4 ? licCode : 'STN-0000',
         licenseStatus: params.station.licenseStatus === 'suspended' ? 'suspended' : 'active',
@@ -2250,7 +2300,17 @@ export async function saveStationTariffSettingsToFirestore(params: {
           : {}),
         ...(params.managerCode ? { managerCode: normalizeCodeForHash(params.managerCode) } : {}),
         updatedAt: serverTimestamp(),
-      }).catch(() => {});
+      };
+      const extendedDoc: Record<string, unknown> = {
+        ...legacyDoc,
+        ...(Object.keys(cleanZoneCycleGen).length > 0
+          ? { zoneCycleGeneratorKwh: cleanZoneCycleGen }
+          : {}),
+        ...(cleanGenerators.length > 0 ? { generators: cleanGenerators } : {}),
+      };
+      await setDoc(stationRef, extendedDoc).catch(() =>
+        setDoc(stationRef, legacyDoc).catch(() => {}),
+      );
     }
     return true;
   } catch {
@@ -2624,6 +2684,14 @@ export function mapSnapshotStationDoc(
     ...(x.zoneGeneratorKwh && typeof x.zoneGeneratorKwh === 'object'
       ? { zoneGeneratorKwh: x.zoneGeneratorKwh as Record<string, number> }
       : {}),
+    ...(() => {
+      const zc = sanitizeZoneCycleMap(x.zoneCycleGeneratorKwh);
+      return Object.keys(zc).length > 0 ? { zoneCycleGeneratorKwh: zc } : {};
+    })(),
+    ...(() => {
+      const gens = sanitizeGeneratorList(x.generators);
+      return gens.length > 0 ? { generators: gens } : {};
+    })(),
     licenseCode: String(x.licenseCode ?? ''),
     licenseStatus: x.licenseStatus === 'suspended' ? 'suspended' : 'active',
     maxCollectors: Number(x.maxCollectors ?? 25),

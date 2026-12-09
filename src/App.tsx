@@ -693,6 +693,8 @@ function StationWorkspace() {
             isOnline={isOnline}
             managerName={accessRecord.name}
             managerCode={accessRecord.code}
+            onOpenGuide={() => setGuideOpen(true)}
+            onLogout={() => void handleLogout()}
           />
         ) : activeTab === 'collector' &&
           accessRecord?.role === 'collector' &&

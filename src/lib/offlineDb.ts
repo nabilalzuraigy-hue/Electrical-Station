@@ -1102,6 +1102,16 @@ export function applyTariffSettingsToState(
         : state.station.zoneGeneratorKwh
           ? { zoneGeneratorKwh: state.station.zoneGeneratorKwh }
           : {}),
+      ...(tariff.zoneCycleGeneratorKwh
+        ? { zoneCycleGeneratorKwh: tariff.zoneCycleGeneratorKwh }
+        : state.station.zoneCycleGeneratorKwh
+          ? { zoneCycleGeneratorKwh: state.station.zoneCycleGeneratorKwh }
+          : {}),
+      ...(tariff.generators
+        ? { generators: tariff.generators }
+        : state.station.generators
+          ? { generators: state.station.generators }
+          : {}),
       updatedAt: tariff.updatedAt || state.station.updatedAt,
       tariffVersion: incomingVer,
       tariffUpdatedBy: tariff.updatedBy,
@@ -1132,6 +1142,12 @@ function mergeStationConfigSafely(
           ...(currentStation.zoneGeneratorKwh
             ? { zoneGeneratorKwh: currentStation.zoneGeneratorKwh }
             : {}),
+          ...(currentStation.zoneCycleGeneratorKwh
+            ? { zoneCycleGeneratorKwh: currentStation.zoneCycleGeneratorKwh }
+            : {}),
+          ...(currentStation.generators
+            ? { generators: currentStation.generators }
+            : {}),
           ...(typeof currentStation.tariffVersion === 'number'
             ? { tariffVersion: currentStation.tariffVersion }
             : {}),
@@ -1144,6 +1160,16 @@ function mergeStationConfigSafely(
           updatedAt: currentStation.updatedAt,
         }
       : {
+          ...(incomingStation.zoneCycleGeneratorKwh
+            ? { zoneCycleGeneratorKwh: incomingStation.zoneCycleGeneratorKwh }
+            : currentStation.zoneCycleGeneratorKwh
+              ? { zoneCycleGeneratorKwh: currentStation.zoneCycleGeneratorKwh }
+              : {}),
+          ...(incomingStation.generators
+            ? { generators: incomingStation.generators }
+            : currentStation.generators
+              ? { generators: currentStation.generators }
+              : {}),
           aiPhotoVerificationEnabled:
             typeof incomingStation.aiPhotoVerificationEnabled === 'boolean'
               ? incomingStation.aiPhotoVerificationEnabled
@@ -2390,6 +2416,12 @@ export async function saveStationTariffInCloud(
               : {}),
             ...(station.zoneGeneratorKwh
               ? { zoneGeneratorKwh: station.zoneGeneratorKwh }
+              : {}),
+            ...(station.zoneCycleGeneratorKwh
+              ? { zoneCycleGeneratorKwh: station.zoneCycleGeneratorKwh }
+              : {}),
+            ...(station.generators
+              ? { generators: station.generators }
               : {}),
           }),
         },
