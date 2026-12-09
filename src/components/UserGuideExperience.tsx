@@ -10,7 +10,6 @@ import {
   Fuel,
   Gauge,
   KeyRound,
-  MessageSquare,
   Pause,
   Play,
   RotateCcw,
@@ -83,21 +82,21 @@ const GUIDE_SCENES: GuideScene[] = [
     keyRules: [
       'أرقام المشتركين ثابتة 1–8999 بدون إعادة ترقيم',
       'كل محصّل مقصور على مشتركيه المعيّنين فقط',
-      'فحص النظام في الوضع التجريبي 9001–9020 قبل التشغيل الرسمي',
+      'اعتماد التعرفة وحصص المولد والبدء المباشر بالبيانات الرسمية',
     ],
   },
   {
     id: 2,
     roleLabel: 'المحصّل الميداني',
-    title: 'قراءة العداد بالذكاء الاصطناعي (أوفلاين + سحابي)',
-    subtitle: 'استخراج رقم kWh فقط مع مقارنة العين البشرية',
+    title: 'تصوير العداد واعتماد القراءة الصحيحة',
+    subtitle: 'استخراج رقم الاستهلاك kWh مع مقارنة العين البشرية',
     narration:
-      'في الميدان يعمل المحصّل أوفلاين: الفلاش يشتغل تلقائياً، وتتحسن الصورة ويُقرأ العداد 3 مرات عبر Google ML لاستخراج رقم kWh فقط مع تجاهل kW والفولت والأمبير وما بعد الفاصلة، ولا يُحفظ شيء قبل ضغطة [اعتماد] أو [تعديل يدوي].',
+      'في الميدان يعمل المحصّل أوفلاين: الفلاش يشتغل تلقائياً لتصوير شاشة العداد بوضوح وأخذ رقم الاستهلاك الصحيح (kWh) فقط مع تجاهل الفولت والأمبير وما بعد الفاصلة، ولا يُحفظ شيء إلا بعد مراجعة الصورة وضغطة [اعتماد] أو [تعديل يدوي].',
     durationMs: 7000,
     keyRules: [
-      'تنبيه أحمر إلزامي إذا الثقة أقل من 85%',
+      'مراجعة صورة العداد بالعين البشرية قبل اعتماد القراءة',
       'عند التعديل اليدوي أو عدم وضوح الصورة يُرفع تنبيه فوري للمدير',
-      'مطابقة صامتة في الخلفية عبر Gemini عند عودة الإنترنت',
+      'التحقق من مطابقة صورة العداد مع الرقم المدخل عند توفر الإنترنت',
     ],
   },
   {
@@ -106,7 +105,7 @@ const GUIDE_SCENES: GuideScene[] = [
     title: 'الفاتورة الثابتة، سند القبض، وفصل المتأخرات',
     subtitle: 'القبض يخفض المتأخرات ولا يغيّر قيمة الفاتورة',
     narration:
-      'تُحسب الفاتورة فوراً حسب التعرفة والحد الأدنى، وعند استلام دفعة جزئية أو كلية يُصدر سند قبض برقم تسلسلي مع فصل تحصيل الدورة الحالية عن المتأخرات القديمة، وإرسال إشعار واتساب أو SMS، ثم المزامنة بدفعات 20 سجل.',
+      'تُحسب الفاتورة فوراً حسب التعرفة والحد الأدنى، وعند استلام دفعة جزئية أو كلية يُصدر سند قبض برقم تسلسلي مع فصل تحصيل الدورة الحالية عن المتأخرات القديمة، وإرسال إشعار SMS بالرصيد والمتبقي، ثم المزامنة التلقائية.',
     durationMs: 6500,
     keyRules: [
       'الفاتورة ثابتة لا تتغير بعد السداد',
@@ -207,7 +206,7 @@ const ROLE_DUTIES: Record<
     name: 'المحصّل الميداني',
     codePrefix: 'COL-...',
     summary:
-      'مسؤول الميدان عن قراءة عدادات مشتركيه بدقة عبر الكاميرا وOCR، وإصدار الفواتير وسندات القبض أوفلاين وأونلاين.',
+      'مسؤول الميدان عن تصوير عدادات مشتركيه واعتماد القراءة بدقة، وإصدار الفواتير وسندات القبض أوفلاين وأونلاين.',
     duties: [
       {
         id: 'col-1',
@@ -232,24 +231,24 @@ const ROLE_DUTIES: Record<
       },
       {
         id: 'col-4',
-        category: 'قراءة العدادات OCR',
-        title: 'التصوير وتحسين الصورة أوفلاين (أقل من 150 KB)',
+        category: 'قراءة العدادات',
+        title: 'التصوير الواضح وإعداد الصورة أوفلاين',
         detail:
-          'تشغيل الفلاش تلقائياً في الإضاءة الضعيفة، وتحسين الصورة (رفع التباين، إزالة الظل والغبار، وتكبير الأرقام) وضغطها محلياً لحفظ الذاكرة وسرعة المزامنة.',
+          'تشغيل الفلاش تلقائياً في الإضاءة الضعيفة، والتقاط صورة واضحة لشاشة العداد وتكبير الأرقام لمراجعتها بسرعة وحفظها محلياً دون إنترنت.',
       },
       {
         id: 'col-5',
-        category: 'قراءة العدادات OCR',
-        title: 'استخراج رقم kWh الصحيح وتجاهل البيانات المشتتة',
+        category: 'قراءة العدادات',
+        title: 'تسجيل رقم kWh الصحيح وتجاهل البيانات المشتتة',
         detail:
-          'القراءة 3 مرات أوفلاين عبر Google ML واعتماد المتطابق مرتين لرقم kWh فقط لجميع أنواع العدادات الخمسة، مع تجاهل kW اللحظية، V/A، التاريخ، الكسور العشرية، الأرقام الحمراء، الأصفار اليسرى، والرقم التسلسلي.',
+          'قراءة رقم الاستهلاك الصحيح (kWh) فقط لجميع أنواع العدادات الخمسة، مع تجاهل القدرة اللحظية kW، الفولت والأمبير V/A، التاريخ، الكسور العشرية، الأرقام الحمراء، الأصفار اليسرى، والرقم التسلسلي.',
       },
       {
         id: 'col-6',
         category: 'الاعتماد والمطابقة',
-        title: 'مبدأ الاعتماد بالعين البشرية والثقة ≥ 85%',
+        title: 'مبدأ الاعتماد والمراجعة بالعين البشرية',
         detail:
-          'مقارنة الصورة الأصلية للعداد بالرقم المقترح قبل الحفظ؛ إذا كانت الثقة أقل من 85% يظهر تنبيه أحمر «راجع بعينك قبل الاعتماد»، وإذا كانت الصورة غير واضحة يجب اختيار «أعد التصوير» دون تخمين.',
+          'مقارنة الصورة الأصلية للعداد بالرقم المدخل قبل الحفظ؛ وإذا كانت الصورة غير واضحة أو مشوشة يجب اختيار «أعد التصوير» دون تخمين.',
       },
       {
         id: 'col-7',
@@ -260,10 +259,10 @@ const ROLE_DUTIES: Record<
       },
       {
         id: 'col-8',
-        category: 'المطابقة السحابية',
-        title: 'التزامن الصامت ومطابقة Gemini عند توفر الإنترنت',
+        category: 'المزامنة والمطابقة',
+        title: 'المزامنة التلقائية ومراجعة تطابق الصور',
         detail:
-          'إرسال القراءات بدفعات (20 سجل/دفعة) في الخلفية فور عودة الشبكة مع التبديل التلقائي بين نماذج Gemini المجانية عند انتهاء الحصة، وإشعار المدير تلقائياً عند وجود عدم تطابق بين الرقم المعتمد وصورة العداد.',
+          'رفع القراءات والسندات تلقائياً فور عودة الشبكة، مع مراجعة تطابق صورة العداد وإشعار مدير المحطة تلقائياً عند وجود اختلاف بين الرقم المعتمد وصورة العداد.',
       },
       {
         id: 'col-9',
@@ -275,9 +274,9 @@ const ROLE_DUTIES: Record<
       {
         id: 'col-10',
         category: 'الإرسال والتقارير',
-        title: 'مشاركة الفاتورة، تتبع GPS، وتصدير Excel',
+        title: 'مشاركة الفاتورة وتصدير Excel',
         detail:
-          'إرسال نص الفاتورة أو سند القبض أو التذكير بالمتأخرات عبر واتساب أو SMS، وتحديث موقع GPS الميداني، وتصدير سجل قراءات المحصّل إلى Excel.',
+          'إرسال نص الفاتورة أو سند القبض أو التذكير بالمتأخرات عبر رسائل SMS، وتصدير سجل قراءات المحصّل إلى Excel.',
       },
     ],
   },
@@ -338,10 +337,10 @@ const ROLE_DUTIES: Record<
       },
       {
         id: 'acc-8',
-        category: 'التقارير والوضع التجريبي',
-        title: 'تصدير كشوف Excel وطباعة الجرد والتجربة المسبقة',
+        category: 'التقارير والكشوفات',
+        title: 'تصدير كشوف Excel وطباعة الجرد اليومي',
         detail:
-          'تصدير وطباعة كشف التحصيل اليومي الموحّد Excel وكشف حساب المشترك Excel، وإمكانية مراجعة الوضع التجريبي (9001–9020) قبل تفعيل الوضع الرسمي.',
+          'تصدير وطباعة كشف التحصيل اليومي الموحّد Excel وكشف حساب المشترك Excel للمراجعة والتدقيق المالي.',
       },
     ],
   },
@@ -354,9 +353,9 @@ const ROLE_DUTIES: Record<
       {
         id: 'mgr-1',
         category: 'التأسيس والإطلاق',
-        title: 'استيراد كشف التأسيس Excel والوضع التجريبي ثم الرسمي',
+        title: 'استيراد كشف التأسيس Excel والبدء الرسمي',
         detail:
-          'تحميل قالب Excel التأسيسي، رفع المشتركين (1–8999) مع تحديد نوع المشترك (شهري / نصف شهري) والدورة (1-30 / 1-15 / 16-30)، إجراء التجارب في وضع الاختبار (9001–9020)، ثم تصفير التجربة وإعلان البدء الرسمي.',
+          'تحميل قالب Excel التأسيسي، رفع المشتركين (1–8999) مع تحديد نوع المشترك (شهري / نصف شهري) والدورة (1-30 / 1-15 / 16-30)، وتفعيل التشغيل الرسمي للمحطة مباشرة.',
       },
       {
         id: 'mgr-2',
@@ -377,7 +376,7 @@ const ROLE_DUTIES: Record<
         category: 'التعرفة والمولد',
         title: 'تحديد سعر الكيلووات والحد الأدنى وحصص المولد للدورات',
         detail:
-          'تحديث تعرفة الكيلووات والحد الأدنى وقراءة المولد الرئيسي، وإدخال حصة المولد لكل حارة ولكل دورة (1-15 / 16-30 / 1-30) بشكل مستقل دون مسح الدورات القديمة، وتفعيل المطابقة الذكية بالصور.',
+          'تحديث تعرفة الكيلووات والحد الأدنى وقراءة المولد الرئيسي، وإدخال حصة المولد لكل حارة ولكل دورة (1-15 / 16-30 / 1-30) بشكل مستقل دون مسح الدورات القديمة، وتفعيل مطابقة صور العدادات.',
       },
       {
         id: 'mgr-5',
@@ -395,10 +394,10 @@ const ROLE_DUTIES: Record<
       },
       {
         id: 'mgr-7',
-        category: 'المتابعة المالية وGPS',
-        title: 'مراقبة الكروت السبعة للتحصيل وخريطة GPS للمحصّلين',
+        category: 'المتابعة المالية',
+        title: 'مراقبة الكروت السبعة للتحصيل وسندات القبض',
         detail:
-          'متابعة مواقع المحصّلين على الخريطة ومراقبة الكروت السبعة للتحصيل وفصل تحصيل الدورة الحالية عن المتأخرات القديمة وسندات القبض المزامنة بدون تكرار.',
+          'مراقبة الكروت السبعة للتحصيل لحظياً وفصل تحصيل الدورة الحالية عن المتأخرات القديمة ومتابعة سندات القبض المزامنة بدون تكرار.',
       },
       {
         id: 'mgr-8',
@@ -492,8 +491,6 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
   >(null);
 
   const simMeter = SIM_METERS[simMeterIdx];
-  const simConfidence =
-    simConfidenceMode === 'high' ? 0.97 : simConfidenceMode === 'low' ? 0.78 : 0.42;
 
   const simEffectiveCurrentReading = useMemo(() => {
     if (simConfidenceMode === 'blur') return simMeter.prevReading;
@@ -511,7 +508,6 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
   }, [simConfidenceMode, simReadingCase, simEffectiveCurrentReading, simMeter.prevReading]);
 
   const simFixedBillYer = Math.round(simConsumptionKwh * simKwhPrice);
-  const simTotalBeforePayYer = simFixedBillYer + simOldDebt;
   const simPaidNum = Math.max(0, Number(simCollectorPayment) || 0);
   // Old arrears paid first (FIFO), then current cycle bill; invoice itself NEVER changes
   const simPaidToOldYer = Math.min(simOldDebt, simPaidNum);
@@ -595,7 +591,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
       id: `RC-${104 + simAccReceipts.length}`,
       slotIndex: simNewSlot,
       collectorLabel: simSlotLabels[simNewSlot].replace(/^\d+\.\s*تحصيل\s*/, ''),
-      subscriberName: `#${305 + simAccReceipts.length} مشترك تجريبي`,
+      subscriberName: `#${305 + simAccReceipts.length} مشترك جديد`,
       method: simNewSlot === 5 ? simNewMethod : 'cash',
       amountYer: amt,
       cycleShareYer: cyclePart,
@@ -946,15 +942,15 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                           </div>
                           <div className="mt-2.5 flex items-center justify-between text-[11px]">
                             <span className="text-emerald-300 font-bold">
-                              Google ML · 3 محاولات أوفلاين
+                              تصوير واضح · مقارنة بالعين
                             </span>
-                            <span className="font-mono-nums text-white font-bold">ثقة 97%</span>
+                            <span className="font-mono-nums text-white font-bold">قراءة واضحة</span>
                           </div>
                         </div>
 
                         <div className="rounded-2xl bg-white/10 border border-white/15 p-4 space-y-2.5">
                           <div className="text-xs text-emerald-200 font-bold">
-                            مخرجات الاقتراح الذكي
+                            القراءة المعتمدة (kWh)
                           </div>
                           <div className="text-3xl font-extrabold font-mono-nums text-white">
                             14592 <span className="text-sm font-bold text-emerald-300">kWh</span>
@@ -1304,12 +1300,12 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
 
                     <div className="space-y-2">
                       <div className="text-xs font-extrabold text-slate-800">
-                        2. وضوح الصورة ومستوى ثقة OCR:
+                        2. وضوح صورة العداد:
                       </div>
                       <div className="grid grid-cols-3 gap-1.5">
                         {[
-                          { id: 'high', label: 'واضحة (97%)' },
-                          { id: 'low', label: 'مشوشة (78%)' },
+                          { id: 'high', label: 'واضحة ومقروءة' },
+                          { id: 'low', label: 'تحتاج مراجعة بالعين' },
                           { id: 'blur', label: 'طافية / مائلة' },
                         ].map((opt) => (
                           <button
@@ -1393,10 +1389,16 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
                           <Camera className="w-4 h-4 text-teal-700" />
-                          <span>معاينة العداد للمقارنة بالعين ({simMeter.label})</span>
+                          <span>شاشة العداد للمقارنة بالعين ({simMeter.label})</span>
                         </span>
                         <span className="text-xs font-mono-nums font-bold text-slate-600">
-                          الثقة: {(simConfidence * 100).toFixed(0)}% · السعر: {simKwhPrice} ر.ي/ك.و.س
+                          الحالة:{' '}
+                          {simConfidenceMode === 'high'
+                            ? 'صورة واضحة'
+                            : simConfidenceMode === 'low'
+                              ? 'تحتاج مراجعة'
+                              : 'غير واضحة'}{' '}
+                          · السعر: {simKwhPrice} ر.ي/ك.و.س
                         </span>
                       </div>
 
@@ -1433,10 +1435,10 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                             </div>
                           ) : (
                             <>
-                              {simConfidence < 0.85 && (
+                              {simConfidenceMode === 'low' && (
                                 <div className="flex items-center gap-1.5 text-xs font-extrabold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
                                   <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
-                                  <span>راجع بعينك قبل الاعتماد (ثقة أقل من 85%)</span>
+                                  <span>راجع الصورة بعينك قبل الاعتماد</span>
                                 </div>
                               )}
                               <div className="grid grid-cols-2 gap-2 text-xs">
@@ -1538,18 +1540,6 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                         <div className="text-[10px] text-slate-500 mt-0.5">
                           يُرحّل للمشترك
                         </div>
-                      </div>
-                    </div>
-
-                    <div className="rounded-xl bg-slate-900 text-slate-100 p-3.5 text-xs leading-relaxed flex items-start gap-2.5">
-                      <MessageSquare className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="font-bold text-emerald-300">معاينة رسالة واتساب / SMS: </span>
-                        فاتورة الكهرباء: الاستهلاك {simConsumptionKwh} ك.و.س · قيمة الفاتورة{' '}
-                        {simFixedBillYer.toLocaleString()} ر.ي · إجمالي المستحق قبل السداد{' '}
-                        {simTotalBeforePayYer.toLocaleString()} ر.ي · المدفوع{' '}
-                        {simPaidNum.toLocaleString()} ر.ي · المتبقي{' '}
-                        {(simRemainingOldYer + simRemainingCurrentYer).toLocaleString()} ر.ي.
                       </div>
                     </div>
                   </div>
