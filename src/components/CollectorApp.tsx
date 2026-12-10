@@ -50,6 +50,7 @@ import {
   formatKwh,
   formatYer,
   getSmsInvoiceUrl,
+  sendDirectStationSms,
 } from '../lib/formatters';
 import {
   fetchStationAccountingInitial,
@@ -2904,16 +2905,16 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                           </p>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <a
-                              href={getSmsInvoiceUrl(
-                                selectedSubscriber.phone,
-                                smsMessageText,
-                              )}
-                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2"
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void sendDirectStationSms(selectedSubscriber.phone, smsMessageText);
+                              }}
+                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
                             >
                               <MessageSquare className="w-4 h-4" />
-                              إرسال رسالة SMS
-                            </a>
+                              إرسال رسالة SMS مباشرة
+                            </button>
                             <button
                               type="button"
                               onClick={copyInvoice}

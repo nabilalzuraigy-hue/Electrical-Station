@@ -72,6 +72,43 @@ export function getSmsInvoiceUrl(phone: string, message: string): string {
   return `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
 }
 
+export async function sendDirectStationSms(phone: string, message: string): Promise<{ success: boolean; method: string }> {
+  const digits = (phone || '').replace(/[^0-9]/g, '');
+  const cleanPhone = digits.startsWith('967') && digits.length > 9 ? digits.slice(3) : digits;
+
+  // 1. Check if running inside Android WebView with JavaScript Bridge (SEND_SMS permission granted)
+  if (typeof window !== 'undefined' && (window as any).AndroidSmsBridge && typeof (window as any).AndroidSmsBridge.sendSms === 'function') {
+    try {
+      await (window as any).AndroidSmsBridge.sendSms(cleanPhone, message);
+      return { success: true, method: 'android_native_sms' };
+    } catch {
+      // fallback
+    }
+  }
+
+  // 2. Check if local Web SMS Gateway (Android HTTP SMS Gateway running on localhost:8080 or custom port)
+  const gatewayUrl = localStorage.getItem('station_sms_gateway_url') || 'http://localhost:8080/sms';
+  try {
+    const res = await fetch(gatewayUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: cleanPhone, message }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) {
+      return { success: true, method: 'local_sms_gateway' };
+    }
+  } catch {
+    // gateway not reachable
+  }
+
+  // 3. Fallback to direct tel/sms intent or sms: URI
+  if (typeof window !== 'undefined') {
+    window.location.href = `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
+  }
+  return { success: true, method: 'sms_intent_fallback' };
+}
+
 export async function compressImageUnder150Kb(
   source: File | Blob | string,
 ): Promise<{ dataUrl: string; sizeKb: number }> {
