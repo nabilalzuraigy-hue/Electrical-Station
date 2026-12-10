@@ -117,7 +117,10 @@ export async function sendDirectStationSms(
       try {
         const res = bridgeSend.call(win.AndroidSmsBridge ?? win.Android, cleanPhone, message);
         if (res && typeof (res as Promise<unknown>).then === 'function') {
-          await res;
+          await Promise.race([
+            res as Promise<unknown>,
+            new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          ]);
         }
         return { success: true, method: 'android_native_sms' };
       } catch {
@@ -130,7 +133,7 @@ export async function sendDirectStationSms(
   const gatewayUrl = getConfiguredSmsGatewayUrl();
   if (gatewayUrl) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 1600) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 900) : null;
     try {
       const res = await fetch(gatewayUrl, {
         method: 'POST',
@@ -148,12 +151,23 @@ export async function sendDirectStationSms(
     }
   }
 
-  // 3. Fallback to system SMS URI without blocking React state
-  if (typeof window !== 'undefined') {
+  // 3. Fallback to system SMS URI via synthetic anchor click (never navigates/freezes SPA window)
+  if (typeof document !== 'undefined') {
     try {
-      window.location.assign(`sms:${cleanPhone}?body=${encodeURIComponent(message)}`);
+      const link = document.createElement('a');
+      link.href = `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      setTimeout(() => {
+        try {
+          link.remove();
+        } catch {
+          // ignore cleanup failure
+        }
+      }, 0);
     } catch {
-      // ignore navigation fallback error
+      // ignore fallback error
     }
   }
   return { success: true, method: 'sms_intent_fallback' };

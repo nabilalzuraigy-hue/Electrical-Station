@@ -2940,6 +2940,37 @@ export function subscribeRoleRealtimeSync(
 
   const safeStationId = sanitizeVaultDocId(params.stationId);
 
+  let pendingActivity: Parameters<NonNullable<RealtimeSyncSubscriptionParams['onActivityUpdate']>>[0] = {};
+  let activityFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const enqueueActivityUpdate = (
+    partial: Parameters<NonNullable<RealtimeSyncSubscriptionParams['onActivityUpdate']>>[0],
+  ) => {
+    if (closed) return;
+    pendingActivity = {
+      ...pendingActivity,
+      ...partial,
+    };
+    if (activityFlushTimer) clearTimeout(activityFlushTimer);
+    activityFlushTimer = setTimeout(() => {
+      activityFlushTimer = null;
+      if (closed) return;
+      const payload = pendingActivity;
+      pendingActivity = {};
+      runGuarded(() => {
+        params.onActivityUpdate?.(payload);
+      });
+    }, 180);
+  };
+
+  unsubscribers.push(() => {
+    if (activityFlushTimer) {
+      clearTimeout(activityFlushTimer);
+      activityFlushTimer = null;
+    }
+    pendingActivity = {};
+  });
+
   // 1. Live Tariff settings listener (Manager -> Collector & Manager)
   unsubscribers.push(
     onSnapshot(
@@ -2965,9 +2996,7 @@ export function subscribeRoleRealtimeSync(
           readings.push(mapSnapshotReading(d.id, d.data() as Record<string, unknown>)),
         );
         readings.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-        runGuarded(() => {
-          params.onActivityUpdate?.({ readings });
-        });
+        enqueueActivityUpdate({ readings });
       },
       () => {},
     ),
@@ -2983,9 +3012,7 @@ export function subscribeRoleRealtimeSync(
           receipts.push(mapSnapshotReceipt(d.id, d.data() as Record<string, unknown>)),
         );
         receipts.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-        runGuarded(() => {
-          params.onActivityUpdate?.({ receipts });
-        });
+        enqueueActivityUpdate({ receipts });
       },
       () => {},
     ),
@@ -3003,9 +3030,7 @@ export function subscribeRoleRealtimeSync(
           ),
         );
         alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        runGuarded(() => {
-          params.onActivityUpdate?.({ alerts });
-        });
+        enqueueActivityUpdate({ alerts });
       },
       () => {},
     ),
@@ -3023,9 +3048,7 @@ export function subscribeRoleRealtimeSync(
           ),
         );
         collectorLocations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-        runGuarded(() => {
-          params.onActivityUpdate?.({ collectorLocations });
-        });
+        enqueueActivityUpdate({ collectorLocations });
       },
       () => {},
     ),
@@ -3044,9 +3067,7 @@ export function subscribeRoleRealtimeSync(
             ),
           );
           if (collectors.length > 0) {
-            runGuarded(() => {
-              params.onActivityUpdate?.({ collectors });
-            });
+            enqueueActivityUpdate({ collectors });
           }
         },
         () => {},
@@ -3064,9 +3085,7 @@ export function subscribeRoleRealtimeSync(
           safeStationId,
           snap.data() as Record<string, unknown>,
         );
-        runGuarded(() => {
-          params.onActivityUpdate?.({ station });
-        });
+        enqueueActivityUpdate({ station });
       },
       () => {},
     ),
@@ -3083,9 +3102,7 @@ export function subscribeRoleRealtimeSync(
             subscribers.push(mapped);
           }
         });
-        runGuarded(() => {
-          params.onActivityUpdate?.({ subscribers });
-        });
+        enqueueActivityUpdate({ subscribers });
       },
       () => {},
     ),
@@ -3108,9 +3125,7 @@ export function subscribeRoleRealtimeSync(
           }
         });
         payments.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-        runGuarded(() => {
-          params.onActivityUpdate?.({ payments });
-        });
+        enqueueActivityUpdate({ payments });
       },
       () => {},
     ),
@@ -3132,9 +3147,7 @@ export function subscribeRoleRealtimeSync(
           }
         });
         ledger.sort((a, b) => String(b.date || b.createdAt).localeCompare(String(a.date || a.createdAt)));
-        runGuarded(() => {
-          params.onActivityUpdate?.({ ledger });
-        });
+        enqueueActivityUpdate({ ledger });
       },
       () => {},
     ),

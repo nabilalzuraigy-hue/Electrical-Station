@@ -18,7 +18,32 @@ console.error = (...args: unknown[]) => {
   }
 };
 
-registerSW({ immediate: true });
+const updateSW = registerSW({
+  immediate: true,
+  onNeedRefresh() {
+    void updateSW(true);
+  },
+  onRegisteredSW(_swUrl, registration) {
+    if (registration && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      void registration.update().catch(() => {});
+    }
+  },
+});
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  let refreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshing) return;
+    try {
+      if (window.sessionStorage.getItem('sw_reloaded_once') === '1') return;
+      window.sessionStorage.setItem('sw_reloaded_once', '1');
+    } catch {
+      // ignore sessionStorage restrictions
+    }
+    refreshing = true;
+    window.location.reload();
+  });
+}
 
 createRoot(document.getElementById('root')!).render(<App />);
 

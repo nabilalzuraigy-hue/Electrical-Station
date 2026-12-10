@@ -627,104 +627,277 @@ async function writeManagerStationLifecycleFlags(params: {
   managerCode?: string;
   flags: ManagerStationLifecycleFlags;
   throwOnError: boolean;
-}): Promise<void> {
+}): Promise<boolean> {
   const safeStationId = getSafeDocId(params.station.stationId);
-  const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
+  const mgrCode = params.managerCode
+    ? params.managerCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '')
+    : '';
   const stRef = doc(db, 'stations', safeStationId);
+  const CODE_REGEX = /^[A-Z0-9-]{4,40}$/;
+  const ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+  const ALLOWED_STATION_KEYS = new Set([
+    'stationName',
+    'kwhPriceYer',
+    'minimumFeeYer',
+    'mainGeneratorKwh',
+    'zoneGeneratorKwh',
+    'zoneCycleGeneratorKwh',
+    'generators',
+    'licenseCode',
+    'licenseStatus',
+    'maxCollectors',
+    'maxSubscribers',
+    'ownerUid',
+    'aiPhotoVerificationEnabled',
+    'aiPhotoVerificationSealed',
+    'aiPhotoVerificationSealedAt',
+    'officialModeStarted',
+    'officialModeStartedAt',
+    'foundationalExcelUploaded',
+    'foundationalExcelUploadedAt',
+    'foundationalClearedAt',
+    'testModeCleared',
+    'managerCode',
+    'updatedAt',
+  ]);
 
   try {
     const stSnap = await withTimeout(getDoc(stRef), 4500, null);
-    if (stSnap && stSnap.exists()) {
-      const existingData = (stSnap.data() ?? {}) as Record<string, unknown>;
-      const patch: Record<string, unknown> = {
-        updatedAt: serverTimestamp(),
-      };
-      if (typeof params.flags.officialModeStarted === 'boolean') {
-        patch.officialModeStarted = params.flags.officialModeStarted;
-      }
-      if (typeof params.flags.officialModeStartedAt === 'string') {
-        patch.officialModeStartedAt = params.flags.officialModeStartedAt;
-      }
-      if (typeof params.flags.testModeCleared === 'boolean') {
-        patch.testModeCleared = params.flags.testModeCleared;
-      }
-      if (typeof params.flags.foundationalExcelUploaded === 'boolean') {
-        patch.foundationalExcelUploaded = params.flags.foundationalExcelUploaded;
-      }
-      if (typeof params.flags.foundationalExcelUploadedAt === 'string') {
-        patch.foundationalExcelUploadedAt = params.flags.foundationalExcelUploadedAt;
-      } else if (
-        params.flags.clearFoundationalUploadedAt &&
-        'foundationalExcelUploadedAt' in existingData
-      ) {
-        patch.foundationalExcelUploadedAt = deleteField();
-      }
-      if (typeof params.flags.foundationalClearedAt === 'string') {
-        patch.foundationalClearedAt = params.flags.foundationalClearedAt;
-      } else if (
-        params.flags.clearFoundationalClearedAt &&
-        'foundationalClearedAt' in existingData
-      ) {
-        patch.foundationalClearedAt = deleteField();
-      }
-      if (mgrCode) {
-        patch.managerCode = mgrCode;
-      }
-      await withTimeout(
-        updateDoc(stRef, patch).then(() => true),
-        5000,
-        false,
+    const existingData =
+      stSnap && stSnap.exists()
+        ? ((stSnap.data() ?? {}) as Record<string, unknown>)
+        : null;
+
+    if (existingData) {
+      const existingLic = String(existingData.licenseCode ?? '').trim().toUpperCase();
+      const existingOwner = String(existingData.ownerUid ?? '');
+      const hasOnlyAllowedKeys = Object.keys(existingData).every((k) =>
+        ALLOWED_STATION_KEYS.has(k),
       );
-    } else {
-      const rawLic = (params.station.licenseCode || '').trim().toUpperCase();
-      const validLic =
-        rawLic.length >= 4 ? rawLic : mgrCode.length >= 4 ? mgrCode : 'STN-0000';
-      const ownerUidClean =
-        (params.station.ownerUid || 'developer_admin').replace(/[^a-zA-Z0-9_-]/g, '_') ||
-        'developer_admin';
-      const createDoc: Record<string, unknown> = {
-        stationName: (params.station.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
-        kwhPriceYer: Math.max(0, Number(params.station.kwhPriceYer) || 0),
-        minimumFeeYer: Math.max(0, Number(params.station.minimumFeeYer) || 0),
-        mainGeneratorKwh: Math.max(0, Number(params.station.mainGeneratorKwh) || 0),
-        licenseCode: validLic,
-        licenseStatus: params.station.licenseStatus === 'suspended' ? 'suspended' : 'active',
-        maxCollectors: Math.max(1, Math.min(500, Number(params.station.maxCollectors ?? 25) || 25)),
-        maxSubscribers: Math.max(1, Math.min(100000, Number(params.station.maxSubscribers ?? 10000) || 10000)),
-        ownerUid: ownerUidClean,
-        updatedAt: serverTimestamp(),
-      };
-      if (typeof params.flags.officialModeStarted === 'boolean') {
-        createDoc.officialModeStarted = params.flags.officialModeStarted;
+      const hasAllRequired =
+        typeof existingData.stationName === 'string' &&
+        existingData.stationName.trim().length >= 2 &&
+        typeof existingData.kwhPriceYer === 'number' &&
+        typeof existingData.minimumFeeYer === 'number' &&
+        typeof existingData.mainGeneratorKwh === 'number' &&
+        CODE_REGEX.test(existingLic) &&
+        (existingData.licenseStatus === 'active' || existingData.licenseStatus === 'suspended') &&
+        typeof existingData.maxCollectors === 'number' &&
+        typeof existingData.maxSubscribers === 'number' &&
+        ID_REGEX.test(existingOwner);
+
+      if (hasOnlyAllowedKeys && hasAllRequired) {
+        const patch: Record<string, unknown> = {
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof params.flags.officialModeStarted === 'boolean') {
+          patch.officialModeStarted = params.flags.officialModeStarted;
+        }
+        if (typeof params.flags.officialModeStartedAt === 'string') {
+          patch.officialModeStartedAt = params.flags.officialModeStartedAt;
+        }
+        if (typeof params.flags.testModeCleared === 'boolean') {
+          patch.testModeCleared = params.flags.testModeCleared;
+        }
+        if (typeof params.flags.foundationalExcelUploaded === 'boolean') {
+          patch.foundationalExcelUploaded = params.flags.foundationalExcelUploaded;
+        }
+        if (typeof params.flags.foundationalExcelUploadedAt === 'string') {
+          patch.foundationalExcelUploadedAt = params.flags.foundationalExcelUploadedAt;
+        } else if (
+          params.flags.clearFoundationalUploadedAt &&
+          'foundationalExcelUploadedAt' in existingData
+        ) {
+          patch.foundationalExcelUploadedAt = deleteField();
+        }
+        if (typeof params.flags.foundationalClearedAt === 'string') {
+          patch.foundationalClearedAt = params.flags.foundationalClearedAt;
+        } else if (
+          params.flags.clearFoundationalClearedAt &&
+          'foundationalClearedAt' in existingData
+        ) {
+          patch.foundationalClearedAt = deleteField();
+        }
+        if (CODE_REGEX.test(mgrCode)) {
+          patch.managerCode = mgrCode;
+        }
+        const updatedOk = await withTimeout(
+          updateDoc(stRef, patch).then(() => true),
+          5000,
+          false,
+        );
+        if (updatedOk) return true;
       }
-      if (typeof params.flags.officialModeStartedAt === 'string') {
-        createDoc.officialModeStartedAt = params.flags.officialModeStartedAt;
-      }
-      if (typeof params.flags.testModeCleared === 'boolean') {
-        createDoc.testModeCleared = params.flags.testModeCleared;
-      }
-      if (typeof params.flags.foundationalExcelUploaded === 'boolean') {
-        createDoc.foundationalExcelUploaded = params.flags.foundationalExcelUploaded;
-      }
-      if (typeof params.flags.foundationalExcelUploadedAt === 'string') {
-        createDoc.foundationalExcelUploadedAt = params.flags.foundationalExcelUploadedAt;
-      }
-      if (typeof params.flags.foundationalClearedAt === 'string') {
-        createDoc.foundationalClearedAt = params.flags.foundationalClearedAt;
-      }
-      if (mgrCode) {
-        createDoc.managerCode = mgrCode;
-      }
-      await withTimeout(
-        setDoc(stRef, createDoc).then(() => true),
-        5000,
-        false,
-      );
     }
+
+    const baseSource = existingData ?? {};
+    const candidateLic = String(
+      baseSource.licenseCode || params.station.licenseCode || mgrCode || '',
+    )
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '');
+    const validLic = CODE_REGEX.test(candidateLic)
+      ? candidateLic
+      : CODE_REGEX.test(mgrCode)
+        ? mgrCode
+        : 'STN-0000';
+    const rawOwner = String(
+      baseSource.ownerUid || params.station.ownerUid || 'developer_admin',
+    ).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const ownerUidClean = ID_REGEX.test(rawOwner) ? rawOwner : 'developer_admin';
+    const rawName = String(
+      baseSource.stationName || params.station.stationName || 'المحطة',
+    )
+      .trim()
+      .slice(0, 120);
+    const stationNameClean = rawName.length >= 2 ? rawName : 'المحطة';
+
+    const sanitizedDoc: Record<string, unknown> = {
+      stationName: stationNameClean,
+      kwhPriceYer: Math.max(
+        0,
+        Math.min(100000, Number(baseSource.kwhPriceYer ?? params.station.kwhPriceYer) || 0),
+      ),
+      minimumFeeYer: Math.max(
+        0,
+        Math.min(500000, Number(baseSource.minimumFeeYer ?? params.station.minimumFeeYer) || 0),
+      ),
+      mainGeneratorKwh: Math.max(
+        0,
+        Number(baseSource.mainGeneratorKwh ?? params.station.mainGeneratorKwh) || 0,
+      ),
+      licenseCode: validLic,
+      licenseStatus:
+        (baseSource.licenseStatus ?? params.station.licenseStatus) === 'suspended'
+          ? 'suspended'
+          : 'active',
+      maxCollectors: Math.max(
+        1,
+        Math.min(500, Number(baseSource.maxCollectors ?? params.station.maxCollectors ?? 25) || 25),
+      ),
+      maxSubscribers: Math.max(
+        1,
+        Math.min(
+          100000,
+          Number(baseSource.maxSubscribers ?? params.station.maxSubscribers ?? 10000) || 10000,
+        ),
+      ),
+      ownerUid: ownerUidClean,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (
+      baseSource.zoneGeneratorKwh &&
+      typeof baseSource.zoneGeneratorKwh === 'object' &&
+      !Array.isArray(baseSource.zoneGeneratorKwh)
+    ) {
+      sanitizedDoc.zoneGeneratorKwh = baseSource.zoneGeneratorKwh;
+    } else if (params.station.zoneGeneratorKwh) {
+      sanitizedDoc.zoneGeneratorKwh = params.station.zoneGeneratorKwh;
+    }
+    if (
+      baseSource.zoneCycleGeneratorKwh &&
+      typeof baseSource.zoneCycleGeneratorKwh === 'object' &&
+      !Array.isArray(baseSource.zoneCycleGeneratorKwh)
+    ) {
+      sanitizedDoc.zoneCycleGeneratorKwh = baseSource.zoneCycleGeneratorKwh;
+    } else if (params.station.zoneCycleGeneratorKwh) {
+      sanitizedDoc.zoneCycleGeneratorKwh = params.station.zoneCycleGeneratorKwh;
+    }
+    if (Array.isArray(baseSource.generators)) {
+      sanitizedDoc.generators = baseSource.generators.slice(0, 50);
+    } else if (Array.isArray(params.station.generators)) {
+      sanitizedDoc.generators = params.station.generators.slice(0, 50);
+    }
+    if (typeof baseSource.aiPhotoVerificationEnabled === 'boolean') {
+      sanitizedDoc.aiPhotoVerificationEnabled = baseSource.aiPhotoVerificationEnabled;
+    } else if (typeof params.station.aiPhotoVerificationEnabled === 'boolean') {
+      sanitizedDoc.aiPhotoVerificationEnabled = params.station.aiPhotoVerificationEnabled;
+    }
+
+    const effOfficial =
+      typeof params.flags.officialModeStarted === 'boolean'
+        ? params.flags.officialModeStarted
+        : typeof baseSource.officialModeStarted === 'boolean'
+          ? baseSource.officialModeStarted
+          : params.station.officialModeStarted;
+    if (typeof effOfficial === 'boolean') {
+      sanitizedDoc.officialModeStarted = effOfficial;
+    }
+
+    const effOfficialAt =
+      typeof params.flags.officialModeStartedAt === 'string'
+        ? params.flags.officialModeStartedAt
+        : typeof baseSource.officialModeStartedAt === 'string'
+          ? baseSource.officialModeStartedAt
+          : params.station.officialModeStartedAt;
+    if (typeof effOfficialAt === 'string' && effOfficialAt) {
+      sanitizedDoc.officialModeStartedAt = effOfficialAt.slice(0, 60);
+    }
+
+    const effTestCleared =
+      typeof params.flags.testModeCleared === 'boolean'
+        ? params.flags.testModeCleared
+        : typeof baseSource.testModeCleared === 'boolean'
+          ? baseSource.testModeCleared
+          : params.station.testModeCleared;
+    if (typeof effTestCleared === 'boolean') {
+      sanitizedDoc.testModeCleared = effTestCleared;
+    }
+
+    const effFoundational =
+      typeof params.flags.foundationalExcelUploaded === 'boolean'
+        ? params.flags.foundationalExcelUploaded
+        : typeof baseSource.foundationalExcelUploaded === 'boolean'
+          ? baseSource.foundationalExcelUploaded
+          : params.station.foundationalExcelUploaded;
+    if (typeof effFoundational === 'boolean') {
+      sanitizedDoc.foundationalExcelUploaded = effFoundational;
+    }
+
+    if (typeof params.flags.foundationalExcelUploadedAt === 'string') {
+      sanitizedDoc.foundationalExcelUploadedAt =
+        params.flags.foundationalExcelUploadedAt.slice(0, 60);
+    } else if (
+      !params.flags.clearFoundationalUploadedAt &&
+      typeof baseSource.foundationalExcelUploadedAt === 'string' &&
+      baseSource.foundationalExcelUploadedAt
+    ) {
+      sanitizedDoc.foundationalExcelUploadedAt =
+        baseSource.foundationalExcelUploadedAt.slice(0, 60);
+    }
+
+    if (typeof params.flags.foundationalClearedAt === 'string') {
+      sanitizedDoc.foundationalClearedAt = params.flags.foundationalClearedAt.slice(0, 60);
+    } else if (
+      !params.flags.clearFoundationalClearedAt &&
+      typeof baseSource.foundationalClearedAt === 'string' &&
+      baseSource.foundationalClearedAt
+    ) {
+      sanitizedDoc.foundationalClearedAt = baseSource.foundationalClearedAt.slice(0, 60);
+    }
+
+    if (CODE_REGEX.test(mgrCode)) {
+      sanitizedDoc.managerCode = mgrCode;
+    } else if (
+      typeof baseSource.managerCode === 'string' &&
+      CODE_REGEX.test(baseSource.managerCode)
+    ) {
+      sanitizedDoc.managerCode = baseSource.managerCode;
+    }
+
+    return await withTimeout(
+      setDoc(stRef, sanitizedDoc).then(() => true),
+      5000,
+      false,
+    );
   } catch (err) {
     if (params.throwOnError) {
       handleFirestoreError(err, OperationType.WRITE, `stations/${safeStationId}`);
     }
+    return false;
   }
 }
 
@@ -1338,20 +1511,32 @@ export async function uploadFoundationalSubscribersToStation(params: {
     }
   }
 
-  // Always sync local cloud vault & IDB cache immediately
-  await cloudAdminSyncStationState({ station: nextStation, subscribers: syncedSubs }).catch(() => {});
+  // Always sync local cloud vault & IDB cache immediately (bounded timeout so UI never hangs)
+  await withTimeout(
+    cloudAdminSyncStationState({ station: nextStation, subscribers: syncedSubs }).catch(() => {}),
+    3000,
+    undefined,
+  );
   try {
-    const cached = await idbGet<{
-      station: StationConfig;
-      subscribers: Subscriber[];
-      [key: string]: unknown;
-    }>(`station_state_v3_${safeStationId}`);
+    const cached = await withTimeout(
+      idbGet<{
+        station: StationConfig;
+        subscribers: Subscriber[];
+        [key: string]: unknown;
+      }>(`station_state_v3_${safeStationId}`),
+      2500,
+      null,
+    );
     if (cached) {
-      await idbSet(`station_state_v3_${safeStationId}`, {
-        ...cached,
-        station: nextStation,
-        subscribers: syncedSubs,
-      });
+      await withTimeout(
+        idbSet(`station_state_v3_${safeStationId}`, {
+          ...cached,
+          station: nextStation,
+          subscribers: syncedSubs,
+        }),
+        2500,
+        undefined,
+      );
     }
   } catch {
     // Non-blocking
@@ -1476,29 +1661,45 @@ export async function deleteFoundationalSubscribersFromStation(params: {
   }
 
   // 2. Update local cloud vault, station IDB state, and accounting IDB cache immediately
-  await cloudAdminSyncStationState({ station: nextStation, subscribers: [], clearAllActivity: true }).catch(() => {});
+  await withTimeout(
+    cloudAdminSyncStationState({ station: nextStation, subscribers: [], clearAllActivity: true }).catch(() => {}),
+    3000,
+    undefined,
+  );
   try {
-    const cached = await idbGet<{
-      station: StationConfig;
-      subscribers: Subscriber[];
-      [key: string]: unknown;
-    }>(`station_state_v3_${safeStationId}`);
+    const cached = await withTimeout(
+      idbGet<{
+        station: StationConfig;
+        subscribers: Subscriber[];
+        [key: string]: unknown;
+      }>(`station_state_v3_${safeStationId}`),
+      2500,
+      null,
+    );
     if (cached) {
-      await idbSet(`station_state_v3_${safeStationId}`, {
-        ...cached,
-        station: nextStation,
-        subscribers: [],
-        readings: [],
-        receipts: [],
-        payments: [],
-        ledger: [],
-        alerts: [],
-      });
+      await withTimeout(
+        idbSet(`station_state_v3_${safeStationId}`, {
+          ...cached,
+          station: nextStation,
+          subscribers: [],
+          readings: [],
+          receipts: [],
+          payments: [],
+          ledger: [],
+          alerts: [],
+        }),
+        2500,
+        undefined,
+      );
     }
-    await Promise.all([
-      idbSet(`station_payments_v1_${safeStationId}`, []),
-      idbSet(`station_ledger_v1_${safeStationId}`, []),
-    ]);
+    await withTimeout(
+      Promise.all([
+        idbSet(`station_payments_v1_${safeStationId}`, []),
+        idbSet(`station_ledger_v1_${safeStationId}`, []),
+      ]),
+      2500,
+      undefined,
+    );
   } catch {
     // Non-blocking
   }

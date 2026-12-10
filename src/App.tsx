@@ -84,12 +84,34 @@ function StationWorkspace() {
   });
 
   const autoSyncLockRef = useRef(false);
+  const mutationEpochRef = useRef(0);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const staffTokenRef = useRef(staffToken);
   staffTokenRef.current = staffToken;
   const accessRecordRef = useRef(accessRecord);
   accessRecordRef.current = accessRecord;
   const stationStateRef = useRef(stationState);
   stationStateRef.current = stationState;
+
+  const schedulePersistStationState = useCallback(() => {
+    if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      const latest = stationStateRef.current;
+      if (latest) {
+        void saveStationLocalState(latest);
+      }
+    }, 280);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (persistTimerRef.current) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -303,12 +325,17 @@ function StationWorkspace() {
     }
 
     let cancelled = false;
+    const initialEpoch = mutationEpochRef.current;
     void syncTariffIfAvailable(stationId, stationStateRef.current ?? stationState).then(
       (withTariff) => {
-        if (!cancelled && withTariff !== stationStateRef.current) {
+        if (
+          !cancelled &&
+          mutationEpochRef.current === initialEpoch &&
+          withTariff !== stationStateRef.current
+        ) {
           stationStateRef.current = withTariff;
           setStationState(withTariff);
-          void saveStationLocalState(withTariff);
+          schedulePersistStationState();
         }
       },
     ).catch(() => {});
@@ -316,7 +343,7 @@ function StationWorkspace() {
     if (typeof navigator === 'undefined' || navigator.onLine !== false) {
       void refreshStationState(stationId, staffToken)
         .then((latest) => {
-          if (!cancelled) {
+          if (!cancelled && mutationEpochRef.current === initialEpoch) {
             stationStateRef.current = latest;
             setStationState(latest);
           }
@@ -341,19 +368,20 @@ function StationWorkspace() {
           if (!prev) return prev;
           const next = applyTariffSettingsToState(prev, tariff);
           if (next !== prev) {
-            void saveStationLocalState(next);
+            stationStateRef.current = next;
           }
           return next;
         });
+        schedulePersistStationState();
       },
       onActivityUpdate: (activity) => {
         setStationState((prev) => {
           if (!prev) return prev;
           const next = mergeRealtimeActivityIntoState(prev, activity);
           stationStateRef.current = next;
-          void saveStationLocalState(next);
           return next;
         });
+        schedulePersistStationState();
       },
       onCollectorAccessUpdate: (update) => {
         if (accessRecordRef.current?.role !== 'collector') return;
@@ -382,9 +410,10 @@ function StationWorkspace() {
               : c,
           );
           const next = { ...prev, collectors: nextCollectors };
-          void saveStationLocalState(next);
+          stationStateRef.current = next;
           return next;
         });
+        schedulePersistStationState();
       },
       onCollectorSuspended: (reason) => {
         clearSilentSyncRetryTimer();
@@ -427,10 +456,11 @@ function StationWorkspace() {
   );
 
   const handleUpdateState = useCallback((next: StationLocalState) => {
+    mutationEpochRef.current += 1;
     stationStateRef.current = next;
     setStationState(next);
-    void saveStationLocalState(next);
-  }, []);
+    schedulePersistStationState();
+  }, [schedulePersistStationState]);
 
   const handleUnifiedAuth = (result: UnifiedLoginResult) => {
     setSuspensionNotice(null);

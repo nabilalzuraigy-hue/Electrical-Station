@@ -646,6 +646,9 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     }
   };
 
+  const latestStateRef = React.useRef(state);
+  latestStateRef.current = state;
+
   const handleFoundationalExcelChange = async (
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
@@ -656,16 +659,20 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     setSuccessMsg(null);
     setExcelStats(null);
     setBusyAction('upload_excel');
+    const safetyTimer = setTimeout(() => {
+      setBusyAction((cur) => (cur === 'upload_excel' ? null : cur));
+    }, 30000);
     try {
       const parsed = await parseFoundationalSubscribersExcelFile(file);
+      const currentState = latestStateRef.current;
       const uploaded = await uploadFoundationalSubscribersToStation({
-        station: state.station,
+        station: currentState.station,
         subscribers: parsed.subscribers,
         managerCode,
         staffToken,
       });
       onUpdateState({
-        ...state,
+        ...latestStateRef.current,
         station: uploaded.station,
         subscribers: uploaded.subscribers,
       });
@@ -677,6 +684,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر استيراد ملف الإكسل الأساسي.');
     } finally {
+      clearTimeout(safetyTimer);
       setBusyAction(null);
     }
   };
@@ -686,14 +694,18 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     setSuccessMsg(null);
     setExcelStats(null);
     setBusyAction('delete_excel');
+    const safetyTimer = setTimeout(() => {
+      setBusyAction((cur) => (cur === 'delete_excel' ? null : cur));
+    }, 25000);
     try {
+      const currentState = latestStateRef.current;
       const nextStation = await deleteFoundationalSubscribersFromStation({
-        station: state.station,
+        station: currentState.station,
         managerCode,
         staffToken,
       });
       onUpdateState({
-        ...state,
+        ...latestStateRef.current,
         station: nextStation,
         subscribers: [],
         readings: [],
@@ -707,6 +719,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر حذف كشف المشتركين التأسيسي.');
     } finally {
+      clearTimeout(safetyTimer);
       setBusyAction(null);
     }
   };
@@ -1016,7 +1029,11 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmDeleteFoundational(true)}
-                className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                className={`px-3.5 py-2 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 ${
+                  busy
+                    ? 'bg-slate-400 cursor-not-allowed'
+                    : 'bg-rose-600 hover:bg-rose-700 cursor-pointer'
+                }`}
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 {busyAction === 'delete_excel'
@@ -1028,15 +1045,19 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
                 <span className="text-[11px] font-bold text-rose-900">تأكيد الحذف؟</span>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busyAction === 'delete_excel'}
                   onClick={() => void handleDeleteFoundational()}
-                  className="px-2.5 py-1 bg-rose-700 hover:bg-rose-800 disabled:bg-slate-400 text-white text-xs font-bold rounded cursor-pointer"
+                  className={`px-2.5 py-1 text-white text-xs font-bold rounded ${
+                    busyAction === 'delete_excel'
+                      ? 'bg-slate-400 cursor-not-allowed'
+                      : 'bg-rose-700 hover:bg-rose-800 cursor-pointer'
+                  }`}
                 >
                   {busyAction === 'delete_excel' ? 'جاري الحذف...' : 'نعم، احذف'}
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busyAction === 'delete_excel'}
                   onClick={() => setConfirmDeleteFoundational(false)}
                   className="px-2 py-1 text-xs font-bold text-slate-600 cursor-pointer"
                 >

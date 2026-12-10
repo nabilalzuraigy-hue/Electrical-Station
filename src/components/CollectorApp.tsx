@@ -400,36 +400,41 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     ledger: mergedCollectorLedger,
   };
 
+  const lastCollectorSyncSigRef = useRef<string>('');
+
   useEffect(() => {
     if (mergedCollectorPayments.length === 0 && mergedCollectorLedger.length === 0) return;
-    let changed = false;
+    const current = stateRef.current;
+    const origById = new Map(current.subscribers.map((s) => [s.id, s]));
+    const changedParts: string[] = [];
     for (let i = 0; i < effectiveSubscribers.length; i++) {
       const rec = effectiveSubscribers[i];
-      const orig = state.subscribers[i];
-      if (!orig || orig.id !== rec.id) continue;
+      const orig = origById.get(rec.id);
+      if (!orig) continue;
       if (
         Math.abs((Number(rec.previousDebtYer) || 0) - (Number(orig.previousDebtYer) || 0)) > 0.5 ||
         Math.abs((Number(rec.creditBalanceYer) || 0) - (Number(orig.creditBalanceYer) || 0)) > 0.5
       ) {
-        changed = true;
-        break;
+        changedParts.push(`${rec.id}:${rec.previousDebtYer}:${rec.creditBalanceYer ?? 0}`);
       }
     }
-    if (changed) {
+    if (changedParts.length > 0) {
+      const sig = `${current.station.stationId}:${changedParts.join('|')}`;
+      if (lastCollectorSyncSigRef.current === sig) return;
+      lastCollectorSyncSigRef.current = sig;
       const next = {
-        ...state,
+        ...current,
         subscribers: effectiveSubscribers,
         payments: mergedCollectorPayments,
         ledger: mergedCollectorLedger,
       };
       onUpdateStateRef.current(next);
-      void saveStationLocalState(next);
     }
   }, [
     effectiveSubscribers,
     mergedCollectorPayments,
     mergedCollectorLedger,
-    state,
+    state.station.stationId,
   ]);
 
   const collectorOwnershipContext = useMemo(

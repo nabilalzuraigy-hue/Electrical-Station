@@ -5467,6 +5467,11 @@ Return JSON with:
     const bucket = getBucket(req.params.stationId);
     const nowIso = new Date().toISOString();
     bucket.subscribers = {};
+    bucket.readings = {};
+    bucket.receipts = {};
+    bucket.payments = {};
+    bucket.ledger = {};
+    bucket.alerts = {};
     station.foundationalExcelUploaded = false;
     delete station.foundationalExcelUploadedAt;
     station.foundationalClearedAt = nowIso;

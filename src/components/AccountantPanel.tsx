@@ -373,23 +373,27 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
 
   const repairedBalancesRef = useRef<Set<string>>(new Set());
   const inFlightBalanceSyncRef = useRef<Set<string>>(new Set());
+  const lastAccSyncSigRef = useRef<string>('');
+  const accStateRef = useRef(state);
+  accStateRef.current = state;
 
   useEffect(() => {
     if (useTestLedger && !officialStarted) return;
-    let changedLocally = false;
-    const nextSubscribers = state.subscribers.map((sub) => {
+    const current = accStateRef.current;
+    const changedParts: string[] = [];
+    const nextSubscribers = current.subscribers.map((sub) => {
       const bal = subscriberBalanceMap.get(sub.id);
       if (!bal || !bal.hasMovements) return sub;
       const debtDiff = Math.abs(bal.debtYer - (Number(sub.previousDebtYer) || 0));
       const creditDiff = Math.abs(bal.creditYer - (Number(sub.creditBalanceYer) || 0));
       if (debtDiff <= 0.5 && creditDiff <= 0.5) return sub;
-      changedLocally = true;
+      const syncKey = `${sub.id}:${bal.debtYer}:${bal.creditYer}`;
+      changedParts.push(syncKey);
       const repairedSub: Subscriber = {
         ...sub,
         previousDebtYer: bal.debtYer,
         creditBalanceYer: bal.creditYer,
       };
-      const syncKey = `${sub.id}:${bal.debtYer}:${bal.creditYer}`;
       if (
         isOnline &&
         !repairedBalancesRef.current.has(syncKey) &&
@@ -397,7 +401,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       ) {
         inFlightBalanceSyncRef.current.add(syncKey);
         void syncCorrectedSubscriberBalance({
-          stationId: state.station.stationId,
+          stationId: current.station.stationId,
           subscriber: repairedSub,
           previousDebtYer: bal.debtYer,
           creditBalanceYer: bal.creditYer,
@@ -417,17 +421,20 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       return repairedSub;
     });
 
-    if (changedLocally) {
+    if (changedParts.length > 0) {
+      const pushSig = `${current.station.stationId}:${changedParts.join('|')}`;
+      if (lastAccSyncSigRef.current === pushSig) return;
+      lastAccSyncSigRef.current = pushSig;
       onUpdateState({
-        ...state,
+        ...current,
         subscribers: nextSubscribers,
         payments: mergePaymentLists(
           payments.filter((p) => !p.isTest),
-          state.payments ?? [],
+          current.payments ?? [],
         ),
         ledger: mergeLedgerLists(
           ledgerEntries.filter((l) => !l.isTest),
-          state.ledger ?? [],
+          current.ledger ?? [],
         ),
       });
     }
@@ -435,7 +442,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     subscriberBalanceMap,
     payments,
     ledgerEntries,
-    state,
+    state.station.stationId,
+    state.subscribers,
     useTestLedger,
     officialStarted,
     isOnline,

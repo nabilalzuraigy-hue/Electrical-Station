@@ -330,11 +330,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const repairedManagerBalancesRef = useRef<Set<string>>(new Set());
   const inFlightManagerSyncRef = useRef<Set<string>>(new Set());
   const lastReconciledPushSigRef = useRef<string>('');
+  const mgrStateRef = useRef(state);
+  mgrStateRef.current = state;
 
   useEffect(() => {
     if (mergedPayments.length === 0 && mergedLedger.length === 0) return;
-    const effectiveMgrCode = (managerCode || state.station.licenseCode || '').trim();
-    const origById = new Map(state.subscribers.map((s) => [s.id, s]));
+    const current = mgrStateRef.current;
+    const effectiveMgrCode = (managerCode || current.station.licenseCode || '').trim();
+    const origById = new Map(current.subscribers.map((s) => [s.id, s]));
     const changedParts: string[] = [];
     let changed = false;
     for (let i = 0; i < reconciledSubscribers.length; i++) {
@@ -358,7 +361,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         ) {
           inFlightManagerSyncRef.current.add(syncKey);
           void syncCorrectedSubscriberBalance({
-            stationId: state.station.stationId,
+            stationId: current.station.stationId,
             subscriber: rec,
             previousDebtYer: rec.previousDebtYer,
             creditBalanceYer: rec.creditBalanceYer ?? 0,
@@ -377,11 +380,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       }
     }
     if (changed) {
-      const pushSig = `${state.station.stationId}:${changedParts.join('|')}`;
+      const pushSig = `${current.station.stationId}:${changedParts.join('|')}`;
       if (lastReconciledPushSigRef.current === pushSig) return;
       lastReconciledPushSigRef.current = pushSig;
       onUpdateState({
-        ...state,
+        ...current,
         subscribers: reconciledSubscribers,
         payments: mergedPayments,
         ledger: mergedLedger,
@@ -391,7 +394,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     reconciledSubscribers,
     mergedPayments,
     mergedLedger,
-    state,
+    state.station.stationId,
+    state.subscribers,
     isOnline,
     managerCode,
     staffToken,
@@ -966,6 +970,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     };
   }, [state.station.stationId]);
 
+  const lastAlertsPersistSigRef = useRef<string>('');
+
   useEffect(() => {
     const subZoneMap = new Map<string, string>();
     state.subscribers.forEach((s) =>
@@ -1030,6 +1036,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
 
     if (toPersist.length > 0) {
+      const sig = `${state.station.stationId}:${toPersist.map((e) => `${e.id}:${e.statusLabel}`).join('|')}`;
+      if (lastAlertsPersistSigRef.current === sig) return;
+      lastAlertsPersistSigRef.current = sig;
       let active = true;
       void appendAlertsHistory(state.station.stationId, toPersist).then(
         (updated) => {
