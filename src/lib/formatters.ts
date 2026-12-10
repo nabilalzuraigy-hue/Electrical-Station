@@ -72,39 +72,89 @@ export function getSmsInvoiceUrl(phone: string, message: string): string {
   return `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
 }
 
-export async function sendDirectStationSms(phone: string, message: string): Promise<{ success: boolean; method: string }> {
+export function getConfiguredSmsGatewayUrl(): string {
+  if (typeof window === 'undefined') return 'http://localhost:8080/sms';
+  try {
+    return window.localStorage.getItem('station_sms_gateway_url') || 'http://localhost:8080/sms';
+  } catch {
+    return 'http://localhost:8080/sms';
+  }
+}
+
+export function setConfiguredSmsGatewayUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = url.trim();
+    if (clean) {
+      window.localStorage.setItem('station_sms_gateway_url', clean);
+    } else {
+      window.localStorage.removeItem('station_sms_gateway_url');
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export async function sendDirectStationSms(
+  phone: string,
+  message: string,
+): Promise<{ success: boolean; method: string }> {
   const digits = (phone || '').replace(/[^0-9]/g, '');
   const cleanPhone = digits.startsWith('967') && digits.length > 9 ? digits.slice(3) : digits;
 
-  // 1. Check if running inside Android WebView with JavaScript Bridge (SEND_SMS permission granted)
-  if (typeof window !== 'undefined' && (window as any).AndroidSmsBridge && typeof (window as any).AndroidSmsBridge.sendSms === 'function') {
-    try {
-      await (window as any).AndroidSmsBridge.sendSms(cleanPhone, message);
-      return { success: true, method: 'android_native_sms' };
-    } catch {
-      // fallback
-    }
+  if (!cleanPhone) {
+    return { success: false, method: 'missing_phone' };
   }
 
-  // 2. Check if local Web SMS Gateway (Android HTTP SMS Gateway running on localhost:8080 or custom port)
-  const gatewayUrl = localStorage.getItem('station_sms_gateway_url') || 'http://localhost:8080/sms';
-  try {
-    const res = await fetch(gatewayUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: cleanPhone, message }),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (res.ok) {
-      return { success: true, method: 'local_sms_gateway' };
-    }
-  } catch {
-    // gateway not reachable
-  }
-
-  // 3. Fallback to direct tel/sms intent or sms: URI
+  // 1. Check if running inside Android WebView / APK with JavaScript Bridge (SEND_SMS permission granted)
   if (typeof window !== 'undefined') {
-    window.location.href = `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
+    const win = window as unknown as {
+      AndroidSmsBridge?: { sendSms?: (p: string, m: string) => unknown };
+      Android?: { sendSms?: (p: string, m: string) => unknown };
+    };
+    const bridgeSend = win.AndroidSmsBridge?.sendSms ?? win.Android?.sendSms;
+    if (typeof bridgeSend === 'function') {
+      try {
+        const res = bridgeSend.call(win.AndroidSmsBridge ?? win.Android, cleanPhone, message);
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          await res;
+        }
+        return { success: true, method: 'android_native_sms' };
+      } catch {
+        // fallback to gateway or sms intent
+      }
+    }
+  }
+
+  // 2. Check local Web SMS Gateway (Android HTTP SMS Gateway running on the same phone/LAN)
+  const gatewayUrl = getConfiguredSmsGatewayUrl();
+  if (gatewayUrl) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1600) : null;
+    try {
+      const res = await fetch(gatewayUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: cleanPhone, message }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (res.ok) {
+        return { success: true, method: 'local_sms_gateway' };
+      }
+    } catch {
+      // gateway not reachable or aborted cleanly
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  // 3. Fallback to system SMS URI without blocking React state
+  if (typeof window !== 'undefined') {
+    try {
+      window.location.assign(`sms:${cleanPhone}?body=${encodeURIComponent(message)}`);
+    } catch {
+      // ignore navigation fallback error
+    }
   }
   return { success: true, method: 'sms_intent_fallback' };
 }

@@ -290,7 +290,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       active = false;
       unsubAcc();
     };
-  }, [state.station.stationId, isOnline, staffToken, state.station.updatedAt]);
+  }, [state.station.stationId, isOnline, staffToken]);
 
   const mergedPayments = useMemo(
     () =>
@@ -329,15 +329,18 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   const repairedManagerBalancesRef = useRef<Set<string>>(new Set());
   const inFlightManagerSyncRef = useRef<Set<string>>(new Set());
+  const lastReconciledPushSigRef = useRef<string>('');
 
   useEffect(() => {
     if (mergedPayments.length === 0 && mergedLedger.length === 0) return;
     const effectiveMgrCode = (managerCode || state.station.licenseCode || '').trim();
+    const origById = new Map(state.subscribers.map((s) => [s.id, s]));
+    const changedParts: string[] = [];
     let changed = false;
     for (let i = 0; i < reconciledSubscribers.length; i++) {
       const rec = reconciledSubscribers[i];
-      const orig = state.subscribers[i];
-      if (!orig || orig.id !== rec.id) continue;
+      const orig = origById.get(rec.id);
+      if (!orig) continue;
       const debtDiff = Math.abs(
         (Number(rec.previousDebtYer) || 0) - (Number(orig.previousDebtYer) || 0),
       );
@@ -347,6 +350,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       if (debtDiff > 0.5 || creditDiff > 0.5) {
         changed = true;
         const syncKey = `${rec.id}:${rec.previousDebtYer}:${rec.creditBalanceYer ?? 0}`;
+        changedParts.push(syncKey);
         if (
           isOnline &&
           !repairedManagerBalancesRef.current.has(syncKey) &&
@@ -373,6 +377,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       }
     }
     if (changed) {
+      const pushSig = `${state.station.stationId}:${changedParts.join('|')}`;
+      if (lastReconciledPushSigRef.current === pushSig) return;
+      lastReconciledPushSigRef.current = pushSig;
       onUpdateState({
         ...state,
         subscribers: reconciledSubscribers,

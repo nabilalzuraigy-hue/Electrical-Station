@@ -153,7 +153,23 @@ async function apiRequest<T>(
   if (bearerToken) {
     headers.Authorization = `Bearer ${bearerToken}`;
   }
-  const res = await fetch(url, { ...options, headers });
+  const controller = typeof AbortController !== 'undefined' && !options.signal ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new StaticHostingNoBackendError();
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
   if (!contentType.includes('application/json')) {
     throw new StaticHostingNoBackendError();

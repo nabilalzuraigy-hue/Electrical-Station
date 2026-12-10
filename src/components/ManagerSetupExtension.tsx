@@ -490,7 +490,17 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
   const [testNewReadingSub, setTestNewReadingSub] = useState('9001');
   const [testNewReadingVal, setTestNewReadingVal] = useState('');
 
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<
+    | null
+    | 'seed'
+    | 'clear_test'
+    | 'start_official'
+    | 'save_test'
+    | 'reading_test'
+    | 'upload_excel'
+    | 'delete_excel'
+  >(null);
+  const busy = busyAction !== null;
   const [confirmClearTest, setConfirmClearTest] = useState(false);
   const [confirmDeleteFoundational, setConfirmDeleteFoundational] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -523,7 +533,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusy(true);
+    setBusyAction('save_test');
     try {
       const updated = await upsertTestSubscriber({
         stationId: state.station.stationId,
@@ -545,14 +555,14 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر حفظ مشترك التجربة.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleSeedSamples = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusy(true);
+    setBusyAction('seed');
     try {
       const updated = await seedSampleTestSubscribers({
         stationId: state.station.stationId,
@@ -564,7 +574,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر إنشاء بيانات التجربة.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -572,7 +582,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusy(true);
+    setBusyAction('reading_test');
     try {
       const res = await recordTestReading({
         station: state.station,
@@ -590,14 +600,14 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر تسجيل قراءة التجربة.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleClearTestData = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusy(true);
+    setBusyAction('clear_test');
     try {
       await clearAllTestModeData({
         stationId: state.station.stationId,
@@ -610,14 +620,14 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر مسح بيانات التجربة.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleStartOfficialMode = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusy(true);
+    setBusyAction('start_official');
     try {
       const nextStation = await activateOfficialProductionMode({
         station: state.station,
@@ -632,7 +642,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر تفعيل التشغيل الرسمي.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -645,7 +655,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     setErrorMsg(null);
     setSuccessMsg(null);
     setExcelStats(null);
-    setBusy(true);
+    setBusyAction('upload_excel');
     try {
       const parsed = await parseFoundationalSubscribersExcelFile(file);
       const uploaded = await uploadFoundationalSubscribersToStation({
@@ -667,7 +677,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر استيراد ملف الإكسل الأساسي.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -675,7 +685,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     setErrorMsg(null);
     setSuccessMsg(null);
     setExcelStats(null);
-    setBusy(true);
+    setBusyAction('delete_excel');
     try {
       const nextStation = await deleteFoundationalSubscribersFromStation({
         station: state.station,
@@ -697,7 +707,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر حذف كشف المشتركين التأسيسي.');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -985,7 +995,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
               }`}
             >
               <Upload className="w-3.5 h-3.5" />
-              {busy
+              {busyAction === 'upload_excel'
                 ? 'جاري الرفع والاعتماد...'
                 : foundationalUploaded || state.subscribers.length > 0
                   ? 'إعادة رفع كشف التأسيس Excel'
@@ -1009,7 +1019,9 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
                 className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                حذف كشف التأسيس ({state.subscribers.length})
+                {busyAction === 'delete_excel'
+                  ? 'جاري الحذف...'
+                  : `حذف كشف التأسيس (${state.subscribers.length})`}
               </button>
             ) : (
               <div className="inline-flex items-center gap-1.5 bg-rose-50 border border-rose-300 rounded-lg px-2 py-1">
@@ -1018,9 +1030,9 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
                   type="button"
                   disabled={busy}
                   onClick={() => void handleDeleteFoundational()}
-                  className="px-2.5 py-1 bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold rounded cursor-pointer"
+                  className="px-2.5 py-1 bg-rose-700 hover:bg-rose-800 disabled:bg-slate-400 text-white text-xs font-bold rounded cursor-pointer"
                 >
-                  نعم، احذف
+                  {busyAction === 'delete_excel' ? 'جاري الحذف...' : 'نعم، احذف'}
                 </button>
                 <button
                   type="button"

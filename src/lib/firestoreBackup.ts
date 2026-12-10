@@ -221,8 +221,32 @@ function isOfflineFirestoreError(err: unknown): boolean {
     code === 'unavailable' ||
     msg.includes('unavailable') ||
     msg.includes('offline') ||
-    msg.includes('could not reach')
+    msg.includes('could not reach') ||
+    msg.includes('server_timeout')
   );
+}
+
+async function withServerTimeout<T>(
+  serverPromise: Promise<T>,
+  cacheFallback: () => Promise<T>,
+  timeoutMs = 5000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('server_timeout')), timeoutMs);
+    });
+    return await Promise.race([serverPromise, timeoutPromise]);
+  } catch (err) {
+    if (isOfflineFirestoreError(err)) {
+      return cacheFallback();
+    }
+    return cacheFallback().catch(() => {
+      throw err;
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function getAuthenticatedAdminEmail(): string {
@@ -541,7 +565,7 @@ export async function loadAccessCodeFromFirestore(
   try {
     const ref = doc(db, 'codes', code);
     const snap = preferServer
-      ? await getDocFromServer(ref).catch(() => getDoc(ref))
+      ? await withServerTimeout(getDocFromServer(ref), () => getDoc(ref))
       : await getDoc(ref);
     if (!snap.exists()) return null;
     return mapDocToAccessCodeRecord(
@@ -561,10 +585,7 @@ export async function listAccessCodesFromFirestore(
   let snap;
   try {
     snap = preferServer
-      ? await getDocsFromServer(colRef).catch((err) => {
-          if (isOfflineFirestoreError(err)) return getDocs(colRef);
-          throw err;
-        })
+      ? await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 6000)
       : await getDocs(colRef);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'codes');
@@ -1055,10 +1076,7 @@ export async function loadAdminStoreFromFirestore(
   let metaSnap;
   try {
     metaSnap = preferServer
-      ? await getDocFromServer(metaRef).catch((err) => {
-          if (isOfflineFirestoreError(err)) return getDoc(metaRef);
-          throw err;
-        })
+      ? await withServerTimeout(getDocFromServer(metaRef), () => getDoc(metaRef), 6000)
       : await getDoc(metaRef);
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, 'adminVault/meta');
@@ -1153,10 +1171,7 @@ export async function loadAdminStoreFromFirestore(
     let snap;
     try {
       snap = preferServer
-        ? await getDocFromServer(partRef).catch((err) => {
-            if (isOfflineFirestoreError(err)) return getDoc(partRef);
-            throw err;
-          })
+        ? await withServerTimeout(getDocFromServer(partRef), () => getDoc(partRef), 6000)
         : await getDoc(partRef);
     } catch (err) {
       handleFirestoreError(err, OperationType.GET, path);
@@ -1216,7 +1231,7 @@ export async function loadStaffVaultFromFirestore(
     const accessHash = await computeStaffAccessHash(normalized);
     const staffRef = doc(db, 'staffVault', accessHash);
     const [vaultSnap, codeDoc] = await Promise.all([
-      getDocFromServer(staffRef).catch(() => getDoc(staffRef)),
+      withServerTimeout(getDocFromServer(staffRef), () => getDoc(staffRef), 5000),
       loadAccessCodeFromFirestore(normalized, true),
     ]);
 
@@ -1654,10 +1669,7 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
   const fetchCol = async (subName: string) => {
     const colRef = collection(db, 'stations', safeId, subName);
     try {
-      return await getDocsFromServer(colRef).catch((err) => {
-        if (isOfflineFirestoreError(err)) return getDocs(colRef);
-        throw err;
-      });
+      return await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 5000);
     } catch {
       return null;
     }
@@ -1836,13 +1848,11 @@ export async function mergeCloudActivityIntoAdminBackup(
         const [activity, fsStation, fsSubsSnap] = await Promise.all([
           loadStationCloudActivityFromFirestore(stationId),
           loadStationDocFromFirestore(stationId).catch(() => null),
-          getDocsFromServer(collection(db, 'stations', safeId, 'subscribers'))
-            .catch((err) =>
-              isOfflineFirestoreError(err)
-                ? getDocs(collection(db, 'stations', safeId, 'subscribers'))
-                : null,
-            )
-            .catch(() => null),
+          withServerTimeout(
+            getDocsFromServer(collection(db, 'stations', safeId, 'subscribers')),
+            () => getDocs(collection(db, 'stations', safeId, 'subscribers')),
+            5000,
+          ).catch(() => null),
         ]);
         const fsSubscribers: Subscriber[] | null = fsSubsSnap
           ? (() => {
@@ -2418,9 +2428,11 @@ export async function saveStationSubscriberToFirestore(params: {
 
   const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
   try {
-    const snap = await getDocFromServer(subRef)
-      .catch(() => getDoc(subRef))
-      .catch(() => null);
+    const snap = await withServerTimeout(
+      getDocFromServer(subRef),
+      () => getDoc(subRef),
+      5000,
+    ).catch(() => null);
     const existingData =
       snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
     const hasValidExisting = Boolean(
@@ -2546,9 +2558,11 @@ export async function assignSubscriberCollectorInFirestore(params: {
   const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
   const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
   try {
-    const snap = await getDocFromServer(subRef)
-      .catch(() => getDoc(subRef))
-      .catch(() => null);
+    const snap = await withServerTimeout(
+      getDocFromServer(subRef),
+      () => getDoc(subRef),
+      5000,
+    ).catch(() => null);
     const existingData =
       snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
     if (existingData && String(existingData.subscriberName ?? '').trim().length >= 2) {
@@ -2779,10 +2793,7 @@ export async function loadStationCollectorsFromFirestore(
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
     const colRef = collection(db, 'stations', safeStationId, 'collectors');
-    const snap = await getDocsFromServer(colRef).catch((err) => {
-      if (isOfflineFirestoreError(err)) return getDocs(colRef);
-      throw err;
-    });
+    const snap = await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 5000);
     const list: CollectorProfile[] = [];
     snap.forEach((d) => {
       list.push(
@@ -2801,10 +2812,7 @@ export async function loadStationDocFromFirestore(
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
     const ref = doc(db, 'stations', safeStationId);
-    const snap = await getDocFromServer(ref).catch((err) => {
-      if (isOfflineFirestoreError(err)) return getDoc(ref);
-      throw err;
-    });
+    const snap = await withServerTimeout(getDocFromServer(ref), () => getDoc(ref), 5000);
     if (!snap.exists()) return null;
     return mapSnapshotStationDoc(safeStationId, snap.data() as Record<string, unknown>);
   } catch {
@@ -2818,10 +2826,7 @@ export async function loadStationSubscribersFromFirestore(
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
     const colRef = collection(db, 'stations', safeStationId, 'subscribers');
-    const snap = await getDocsFromServer(colRef).catch((err) => {
-      if (isOfflineFirestoreError(err)) return getDocs(colRef);
-      throw err;
-    });
+    const snap = await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 6000);
     const list: Subscriber[] = [];
     snap.forEach((d) => {
       const mapped = mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>);

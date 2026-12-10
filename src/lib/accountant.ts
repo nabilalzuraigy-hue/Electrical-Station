@@ -60,6 +60,25 @@ function getSafeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || `id_${Date.now()}`;
 }
 
+async function getDocServerWithFallback(
+  ref: ReturnType<typeof doc>,
+  timeoutMs = 4500,
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      getDocFromServer(ref),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('server_timeout')), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return getDoc(ref).catch(() => null);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function ensureStationExistsForManagerInFirestore(params: {
   stationId: string;
   stationName: string;
@@ -70,7 +89,7 @@ async function ensureStationExistsForManagerInFirestore(params: {
   const safeStationId = getSafeId(params.stationId);
   try {
     const stRef = doc(db, 'stations', safeStationId);
-    const snap = await getDocFromServer(stRef).catch(() => getDoc(stRef)).catch(() => null);
+    const snap = await getDocServerWithFallback(stRef);
     if (snap && snap.exists()) return;
     await setDoc(stRef, {
       stationName: (params.stationName || 'المحطة').trim().slice(0, 120) || 'المحطة',
@@ -135,7 +154,7 @@ async function syncSubscriberAccountingDocToFirestore(params: {
     return;
   }
 
-  const snap = await getDocFromServer(subRef).catch(() => getDoc(subRef)).catch(() => null);
+  const snap = await getDocServerWithFallback(subRef);
   const existingData = snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
   const hasValidExisting = Boolean(
     existingData && String(existingData.subscriberName ?? '').trim().length >= 2,

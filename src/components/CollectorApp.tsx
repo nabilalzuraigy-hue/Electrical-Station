@@ -49,8 +49,9 @@ import {
   formatCompactYer,
   formatKwh,
   formatYer,
-  getSmsInvoiceUrl,
+  getConfiguredSmsGatewayUrl,
   sendDirectStationSms,
+  setConfiguredSmsGatewayUrl,
 } from '../lib/formatters';
 import {
   fetchStationAccountingInitial,
@@ -227,6 +228,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [selectedSmsType, setSelectedSmsType] = useState<'reading' | 'payment' | 'reminder'>('reading');
   const [copiedInvoice, setCopiedInvoice] = useState(false);
+  const [sendingSms, setSendingSms] = useState(false);
+  const [smsStatusMsg, setSmsStatusMsg] = useState<string | null>(null);
+  const [smsGatewayConfigOpen, setSmsGatewayConfigOpen] = useState(false);
+  const [smsGatewayUrlInput, setSmsGatewayUrlInput] = useState(() => getConfiguredSmsGatewayUrl());
   const [activeDetailTab, setActiveDetailTab] = useState<'reading' | 'invoice' | 'payment' | 'messages'>('reading');
   const [photoOptionsOpen, setPhotoOptionsOpen] = useState(false);
   const [receiptsAccordionOpen, setReceiptsAccordionOpen] = useState(false);
@@ -2907,13 +2912,32 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <button
                               type="button"
+                              disabled={sendingSms}
                               onClick={() => {
-                                void sendDirectStationSms(selectedSubscriber.phone, smsMessageText);
+                                if (!selectedSubscriber.phone?.trim()) {
+                                  setSmsStatusMsg('لا يوجد رقم هاتف مسجل لهذا المشترك.');
+                                  return;
+                                }
+                                setSendingSms(true);
+                                setSmsStatusMsg(null);
+                                void sendDirectStationSms(selectedSubscriber.phone, smsMessageText)
+                                  .then((res) => {
+                                    if (!res.success) {
+                                      setSmsStatusMsg('تعذر الإرسال: تأكد من رقم هاتف المشترك.');
+                                    } else if (res.method === 'android_native_sms' || res.method === 'local_sms_gateway') {
+                                      setSmsStatusMsg('تم إرسال الرسالة مباشرة من شريحة المحطة بنجاح.');
+                                    } else {
+                                      setSmsStatusMsg('تم تحويل الرسالة إلى تطبيق الرسائل في الجوال للإرسال.');
+                                    }
+                                  })
+                                  .finally(() => {
+                                    setSendingSms(false);
+                                  });
                               }}
-                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
                             >
                               <MessageSquare className="w-4 h-4" />
-                              إرسال رسالة SMS مباشرة
+                              {sendingSms ? 'جاري الإرسال...' : 'إرسال رسالة SMS مباشرة'}
                             </button>
                             <button
                               type="button"
@@ -2923,6 +2947,45 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                               <Copy className="w-4 h-4" />
                               {copiedInvoice ? 'تم النسخ' : 'نسخ نص الفاتورة'}
                             </button>
+                          </div>
+
+                          {smsStatusMsg && (
+                            <div className="text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2">
+                              {smsStatusMsg}
+                            </div>
+                          )}
+
+                          <div className="pt-1 border-t border-slate-100">
+                            <button
+                              type="button"
+                              onClick={() => setSmsGatewayConfigOpen((v) => !v)}
+                              className="text-[11px] font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
+                            >
+                              {smsGatewayConfigOpen ? 'إخفاء إعداد بوابة SMS المباشرة' : 'إعداد رابط وسيط SMS Gateway (للإرسال المباشر من الويب)'}
+                            </button>
+                            {smsGatewayConfigOpen && (
+                              <div className="mt-2 flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="url"
+                                  dir="ltr"
+                                  value={smsGatewayUrlInput}
+                                  onChange={(e) => setSmsGatewayUrlInput(e.target.value)}
+                                  placeholder="http://localhost:8080/sms"
+                                  className="flex-1 px-3 py-1.5 text-xs font-mono-nums bg-slate-50 border border-slate-300 rounded-lg"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfiguredSmsGatewayUrl(smsGatewayUrlInput);
+                                    setSmsStatusMsg('تم حفظ عنوان بوابة الإرسال المباشر بنجاح.');
+                                    setSmsGatewayConfigOpen(false);
+                                  }}
+                                  className="px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold rounded-lg cursor-pointer"
+                                >
+                                  حفظ الرابط
+                                </button>
+                              </div>
+                            )}
                           </div>
                         </div>
                       ) : (

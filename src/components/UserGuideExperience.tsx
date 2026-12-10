@@ -10,15 +10,20 @@ import {
   Fuel,
   Gauge,
   KeyRound,
+  Monitor,
   Pause,
   Play,
   RotateCcw,
   Search,
+  Smartphone,
   Users,
   X,
   Zap,
 } from 'lucide-react';
 import { PAYMENT_METHOD_LABELS, type PaymentMethod } from '../types/station';
+import collectorDashboardShot from '../assets/images/collector_field_dashboard_1796880737151.jpg';
+import managerDashboardShot from '../assets/images/manager_station_dashboard_1796880736874.jpg';
+import accountantDashboardShot from '../assets/images/accountant_desktop_dashboard_1796880738461.jpg';
 
 export type GuideRoleId = 'collector' | 'accountant' | 'manager';
 
@@ -115,16 +120,16 @@ const GUIDE_SCENES: GuideScene[] = [
   },
   {
     id: 4,
-    roleLabel: 'المحاسب المالي',
-    title: 'الكروت السبعة، الدفتر المحاسبي، والقيد العكسي',
-    subtitle: 'مطابقة لحظية دون تكرار ومنع تام للحذف',
+    roleLabel: 'المحاسب المالي — كمبيوتر',
+    title: 'لوحة المحاسب على الكمبيوتر: الكروت السبعة والدفتر المحاسبي',
+    subtitle: 'مصممة للعمل بشكل كامل على جهاز الكمبيوتر — مطابقة لحظية دون تكرار',
     narration:
-      'تتجمع تحصيل المحصّلين الـ 5 الميدانيين فورياً مع تحصيل حامد الردمي (محاسب / مكتب) والمحافظ والحوالات في بطاقة موحدة واضحة، مع كشف حساب مدين/دائن لكل مشترك وترحيل أي فائض كرصيد دائن، والتصحيح في الوضع الرسمي عبر القيد العكسي فقط.',
+      'تم تصميم لوحة المحاسب لتعمل بشكل كامل على جهاز الكمبيوتر بشريط جانبي ثابت ومساحة واسعة للجداول، حيث يتجمع تحصيل المحصّلين الـ 5 الميدانيين فورياً مع تحصيل حامد الردمي (محاسب / مكتب) والمحافظ والحوالات في بطاقة موحدة واضحة، مع كشف حساب مدين/دائن لكل مشترك وترحيل أي فائض كرصيد دائن، والتصحيح في الوضع الرسمي عبر القيد العكسي فقط.',
     durationMs: 6800,
     keyRules: [
+      'لوحة المحاسب مصممة للعمل بشكل كامل على جهاز الكمبيوتر لوضوح الكشوفات والجداول',
       'الإجمالي الكلي = تحصيل 5 محصلين ميدانيين + حامد الردمي (محاسب / مكتب)',
-      'الرصيد الدائن يظهر في الدفتر المحاسبي تلقائياً',
-      'ممنوع حذف أي سند أو فاتورة — التصحيح بالقيد العكسي فقط',
+      'الرصيد الدائن يظهر في الدفتر المحاسبي تلقائياً، والتصحيح بالقيد العكسي فقط',
     ],
   },
   {
@@ -284,14 +289,14 @@ const ROLE_DUTIES: Record<
     name: 'المحاسب المالي',
     codePrefix: 'ACC-...',
     summary:
-      'المرجع المالي للمحطة لمتابعة تحصيل المحصّلين الخمسة ونقد المكتب والمحافظ والحوالات، وإدارة الدفتر المحاسبي والقيد العكسي.',
+      'تم تصميم لوحة المحاسب لتعمل بشكل كامل على جهاز الكمبيوتر — المرجع المالي للمحطة لمتابعة تحصيل المحصّلين الخمسة وحامد الردمي (محاسب / مكتب) والمحافظ والحوالات، وإدارة الدفتر المحاسبي والقيد العكسي.',
     duties: [
       {
         id: 'acc-1',
-        category: 'الدخول والأمان',
-        title: 'الدخول المؤمّن وتحديث كلمة المرور',
+        category: 'بيئة العمل والأمان',
+        title: 'لوحة مكتبية كاملة على الكمبيوتر ودخول مؤمّن',
         detail:
-          'الدخول بكود التفعيل (`ACC-...`) ورمز PIN أو عبر رقم الهاتف وكلمة المرور، مع إمكانية إنشاء أو تغيير كلمة مرور المحاسب بنفسه من داخل اللوحة.',
+          'تم تصميم لوحة المحاسب لتعمل بشكل كامل على جهاز الكمبيوتر (سايدبار ثابت وجداول واسعة لقراءة الكشوفات وسجل السندات بدون سكرول)، مع الدخول بكود التفعيل (`ACC-...`) ورمز PIN أو رقم الهاتف وكلمة المرور وإمكانية تعديلها من الشريط العلوي.',
       },
       {
         id: 'acc-2',
@@ -417,13 +422,61 @@ const ROLE_DUTIES: Record<
   },
 };
 
+interface DashboardScreenshotItem {
+  id: GuideRoleId;
+  roleLabel: string;
+  deviceLabel: string;
+  isDesktop: boolean;
+  title: string;
+  description: string;
+  imageSrc: string;
+  imageAlt: string;
+}
+
+const DASHBOARD_SCREENSHOTS: DashboardScreenshotItem[] = [
+  {
+    id: 'collector',
+    roleLabel: 'المحصّل الميداني',
+    deviceLabel: 'تطبيق الجوال الميداني',
+    isDesktop: false,
+    title: 'شاشة خط السير وتفاصيل المشترك بنظام التابات',
+    description:
+      'بحث سريع برقم المشترك أو آخر 3–4 أرقام، فلتر الشوارع، و4 تابات ثابتة (القراءة، الفاتورة، السداد، الرسائل والسندات) للعمل السريع في الميدان بدون سكرول طويل.',
+    imageSrc: collectorDashboardShot,
+    imageAlt: 'لقطة حقيقية من داخل واجهة المحصل الميداني',
+  },
+  {
+    id: 'manager',
+    roleLabel: 'مدير المحطة',
+    deviceLabel: 'واجهة المدير على الجوال',
+    isDesktop: false,
+    title: 'لوحة المدير — 5 شاشات مستقلة وشريط تنقل سفلي',
+    description:
+      'متابعة لحظية للملخص، تحصيل المحصلين الـ 5 والمحاسب، الفاقد والتوليد والتعرفة، توزيع المشتركين، وإعدادات كشف التأسيس دون تشتيت.',
+    imageSrc: managerDashboardShot,
+    imageAlt: 'لقطة حقيقية من داخل لوحة مدير المحطة',
+  },
+  {
+    id: 'accountant',
+    roleLabel: 'المحاسب المالي',
+    deviceLabel: 'مصممة للعمل بشكل كامل على الكمبيوتر',
+    isDesktop: true,
+    title: 'لوحة المحاسب المكتبية — سايدبار ثابت وجداول واسعة',
+    description:
+      'تم تصميم لوحة المحاسب لتعمل بشكل كامل على جهاز الكمبيوتر لعرض الكروت السبعة وسجل السندات والدفتر المحاسبي والسداد اليدوي في عمودين واضحين بدون سكرول طولي.',
+    imageSrc: accountantDashboardShot,
+    imageAlt: 'لقطة حقيقية من داخل لوحة المحاسب على جهاز الكمبيوتر',
+  },
+];
+
 export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
   mode,
   initialRole = 'collector',
   onEnterApp,
   onClose,
 }) => {
-  const [activeNav, setActiveNav] = useState<'video' | 'sim' | 'duties'>('video');
+  const [activeNav, setActiveNav] = useState<'video' | 'screens' | 'sim' | 'duties'>('video');
+  const [expandedShot, setExpandedShot] = useState<DashboardScreenshotItem | null>(null);
 
   // --- Video Player State ---
   const [sceneIndex, setSceneIndex] = useState(0);
@@ -674,7 +727,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
       .filter((g) => g.duties.length > 0);
   }, [dutiesRole, dutiesSearch]);
 
-  const scrollToSection = (tab: 'video' | 'sim' | 'duties') => {
+  const scrollToSection = (tab: 'video' | 'screens' | 'sim' | 'duties') => {
     setActiveNav(tab);
     const el = document.getElementById(`guide-section-${tab}`);
     if (el) {
@@ -717,6 +770,17 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                 }`}
               >
                 الفيديو التعريفي
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollToSection('screens')}
+                className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                  activeNav === 'screens'
+                    ? 'border-teal-700 text-teal-800'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                صور اللوحات
               </button>
               <button
                 type="button"
@@ -766,33 +830,42 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
           </div>
 
           {/* Mobile quick jump strip */}
-          <div className="flex md:hidden items-center justify-around border-t border-slate-100 bg-slate-50 px-2 py-1.5 text-xs font-bold">
+          <div className="flex md:hidden items-center justify-around border-t border-slate-100 bg-slate-50 px-2 py-1.5 text-[11px] font-bold">
             <button
               type="button"
               onClick={() => scrollToSection('video')}
-              className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${
+              className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
                 activeNav === 'video' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600'
               }`}
             >
-              الفيديو المتحرك
+              الفيديو
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('screens')}
+              className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
+                activeNav === 'screens' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              صور اللوحات
             </button>
             <button
               type="button"
               onClick={() => scrollToSection('sim')}
-              className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${
+              className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
                 activeNav === 'sim' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600'
               }`}
             >
-              المحاكاة التفاعلية
+              المحاكاة
             </button>
             <button
               type="button"
               onClick={() => scrollToSection('duties')}
-              className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${
+              className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
                 activeNav === 'duties' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600'
               }`}
             >
-              المهام والواجبات
+              المهام
             </button>
           </div>
         </header>
@@ -1230,13 +1303,95 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
           </section>
 
           {/* ==========================================================
-              SECTION 2: REAL INTERACTIVE SIMULATION FOR ALL 3 ROLES
+              SECTION 2: REAL DASHBOARD SCREENSHOTS (COLLECTOR / MANAGER / ACCOUNTANT PC)
+             ========================================================== */}
+          <section id="guide-section-screens" className="scroll-mt-24 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+              <div>
+                <h2 className="text-lg sm:text-2xl font-extrabold text-slate-900">
+                  02. لقطات حقيقية من داخل لوحات النظام
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+                  صور حقيقية توضّح شاشات المحصّل الميداني ومدير المحطة، ولوحة المحاسب المصممة للعمل بشكل كامل على جهاز الكمبيوتر
+                </p>
+              </div>
+            </div>
+
+            {/* Highlight banner for Accountant Desktop PC requirement */}
+            <div className="rounded-2xl border border-teal-200 bg-teal-50/70 px-4 py-3 flex items-start sm:items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-teal-700 text-white inline-flex items-center justify-center shrink-0">
+                <Monitor className="w-5 h-5" />
+              </div>
+              <div className="text-xs sm:text-sm text-slate-800 leading-relaxed">
+                <span className="font-extrabold text-teal-900">ملاحظة تشغيل لوحة المحاسب: </span>
+                تم تصميم لوحة المحاسب لتعمل بشكل كامل على <span className="font-extrabold text-slate-900">جهاز الكمبيوتر</span> (شريط جانبي ثابت وعرض مكتبي من عمودين للكشوفات وسجل السندات والدفتر المحاسبي دون الحاجة للتمرير الطولي).
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              {DASHBOARD_SCREENSHOTS.map((shot) => (
+                <article
+                  key={shot.id}
+                  className="bg-white border border-slate-200 rounded-3xl overflow-hidden shadow-sm flex flex-col"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setExpandedShot(shot)}
+                    className="block w-full bg-slate-100 border-b border-slate-200 overflow-hidden cursor-pointer group focus:outline-none"
+                    title="اضغط لتكبير الصورة"
+                  >
+                    <div className="aspect-[16/10] w-full overflow-hidden">
+                      <img
+                        src={shot.imageSrc}
+                        alt={shot.imageAlt}
+                        loading="lazy"
+                        className="w-full h-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.02]"
+                      />
+                    </div>
+                  </button>
+
+                  <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                        <span className="text-teal-800">{shot.roleLabel}</span>
+                        <span className="inline-flex items-center gap-1 text-slate-500">
+                          {shot.isDesktop ? (
+                            <Monitor className="w-3.5 h-3.5 text-teal-700" />
+                          ) : (
+                            <Smartphone className="w-3.5 h-3.5 text-slate-500" />
+                          )}
+                          <span>{shot.deviceLabel}</span>
+                        </span>
+                      </div>
+                      <h3 className="text-sm sm:text-base font-extrabold text-slate-900 leading-snug">
+                        {shot.title}
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        {shot.description}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setExpandedShot(shot)}
+                      className="text-xs font-extrabold text-teal-800 hover:text-teal-950 self-start cursor-pointer"
+                    >
+                      عرض الصورة بالحجم الكامل ←
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+
+          {/* ==========================================================
+              SECTION 3: REAL INTERACTIVE SIMULATION FOR ALL 3 ROLES
              ========================================================== */}
           <section id="guide-section-sim" className="scroll-mt-24 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div>
                 <h2 className="text-lg sm:text-2xl font-extrabold text-slate-900">
-                  02. المحاكاة التفاعلية المضبوطة (جرّب العمل بنفسك)
+                  03. المحاكاة التفاعلية المضبوطة (جرّب العمل بنفسك)
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
                   بيئة تدريب حية تطبق المعادلات والقواعد الفعلية لكل دور قبل الدخول الفعلي
@@ -1960,13 +2115,13 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
           </section>
 
           {/* ==========================================================
-              SECTION 3: COMPLETE DUTIES & OBLIGATIONS (ZERO OMISSIONS)
+              SECTION 4: COMPLETE DUTIES & OBLIGATIONS (ZERO OMISSIONS)
              ========================================================== */}
           <section id="guide-section-duties" className="scroll-mt-24 space-y-5">
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
               <div>
                 <h2 className="text-lg sm:text-2xl font-extrabold text-slate-900">
-                  03. المهام والواجبات الكاملة لكل مستخدم (بدون نقص)
+                  04. المهام والواجبات الكاملة لكل مستخدم (بدون نقص)
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
                   قائمة تفصيلية شاملة لجميع مهام المحصّل والمحاسب ومدير المحطة — اضغط على أي مهمة لتأكيد مراجعتها ({checkedCount} / {totalDutiesCount})
@@ -2108,6 +2263,45 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
           </section>
         </main>
       </div>
+
+      {/* Fullscreen Lightbox for Dashboard Screenshots */}
+      {expandedShot && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setExpandedShot(null)}
+        >
+          <div
+            className="bg-white rounded-3xl border border-slate-200 max-w-4xl w-full overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold text-teal-800">
+                  {expandedShot.roleLabel} · {expandedShot.deviceLabel}
+                </div>
+                <div className="text-sm sm:text-base font-extrabold text-slate-900">
+                  {expandedShot.title}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExpandedShot(null)}
+                aria-label="إغلاق المعاينة"
+                className="w-9 h-9 rounded-xl border border-slate-200 hover:bg-slate-100 inline-flex items-center justify-center text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-100 p-3 sm:p-4 max-h-[75vh] overflow-auto flex items-center justify-center">
+              <img
+                src={expandedShot.imageSrc}
+                alt={expandedShot.imageAlt}
+                className="max-w-full max-h-[68vh] rounded-xl border border-slate-200 object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

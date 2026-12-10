@@ -350,6 +350,7 @@ function StationWorkspace() {
         setStationState((prev) => {
           if (!prev) return prev;
           const next = mergeRealtimeActivityIntoState(prev, activity);
+          stationStateRef.current = next;
           void saveStationLocalState(next);
           return next;
         });
@@ -425,11 +426,11 @@ function StationWorkspace() {
     adminToken || (staffToken && accessRecord),
   );
 
-  const handleUpdateState = (next: StationLocalState) => {
+  const handleUpdateState = useCallback((next: StationLocalState) => {
     stationStateRef.current = next;
     setStationState(next);
     void saveStationLocalState(next);
-  };
+  }, []);
 
   const handleUnifiedAuth = (result: UnifiedLoginResult) => {
     setSuspensionNotice(null);

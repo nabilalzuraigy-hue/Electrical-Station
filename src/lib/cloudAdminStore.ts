@@ -1,5 +1,5 @@
 import { deleteDoc, doc, setDoc } from 'firebase/firestore';
-import { db } from './firebase';
+import { auth, db, isAuthorizedAdminUser } from './firebase';
 
 import {
   clearDeletedCodeTombstone,
@@ -929,7 +929,8 @@ export async function cloudAdminSyncStationState(params: {
   subscribers?: Subscriber[];
   clearAllActivity?: boolean;
 }): Promise<void> {
-  const vault = await loadCloudVault();
+  const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY).catch(() => null);
+  const vault = isVaultNonEmpty(cached) ? normalizeVault(cached) : normalizeVault(null);
   const sid = params.station.stationId;
   vault.stations[sid] = params.station;
   const bucket = vault.stationData[sid] ?? emptyBucket();
@@ -949,19 +950,29 @@ export async function cloudAdminSyncStationState(params: {
     bucket.ledger = {};
   }
   vault.stationData[sid] = bucket;
-  await saveCloudVault(vault);
+  await idbSet(CLOUD_VAULT_CACHE_KEY, vault).catch(() => {});
+
+  if (isAuthorizedAdminUser(auth.currentUser)) {
+    void saveAdminStoreToFirestore(vault).catch(() => false);
+  }
 }
 
 export async function cloudAdminRegisterIssuedCode(codeRec: AccessCodeRecord): Promise<void> {
-  const vault = await loadCloudVault();
+  const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY).catch(() => null);
+  const vault = isVaultNonEmpty(cached) ? normalizeVault(cached) : normalizeVault(null);
   const codeKey = normalizeCode(codeRec.code);
   if (codeKey) {
     vault.codes[codeKey] = codeRec;
-    await saveCloudVault(vault);
+    await idbSet(CLOUD_VAULT_CACHE_KEY, vault).catch(() => {});
+    if (isAuthorizedAdminUser(auth.currentUser)) {
+      void saveAdminStoreToFirestore(vault).catch(() => false);
+    }
   }
 }
 
 export async function cloudAdminHasStationInLocalVault(stationId: string): Promise<boolean> {
+  const cached = await idbGet<CloudAdminVault>(CLOUD_VAULT_CACHE_KEY).catch(() => null);
+  if (cached?.stations?.[stationId]) return true;
   const vault = await loadCloudVault();
   return Boolean(vault.stations[stationId]);
 }
