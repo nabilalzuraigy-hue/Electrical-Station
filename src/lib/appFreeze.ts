@@ -1,5 +1,5 @@
 import { doc, onSnapshot, setDoc, type Unsubscribe } from 'firebase/firestore';
-import { db, getFirebaseAdminIdToken } from './firebase';
+import { db, getFirebaseAdminIdToken, testFirestoreConnection } from './firebase';
 import { idbGet, idbSet } from './indexedDbCache';
 import type { GlobalAppFreezeState } from '../types/station';
 
@@ -45,40 +45,81 @@ export async function fetchGlobalAppFreezeStatus(): Promise<GlobalAppFreezeState
 export function subscribeGlobalAppFreeze(
   onChange: (state: GlobalAppFreezeState) => void,
 ): Unsubscribe {
+  let disposed = false;
+  let unsubSnapshot: Unsubscribe | null = null;
+
   void loadCachedGlobalAppFreeze().then((cached) => {
-    onChange(cached);
+    if (!disposed) onChange(cached);
   });
 
   void fetchGlobalAppFreezeStatus().then((serverState) => {
-    onChange(serverState);
+    if (!disposed) onChange(serverState);
   });
 
-  return onSnapshot(
-    doc(db, 'appConfig', 'global'),
-    (snap) => {
-      if (!snap.exists()) {
-        const next: GlobalAppFreezeState = { ...DEFAULT_STATE };
+  const attachSnapshot = () => {
+    if (disposed || unsubSnapshot) return;
+    unsubSnapshot = onSnapshot(
+      doc(db, 'appConfig', 'global'),
+      (snap) => {
+        if (disposed) return;
+        if (!snap.exists()) {
+          const next: GlobalAppFreezeState = { ...DEFAULT_STATE };
+          void idbSet(FREEZE_CACHE_KEY, next);
+          onChange(next);
+          return;
+        }
+        const d = snap.data() as Record<string, unknown>;
+        const next: GlobalAppFreezeState = {
+          appFrozen: Boolean(d.appFrozen),
+          message:
+            typeof d.message === 'string' && d.message.trim()
+              ? d.message
+              : GLOBAL_APP_FREEZE_MESSAGE,
+          updatedAt: String(d.updatedAt ?? ''),
+          updatedBy: typeof d.updatedBy === 'string' ? d.updatedBy : undefined,
+        };
         void idbSet(FREEZE_CACHE_KEY, next);
         onChange(next);
-        return;
+      },
+      () => {
+        // Ignore transient listener error when offline
+      },
+    );
+  };
+
+  const tryAttachIfReachable = () => {
+    if (disposed || unsubSnapshot) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    void testFirestoreConnection().then((reachable) => {
+      if (reachable && !disposed) {
+        attachSnapshot();
       }
-      const d = snap.data() as Record<string, unknown>;
-      const next: GlobalAppFreezeState = {
-        appFrozen: Boolean(d.appFrozen),
-        message:
-          typeof d.message === 'string' && d.message.trim()
-            ? d.message
-            : GLOBAL_APP_FREEZE_MESSAGE,
-        updatedAt: String(d.updatedAt ?? ''),
-        updatedBy: typeof d.updatedBy === 'string' ? d.updatedBy : undefined,
-      };
-      void idbSet(FREEZE_CACHE_KEY, next);
-      onChange(next);
-    },
-    () => {
-      // Ignore transient listener error when offline
-    },
-  );
+    });
+  };
+
+  tryAttachIfReachable();
+
+  const onOnline = () => {
+    void fetchGlobalAppFreezeStatus().then((serverState) => {
+      if (!disposed) onChange(serverState);
+    });
+    tryAttachIfReachable();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnline);
+  }
+
+  return () => {
+    disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnline);
+    }
+    if (unsubSnapshot) {
+      unsubSnapshot();
+      unsubSnapshot = null;
+    }
+  };
 }
 
 export async function setGlobalAppFreezeAdmin(params: {

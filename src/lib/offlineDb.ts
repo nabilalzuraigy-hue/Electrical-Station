@@ -209,12 +209,18 @@ async function withCloudAdmin<T>(
 // ============================================================
 
 export async function hasLiveExpressBackend(): Promise<boolean> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
   try {
-    const res = await fetch('/api/admin/status');
+    const res = await fetch('/api/admin/status', {
+      ...(controller ? { signal: controller.signal } : {}),
+    });
     const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
     return res.ok && contentType.includes('application/json');
   } catch {
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -994,58 +1000,78 @@ function mergeCloudActivityIntoState(
     ledger?: LedgerEntry[];
   },
 ): StationLocalState {
+  const clearedAt =
+    state.station.foundationalExcelUploaded === false &&
+    state.station.foundationalClearedAt
+      ? String(state.station.foundationalClearedAt)
+      : '';
+  const isAfterClear = (ts?: string) => !clearedAt || String(ts ?? '') > clearedAt;
+
   const rdMap = new Map<string, MeterReading>();
-  activity.readings.forEach((r) =>
-    rdMap.set(r.id, { ...r, syncStatus: 'synced', firestoreSynced: true }),
-  );
-  state.readings.forEach((r) => {
-    const existing = rdMap.get(r.id);
-    if (!existing) {
-      rdMap.set(r.id, r);
-    } else {
-      rdMap.set(r.id, {
-        ...existing,
-        ...r,
-        photoUrl: r.photoUrl || existing.photoUrl || '',
-        hasLocalPhoto: Boolean(r.photoUrl || r.hasLocalPhoto || existing.hasLocalPhoto),
-        syncStatus: r.syncStatus === 'pending' ? 'pending' : 'synced',
-        firestoreSynced: true,
-        serverSynced: r.serverSynced ?? existing.serverSynced,
-      });
-    }
-  });
+  activity.readings
+    .filter((r) => isAfterClear(r.recordedAt))
+    .forEach((r) =>
+      rdMap.set(r.id, { ...r, syncStatus: 'synced', firestoreSynced: true }),
+    );
+  state.readings
+    .filter((r) => isAfterClear(r.recordedAt))
+    .forEach((r) => {
+      const existing = rdMap.get(r.id);
+      if (!existing) {
+        rdMap.set(r.id, r);
+      } else {
+        rdMap.set(r.id, {
+          ...existing,
+          ...r,
+          photoUrl: r.photoUrl || existing.photoUrl || '',
+          hasLocalPhoto: Boolean(r.photoUrl || r.hasLocalPhoto || existing.hasLocalPhoto),
+          syncStatus: r.syncStatus === 'pending' ? 'pending' : 'synced',
+          firestoreSynced: true,
+          serverSynced: r.serverSynced ?? existing.serverSynced,
+        });
+      }
+    });
   const readings = Array.from(rdMap.values()).sort((a, b) =>
     String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
   );
 
   const rcMap = new Map<string, PaymentReceipt>();
-  activity.receipts.forEach((rc) =>
-    rcMap.set(rc.id, { ...rc, syncStatus: 'synced', firestoreSynced: true }),
-  );
-  state.receipts.forEach((rc) => {
-    const existing = rcMap.get(rc.id);
-    if (!existing) {
-      rcMap.set(rc.id, rc);
-    } else {
-      rcMap.set(rc.id, {
-        ...existing,
-        ...rc,
-        syncStatus: rc.syncStatus === 'pending' ? 'pending' : 'synced',
-        firestoreSynced: true,
-        serverSynced: rc.serverSynced ?? existing.serverSynced,
-      });
-    }
-  });
+  activity.receipts
+    .filter((rc) => isAfterClear(rc.paidAt))
+    .forEach((rc) =>
+      rcMap.set(rc.id, { ...rc, syncStatus: 'synced', firestoreSynced: true }),
+    );
+  state.receipts
+    .filter((rc) => isAfterClear(rc.paidAt))
+    .forEach((rc) => {
+      const existing = rcMap.get(rc.id);
+      if (!existing) {
+        rcMap.set(rc.id, rc);
+      } else {
+        rcMap.set(rc.id, {
+          ...existing,
+          ...rc,
+          syncStatus: rc.syncStatus === 'pending' ? 'pending' : 'synced',
+          firestoreSynced: true,
+          serverSynced: rc.serverSynced ?? existing.serverSynced,
+        });
+      }
+    });
   const receipts = Array.from(rcMap.values()).sort((a, b) =>
     String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
   );
 
-  const cloudAlertsSynced = activity.alerts.map((al) => ({
-    ...al,
-    syncStatus: 'synced' as const,
-    firestoreSynced: true,
-  }));
-  const alerts = mergeAlertLists(state.alerts ?? [], cloudAlertsSynced);
+  const cloudAlertsSynced = activity.alerts
+    .filter((al) => isAfterClear(al.createdAt))
+    .map((al) => ({
+      ...al,
+      syncStatus: 'synced' as const,
+      firestoreSynced: true,
+    }));
+  const localAlertsFiltered = (state.alerts ?? []).filter((al) =>
+    isAfterClear(al.createdAt),
+  );
+  const alerts = mergeAlertLists(localAlertsFiltered, cloudAlertsSynced);
 
   const locMap = new Map<string, CollectorLocationRecord>();
   (state.collectorLocations ?? []).forEach((l) => locMap.set(l.collectorCode, l));
@@ -1060,13 +1086,17 @@ function mergeCloudActivityIntoState(
   );
 
   const payments = mergePaymentLists(
-    (activity.payments ?? []).filter((p) => !p.isTest),
-    (state.payments ?? []).filter((p) => !p.isTest),
-  ).filter((p) => !p.isTest);
+    (activity.payments ?? []).filter((p) => !p.isTest && isAfterClear(p.paidAt)),
+    (state.payments ?? []).filter((p) => !p.isTest && isAfterClear(p.paidAt)),
+  ).filter((p) => !p.isTest && isAfterClear(p.paidAt));
   const ledger = mergeLedgerLists(
-    (activity.ledger ?? []).filter((l) => !l.isTest),
-    (state.ledger ?? []).filter((l) => !l.isTest),
-  ).filter((l) => !l.isTest);
+    (activity.ledger ?? []).filter(
+      (l) => !l.isTest && isAfterClear(l.date || l.createdAt),
+    ),
+    (state.ledger ?? []).filter(
+      (l) => !l.isTest && isAfterClear(l.date || l.createdAt),
+    ),
+  ).filter((l) => !l.isTest && isAfterClear(l.date || l.createdAt));
 
   const subscribers = reconcileSubscribersWithFullLedger({
     subscribers: state.subscribers,
@@ -1325,19 +1355,40 @@ export function mergeRealtimeActivityIntoState(
     );
   }
 
+  const clearCutoff =
+    nextStation.foundationalExcelUploaded === false && nextClearedAt
+      ? nextClearedAt
+      : '';
+  const isPostClear = (ts?: string) => !clearCutoff || String(ts ?? '') > clearCutoff;
+
   const baseState: StationLocalState = {
     ...local,
     station: nextStation,
     subscribers: baseSubscribers,
+    readings: stationClearedNow
+      ? local.readings.filter((r) => isPostClear(r.recordedAt))
+      : local.readings,
+    receipts: stationClearedNow
+      ? local.receipts.filter((rc) => isPostClear(rc.paidAt))
+      : local.receipts,
+    alerts: stationClearedNow
+      ? (local.alerts ?? []).filter((al) => isPostClear(al.createdAt))
+      : local.alerts,
+    payments: stationClearedNow
+      ? (local.payments ?? []).filter((p) => isPostClear(p.paidAt))
+      : local.payments,
+    ledger: stationClearedNow
+      ? (local.ledger ?? []).filter((l) => isPostClear(l.date || l.createdAt))
+      : local.ledger,
   };
 
   const mergedPartial = mergeCloudActivityIntoState(baseState, {
-    readings: activity.readings ?? local.readings,
-    receipts: activity.receipts ?? local.receipts,
-    alerts: activity.alerts ?? (local.alerts ?? []),
+    readings: activity.readings ?? baseState.readings,
+    receipts: activity.receipts ?? baseState.receipts,
+    alerts: activity.alerts ?? (baseState.alerts ?? []),
     collectorLocations: activity.collectorLocations ?? (local.collectorLocations ?? []),
-    payments: activity.payments ?? (local.payments ?? []),
-    ledger: activity.ledger ?? (local.ledger ?? []),
+    payments: activity.payments ?? (baseState.payments ?? []),
+    ledger: activity.ledger ?? (baseState.ledger ?? []),
   });
 
   let nextCollectors = local.collectors;
@@ -3930,6 +3981,18 @@ export async function runSilentQueueSync(params: {
     }
 
     let currentState = latestLocal;
+    const initialClearedAt = String(latestLocal.station.foundationalClearedAt ?? '');
+    const initialUploadedAt = String(latestLocal.station.foundationalExcelUploadedAt ?? '');
+
+    const hasNewerLifecycleMutation = async () => {
+      const check = await loadStationLocalState(params.stationId);
+      if (!check) return false;
+      return (
+        String(check.station.foundationalClearedAt ?? '') !== initialClearedAt ||
+        String(check.station.foundationalExcelUploadedAt ?? '') !== initialUploadedAt
+      );
+    };
+
     const pendingStateCount = countPendingQueueItems(currentState);
     if (pendingStateCount > 0) {
       const result = await syncStationPendingBatches({
@@ -3941,24 +4004,28 @@ export async function runSilentQueueSync(params: {
         managerCode: params.managerCode || currentState.station.licenseCode,
       });
       currentState = result.updatedState;
-      params.onStateSynced?.(currentState);
+      if (!(await hasNewerLifecycleMutation())) {
+        params.onStateSynced?.(currentState);
+      }
     }
 
     let remainingAccounting = 0;
     if (params.role === 'accountant' || params.role === 'manager') {
-      const accPendingBefore = await countPendingAccountingLocal(params.stationId);
-      if (accPendingBefore > 0) {
-        const accRes = await syncPendingAccountantQueue({
-          stationId: params.stationId,
-          staffToken: params.staffToken,
-          accountantId: params.accountantId,
-          accountantCode: params.accountantCode,
-          managerCode: params.managerCode || currentState.station.licenseCode,
-          localSubscribers: currentState.subscribers,
-        });
-        remainingAccounting = accRes.remainingCount;
-        if (accRes.syncedCount > 0) {
-          params.onStateSynced?.(currentState);
+      if (!(await hasNewerLifecycleMutation())) {
+        const accPendingBefore = await countPendingAccountingLocal(params.stationId);
+        if (accPendingBefore > 0) {
+          const accRes = await syncPendingAccountantQueue({
+            stationId: params.stationId,
+            staffToken: params.staffToken,
+            accountantId: params.accountantId,
+            accountantCode: params.accountantCode,
+            managerCode: params.managerCode || currentState.station.licenseCode,
+            localSubscribers: currentState.subscribers,
+          });
+          remainingAccounting = accRes.remainingCount;
+          if (accRes.syncedCount > 0 && !(await hasNewerLifecycleMutation())) {
+            params.onStateSynced?.(currentState);
+          }
         }
       }
     }

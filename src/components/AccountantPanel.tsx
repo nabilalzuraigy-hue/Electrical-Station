@@ -232,6 +232,20 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     };
   }, [state.station.stationId]);
 
+  useEffect(() => {
+    if (
+      state.station.foundationalExcelUploaded === false &&
+      state.station.foundationalClearedAt
+    ) {
+      const cutoff = String(state.station.foundationalClearedAt);
+      setPayments((prev) => prev.filter((p) => String(p.paidAt ?? '') > cutoff));
+      setLedgerEntries((prev) =>
+        prev.filter((l) => String(l.date || l.createdAt || '') > cutoff),
+      );
+      lastAccSyncSigRef.current = '';
+    }
+  }, [state.station.foundationalClearedAt, state.station.foundationalExcelUploaded]);
+
   const accShortName =
     stripOfficeRoleSuffix(accProfile.name) || 'حامد الردمي';
   const accOfficeFullTitle = formatOfficeAccountantDisplayName(accShortName);

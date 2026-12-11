@@ -292,6 +292,20 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     };
   }, [state.station.stationId, isOnline, staffToken]);
 
+  useEffect(() => {
+    if (
+      state.station.foundationalExcelUploaded === false &&
+      state.station.foundationalClearedAt
+    ) {
+      const cutoff = String(state.station.foundationalClearedAt);
+      setStationPayments((prev) => prev.filter((p) => String(p.paidAt ?? '') > cutoff));
+      setStationLedger((prev) =>
+        prev.filter((l) => String(l.date || l.createdAt || '') > cutoff),
+      );
+      lastReconciledPushSigRef.current = '';
+    }
+  }, [state.station.foundationalClearedAt, state.station.foundationalExcelUploaded]);
+
   const mergedPayments = useMemo(
     () =>
       mergePaymentLists(stationPayments, state.payments ?? []).filter(

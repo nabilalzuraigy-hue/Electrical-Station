@@ -49,9 +49,7 @@ import {
   formatCompactYer,
   formatKwh,
   formatYer,
-  getConfiguredSmsGatewayUrl,
-  sendDirectStationSms,
-  setConfiguredSmsGatewayUrl,
+  getSmsInvoiceUrl,
 } from '../lib/formatters';
 import {
   fetchStationAccountingInitial,
@@ -228,10 +226,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [selectedSmsType, setSelectedSmsType] = useState<'reading' | 'payment' | 'reminder'>('reading');
   const [copiedInvoice, setCopiedInvoice] = useState(false);
-  const [sendingSms, setSendingSms] = useState(false);
-  const [smsStatusMsg, setSmsStatusMsg] = useState<string | null>(null);
-  const [smsGatewayConfigOpen, setSmsGatewayConfigOpen] = useState(false);
-  const [smsGatewayUrlInput, setSmsGatewayUrlInput] = useState(() => getConfiguredSmsGatewayUrl());
   const [activeDetailTab, setActiveDetailTab] = useState<'reading' | 'invoice' | 'payment' | 'messages'>('reading');
   const [photoOptionsOpen, setPhotoOptionsOpen] = useState(false);
   const [receiptsAccordionOpen, setReceiptsAccordionOpen] = useState(false);
@@ -253,6 +247,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
   const onUpdateStateRef = useRef(onUpdateState);
   onUpdateStateRef.current = onUpdateState;
+  const rawStateRef = useRef(state);
+  rawStateRef.current = state;
   const stateRef = useRef(state);
   stateRef.current = state;
   const onTriggerSilentSyncRef = useRef(onTriggerSilentSync);
@@ -403,9 +399,23 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const lastCollectorSyncSigRef = useRef<string>('');
 
   useEffect(() => {
+    if (
+      state.station.foundationalExcelUploaded === false &&
+      state.station.foundationalClearedAt
+    ) {
+      const cutoff = String(state.station.foundationalClearedAt);
+      setCollectorPayments((prev) => prev.filter((p) => String(p.paidAt ?? '') > cutoff));
+      setCollectorLedger((prev) =>
+        prev.filter((l) => String(l.date || l.createdAt || '') > cutoff),
+      );
+      lastCollectorSyncSigRef.current = '';
+    }
+  }, [state.station.foundationalClearedAt, state.station.foundationalExcelUploaded]);
+
+  useEffect(() => {
     if (mergedCollectorPayments.length === 0 && mergedCollectorLedger.length === 0) return;
-    const current = stateRef.current;
-    const origById = new Map(current.subscribers.map((s) => [s.id, s]));
+    const rawCurrent = rawStateRef.current;
+    const origById = new Map(rawCurrent.subscribers.map((s) => [s.id, s]));
     const changedParts: string[] = [];
     for (let i = 0; i < effectiveSubscribers.length; i++) {
       const rec = effectiveSubscribers[i];
@@ -418,12 +428,15 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         changedParts.push(`${rec.id}:${rec.previousDebtYer}:${rec.creditBalanceYer ?? 0}`);
       }
     }
-    if (changedParts.length > 0) {
-      const sig = `${current.station.stationId}:${changedParts.join('|')}`;
+    const payLenDiff =
+      mergedCollectorPayments.length !== (rawCurrent.payments ?? []).length ||
+      mergedCollectorLedger.length !== (rawCurrent.ledger ?? []).length;
+    if (changedParts.length > 0 || payLenDiff) {
+      const sig = `${rawCurrent.station.stationId}:${changedParts.join('|')}:${mergedCollectorPayments.length}:${mergedCollectorLedger.length}`;
       if (lastCollectorSyncSigRef.current === sig) return;
       lastCollectorSyncSigRef.current = sig;
       const next = {
-        ...current,
+        ...rawCurrent,
         subscribers: effectiveSubscribers,
         payments: mergedCollectorPayments,
         ledger: mergedCollectorLedger,
@@ -2915,35 +2928,26 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                           </p>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <button
-                              type="button"
-                              disabled={sendingSms}
-                              onClick={() => {
+                            <a
+                              href={
+                                selectedSubscriber.phone?.trim()
+                                  ? getSmsInvoiceUrl(selectedSubscriber.phone, smsMessageText)
+                                  : undefined
+                              }
+                              onClick={(e) => {
                                 if (!selectedSubscriber.phone?.trim()) {
-                                  setSmsStatusMsg('لا يوجد رقم هاتف مسجل لهذا المشترك.');
-                                  return;
+                                  e.preventDefault();
                                 }
-                                setSendingSms(true);
-                                setSmsStatusMsg(null);
-                                void sendDirectStationSms(selectedSubscriber.phone, smsMessageText)
-                                  .then((res) => {
-                                    if (!res.success) {
-                                      setSmsStatusMsg('تعذر الإرسال: تأكد من رقم هاتف المشترك.');
-                                    } else if (res.method === 'android_native_sms' || res.method === 'local_sms_gateway') {
-                                      setSmsStatusMsg('تم إرسال الرسالة مباشرة من شريحة المحطة بنجاح.');
-                                    } else {
-                                      setSmsStatusMsg('تم تحويل الرسالة إلى تطبيق الرسائل في الجوال للإرسال.');
-                                    }
-                                  })
-                                  .finally(() => {
-                                    setSendingSms(false);
-                                  });
                               }}
-                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                              className={`min-h-[46px] px-4 py-2 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 ${
+                                selectedSubscriber.phone?.trim()
+                                  ? 'bg-slate-900 hover:bg-slate-800 cursor-pointer'
+                                  : 'bg-slate-400 cursor-not-allowed'
+                              }`}
                             >
                               <MessageSquare className="w-4 h-4" />
-                              {sendingSms ? 'جاري الإرسال...' : 'إرسال رسالة SMS مباشرة'}
-                            </button>
+                              إرسال رسالة SMS
+                            </a>
                             <button
                               type="button"
                               onClick={copyInvoice}
@@ -2952,45 +2956,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                               <Copy className="w-4 h-4" />
                               {copiedInvoice ? 'تم النسخ' : 'نسخ نص الفاتورة'}
                             </button>
-                          </div>
-
-                          {smsStatusMsg && (
-                            <div className="text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2">
-                              {smsStatusMsg}
-                            </div>
-                          )}
-
-                          <div className="pt-1 border-t border-slate-100">
-                            <button
-                              type="button"
-                              onClick={() => setSmsGatewayConfigOpen((v) => !v)}
-                              className="text-[11px] font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
-                            >
-                              {smsGatewayConfigOpen ? 'إخفاء إعداد بوابة SMS المباشرة' : 'إعداد رابط وسيط SMS Gateway (للإرسال المباشر من الويب)'}
-                            </button>
-                            {smsGatewayConfigOpen && (
-                              <div className="mt-2 flex flex-col sm:flex-row gap-2">
-                                <input
-                                  type="url"
-                                  dir="ltr"
-                                  value={smsGatewayUrlInput}
-                                  onChange={(e) => setSmsGatewayUrlInput(e.target.value)}
-                                  placeholder="http://localhost:8080/sms"
-                                  className="flex-1 px-3 py-1.5 text-xs font-mono-nums bg-slate-50 border border-slate-300 rounded-lg"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setConfiguredSmsGatewayUrl(smsGatewayUrlInput);
-                                    setSmsStatusMsg('تم حفظ عنوان بوابة الإرسال المباشر بنجاح.');
-                                    setSmsGatewayConfigOpen(false);
-                                  }}
-                                  className="px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold rounded-lg cursor-pointer"
-                                >
-                                  حفظ الرابط
-                                </button>
-                              </div>
-                            )}
                           </div>
                         </div>
                       ) : (

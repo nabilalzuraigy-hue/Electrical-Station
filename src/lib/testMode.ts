@@ -1502,7 +1502,7 @@ export async function uploadFoundationalSubscribersToStation(params: {
             foundationalExcelUploadedAt: nowIso,
           }),
         },
-        8000,
+        5000,
       );
       if (resp && resp.headers.get('content-type')?.includes('application/json') && !resp.ok) {
         const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -1545,75 +1545,81 @@ export async function uploadFoundationalSubscribersToStation(params: {
   // Sync station lifecycle flags & subscribers to Firestore with bounded timeouts and writeBatch
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
-      await writeManagerStationLifecycleFlags({
-        station: nextStation,
-        managerCode: mgrCode,
-        flags: {
-          officialModeStarted: true,
-          testModeCleared: true,
-          foundationalExcelUploaded: true,
-          foundationalExcelUploadedAt: nowIso,
-          clearFoundationalClearedAt: true,
-        },
-        throwOnError: false,
-      });
-
-      const existingSnap = await withTimeout(
-        getDocs(collection(db, 'stations', safeStationId, 'subscribers')),
-        5000,
-        null,
-      );
-      if (existingSnap && !existingSnap.empty) {
-        const newIdSet = new Set(syncedSubs.map((s) => getSafeDocId(s.id)));
-        const staleRefs = existingSnap.docs
-          .filter((d) => !newIdSet.has(d.id))
-          .map((d) => d.ref);
-        const DEL_BATCH = 350;
-        for (let i = 0; i < staleRefs.length; i += DEL_BATCH) {
-          const slice = staleRefs.slice(i, i + DEL_BATCH);
-          const batch = writeBatch(db);
-          slice.forEach((ref) => batch.delete(ref));
-          await withTimeout(batch.commit().then(() => true), 6000, false);
-        }
-      }
-
-      const WRITE_BATCH = 350;
-      for (let i = 0; i < syncedSubs.length; i += WRITE_BATCH) {
-        const chunk = syncedSubs.slice(i, i + WRITE_BATCH);
-        const batch = writeBatch(db);
-        chunk.forEach((sub) => {
-          const cleanName = String(sub.subscriberName ?? '').trim().slice(0, 120);
-          const safeName =
-            cleanName.length >= 2
-              ? cleanName
-              : (cleanName || `مشترك ${sub.subscriberNumber || ''}`).padEnd(2, '.');
-          const prevRd = Math.max(0, Number(sub.previousReading) || 0);
-          const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
-          const subRef = doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id));
-          batch.set(
-            subRef,
-            {
-              subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
-              meterNumber: String(sub.meterNumber ?? '').slice(0, 40),
-              needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
-              needsMeterReview: Boolean(sub.needsMeterReview),
-              subscriberName: safeName,
-              phone: String(sub.phone ?? '').slice(0, 25),
-              previousReading: prevRd,
-              currentReading: curRd,
-              ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
-              previousDebtYer: Math.max(0, Number(sub.previousDebtYer) || 0),
-              creditBalanceYer: Math.max(0, Number(sub.creditBalanceYer) || 0),
-              zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
-              sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
-              updatedAt: serverTimestamp(),
-              ...(mgrCode ? { managerCode: mgrCode } : {}),
+      await withTimeout(
+        (async () => {
+          await writeManagerStationLifecycleFlags({
+            station: nextStation,
+            managerCode: mgrCode,
+            flags: {
+              officialModeStarted: true,
+              testModeCleared: true,
+              foundationalExcelUploaded: true,
+              foundationalExcelUploadedAt: nowIso,
+              clearFoundationalClearedAt: true,
             },
-            { merge: true },
+            throwOnError: false,
+          });
+
+          const existingSnap = await withTimeout(
+            getDocs(collection(db, 'stations', safeStationId, 'subscribers')),
+            4000,
+            null,
           );
-        });
-        await withTimeout(batch.commit().then(() => true), 8000, false);
-      }
+          if (existingSnap && !existingSnap.empty) {
+            const newIdSet = new Set(syncedSubs.map((s) => getSafeDocId(s.id)));
+            const staleRefs = existingSnap.docs
+              .filter((d) => !newIdSet.has(d.id))
+              .map((d) => d.ref);
+            const DEL_BATCH = 350;
+            for (let i = 0; i < staleRefs.length; i += DEL_BATCH) {
+              const slice = staleRefs.slice(i, i + DEL_BATCH);
+              const batch = writeBatch(db);
+              slice.forEach((ref) => batch.delete(ref));
+              await withTimeout(batch.commit().then(() => true), 4500, false);
+            }
+          }
+
+          const WRITE_BATCH = 350;
+          for (let i = 0; i < syncedSubs.length; i += WRITE_BATCH) {
+            const chunk = syncedSubs.slice(i, i + WRITE_BATCH);
+            const batch = writeBatch(db);
+            chunk.forEach((sub) => {
+              const cleanName = String(sub.subscriberName ?? '').trim().slice(0, 120);
+              const safeName =
+                cleanName.length >= 2
+                  ? cleanName
+                  : (cleanName || `مشترك ${sub.subscriberNumber || ''}`).padEnd(2, '.');
+              const prevRd = Math.max(0, Number(sub.previousReading) || 0);
+              const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
+              const subRef = doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id));
+              batch.set(
+                subRef,
+                {
+                  subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
+                  meterNumber: String(sub.meterNumber ?? '').slice(0, 40),
+                  needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
+                  needsMeterReview: Boolean(sub.needsMeterReview),
+                  subscriberName: safeName,
+                  phone: String(sub.phone ?? '').slice(0, 25),
+                  previousReading: prevRd,
+                  currentReading: curRd,
+                  ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
+                  previousDebtYer: Math.max(0, Number(sub.previousDebtYer) || 0),
+                  creditBalanceYer: Math.max(0, Number(sub.creditBalanceYer) || 0),
+                  zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
+                  sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
+                  updatedAt: serverTimestamp(),
+                  ...(mgrCode ? { managerCode: mgrCode } : {}),
+                },
+                { merge: true },
+              );
+            });
+            await withTimeout(batch.commit().then(() => true), 5000, false);
+          }
+        })(),
+        9000,
+        undefined,
+      );
     } catch {
       // ignore non-critical Firestore sync errors if local/server vault saved
     }
@@ -1652,7 +1658,7 @@ export async function deleteFoundationalSubscribersFromStation(params: {
           Authorization: `Bearer ${params.staffToken}`,
         },
       },
-      7000,
+      4500,
     );
     if (resp && resp.headers.get('content-type')?.includes('application/json') && !resp.ok) {
       const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -1708,46 +1714,48 @@ export async function deleteFoundationalSubscribersFromStation(params: {
   // then wipe all 7 subcollections in parallel batches within a bounded timeout so UI never hangs.
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
-      await writeManagerStationLifecycleFlags({
-        station: nextStation,
-        managerCode: mgrCode,
-        flags: {
-          officialModeStarted: Boolean(nextStation.officialModeStarted),
-          testModeCleared: Boolean(nextStation.testModeCleared),
-          foundationalExcelUploaded: false,
-          clearFoundationalUploadedAt: true,
-          foundationalClearedAt: nowIso,
-        },
-        throwOnError: false,
-      });
-
-      const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
       await withTimeout(
-        Promise.all(
-          subCols.map(async (colName) => {
-            const snap = await withTimeout(
-              getDocs(collection(db, 'stations', safeStationId, colName)),
-              4500,
-              null,
-            );
-            if (!snap || snap.empty) return;
-            const DEL_BATCH = 350;
-            for (let i = 0; i < snap.docs.length; i += DEL_BATCH) {
-              const slice = snap.docs.slice(i, i + DEL_BATCH);
-              const batch = writeBatch(db);
-              slice.forEach((d) => batch.delete(d.ref));
-              const ok = await withTimeout(batch.commit().then(() => true), 5000, false);
-              if (!ok) {
-                await withTimeout(
-                  Promise.all(slice.map((d) => deleteDoc(d.ref).catch(() => {}))),
-                  3000,
-                  undefined,
-                );
+        (async () => {
+          await writeManagerStationLifecycleFlags({
+            station: nextStation,
+            managerCode: mgrCode,
+            flags: {
+              officialModeStarted: Boolean(nextStation.officialModeStarted),
+              testModeCleared: Boolean(nextStation.testModeCleared),
+              foundationalExcelUploaded: false,
+              clearFoundationalUploadedAt: true,
+              foundationalClearedAt: nowIso,
+            },
+            throwOnError: false,
+          });
+
+          const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
+          await Promise.all(
+            subCols.map(async (colName) => {
+              const snap = await withTimeout(
+                getDocs(collection(db, 'stations', safeStationId, colName)),
+                3500,
+                null,
+              );
+              if (!snap || snap.empty) return;
+              const DEL_BATCH = 350;
+              for (let i = 0; i < snap.docs.length; i += DEL_BATCH) {
+                const slice = snap.docs.slice(i, i + DEL_BATCH);
+                const batch = writeBatch(db);
+                slice.forEach((d) => batch.delete(d.ref));
+                const ok = await withTimeout(batch.commit().then(() => true), 4000, false);
+                if (!ok) {
+                  await withTimeout(
+                    Promise.all(slice.map((d) => deleteDoc(d.ref).catch(() => {}))),
+                    2500,
+                    undefined,
+                  );
+                }
               }
-            }
-          }),
-        ),
-        9000,
+            }),
+          );
+        })(),
+        7500,
         undefined,
       );
     } catch {

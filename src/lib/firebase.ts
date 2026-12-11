@@ -11,7 +11,9 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  disableNetwork,
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
@@ -45,7 +47,7 @@ function createFirestoreClient(): Firestore {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
         ignoreUndefinedProperties: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
@@ -59,6 +61,18 @@ function createFirestoreClient(): Firestore {
 }
 
 export const db = createFirestoreClient();
+
+if (typeof window !== 'undefined') {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    void disableNetwork(db).catch(() => {});
+  }
+  window.addEventListener('offline', () => {
+    void disableNetwork(db).catch(() => {});
+  });
+  window.addEventListener('online', () => {
+    void enableNetwork(db).catch(() => {});
+  });
+}
 
 export function isAuthorizedAdminUser(user: User | null | undefined): boolean {
   if (!user || !user.email) return false;
@@ -175,33 +189,45 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+let inFlightConnectionTest: Promise<boolean> | null = null;
+
 export async function testFirestoreConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
-  try {
-    const check = getDocFromServer(doc(db, 'test', 'connection'));
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('timeout')), 4000),
-    );
-    await Promise.race([check, timeout]);
-    return true;
-  } catch (error) {
-    const code =
-      typeof error === 'object' && error !== null && 'code' in error
-        ? String((error as { code?: unknown }).code ?? '')
-        : '';
-    const msg = error instanceof Error ? error.message : String(error);
-    if (
-      code === 'unavailable' ||
-      msg.includes('timeout') ||
-      msg.includes('the client is offline') ||
-      msg.includes('Could not reach Cloud Firestore backend')
-    ) {
-      return false;
-    }
-    return true;
+  if (inFlightConnectionTest) {
+    return inFlightConnectionTest;
   }
+  inFlightConnectionTest = (async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const check = getDocFromServer(doc(db, 'test', 'connection'));
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), 4000);
+      });
+      await Promise.race([check, timeout]);
+      return true;
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code ?? '')
+          : '';
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        code === 'unavailable' ||
+        msg.includes('timeout') ||
+        msg.includes('the client is offline') ||
+        msg.includes('Could not reach Cloud Firestore backend')
+      ) {
+        return false;
+      }
+      return true;
+    } finally {
+      if (timer) clearTimeout(timer);
+      inFlightConnectionTest = null;
+    }
+  })();
+  return inFlightConnectionTest;
 }
 
 export function formatFirestoreUserMessage(

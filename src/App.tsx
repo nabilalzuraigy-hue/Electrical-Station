@@ -36,6 +36,7 @@ import {
   SUSPENDED_STAFF_MESSAGE,
   subscribeGlobalAppFreeze,
 } from './lib/appFreeze';
+import { saveStationAccountingLocal } from './lib/accountant';
 import { processPendingMatchQueue } from './lib/silentMatchQueue';
 import {
   applyTariffSettingsToState,
@@ -270,6 +271,7 @@ function StationWorkspace() {
         ? access.code
         : undefined);
 
+    const syncEpoch = mutationEpochRef.current;
     void runSilentQueueSync({
       stationId: st.station.stationId,
       staffToken: token,
@@ -279,6 +281,7 @@ function StationWorkspace() {
       accountantCode: resolvedAccountantCode,
       managerCode: st.station.licenseCode,
       onStateSynced: (updated) => {
+        if (mutationEpochRef.current !== syncEpoch) return;
         stationStateRef.current = updated;
         setStationState(updated);
         setCloudSyncTick((t) => t + 1);
@@ -305,6 +308,9 @@ function StationWorkspace() {
 
   // Single unified onSnapshot listener per active role
   useEffect(() => {
+    if (!isOnline) {
+      return;
+    }
     if (adminToken) {
       void runSilentGlobalCloudSync();
       const unsubAdmin = subscribeRoleRealtimeSync({
@@ -375,13 +381,35 @@ function StationWorkspace() {
         schedulePersistStationState();
       },
       onActivityUpdate: (activity) => {
+        const prevCleared = stationStateRef.current?.station?.foundationalClearedAt ?? '';
+        let clearedChanged = false;
+        let clearedStationId = '';
+        let clearedPayments: NonNullable<StationLocalState['payments']> = [];
+        let clearedLedger: NonNullable<StationLocalState['ledger']> = [];
         setStationState((prev) => {
           if (!prev) return prev;
           const next = mergeRealtimeActivityIntoState(prev, activity);
           stationStateRef.current = next;
+          if (
+            next.station.foundationalExcelUploaded === false &&
+            next.station.foundationalClearedAt &&
+            next.station.foundationalClearedAt !== prevCleared
+          ) {
+            clearedChanged = true;
+            clearedStationId = next.station.stationId;
+            clearedPayments = next.payments ?? [];
+            clearedLedger = next.ledger ?? [];
+          }
           return next;
         });
         schedulePersistStationState();
+        if (clearedChanged && clearedStationId) {
+          void saveStationAccountingLocal(clearedStationId, {
+            payments: clearedPayments,
+            ledger: clearedLedger,
+          });
+          setCloudSyncTick((t) => t + 1);
+        }
       },
       onCollectorAccessUpdate: (update) => {
         if (accessRecordRef.current?.role !== 'collector') return;
@@ -442,6 +470,7 @@ function StationWorkspace() {
       unsubStaff();
     };
   }, [
+    isOnline,
     adminToken,
     staffToken,
     accessRecord?.role,

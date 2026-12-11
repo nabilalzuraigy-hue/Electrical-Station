@@ -60,6 +60,50 @@ function getSafeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || `id_${Date.now()}`;
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 8000,
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function getDocServerWithFallback(
   ref: ReturnType<typeof doc>,
   timeoutMs = 4500,
@@ -584,19 +628,23 @@ export async function recordManualPayment(params: {
   let serverSaved = false;
   if (!isCloudOnly && params.staffToken) {
     try {
-      const resp = await fetch(`/api/stations/${encodeURIComponent(safeStationId)}/payments`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.staffToken}`,
+      const resp = await fetchWithTimeout(
+        `/api/stations/${encodeURIComponent(safeStationId)}/payments`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.staffToken}`,
+          },
+          body: JSON.stringify({
+            payment,
+            ledgerEntry,
+            updatedDebtYer: debtAfter,
+            updatedCreditBalanceYer: creditAfter,
+          }),
         },
-        body: JSON.stringify({
-          payment,
-          ledgerEntry,
-          updatedDebtYer: debtAfter,
-          updatedCreditBalanceYer: creditAfter,
-        }),
-      });
+        7500,
+      );
       if (resp.ok) {
         serverSaved = true;
       } else if (resp.status === 409) {
@@ -915,19 +963,23 @@ export async function createReversingPaymentEntry(params: {
 
   let serverSaved = false;
   if (!isCloudOnly && params.staffToken) {
-    const resp = await fetch(`/api/stations/${encodeURIComponent(safeStationId)}/ledger/reverse`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.staffToken}`,
+    const resp = await fetchWithTimeout(
+      `/api/stations/${encodeURIComponent(safeStationId)}/ledger/reverse`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          reversalPayment,
+          ledgerEntry,
+          updatedDebtYer: debtAfter,
+          updatedCreditBalanceYer: Math.round(creditBal),
+        }),
       },
-      body: JSON.stringify({
-        reversalPayment,
-        ledgerEntry,
-        updatedDebtYer: debtAfter,
-        updatedCreditBalanceYer: Math.round(creditBal),
-      }),
-    }).catch(() => null);
+      7500,
+    ).catch(() => null);
     if (resp?.ok) {
       serverSaved = true;
     }
@@ -1024,7 +1076,7 @@ export async function updateSubscriberMeterOnly(params: {
 
   let serverSaved = false;
   if (!isCloudOnly && params.staffToken) {
-    const resp = await fetch(
+    const resp = await fetchWithTimeout(
       `/api/stations/${encodeURIComponent(safeStationId)}/subscribers/${encodeURIComponent(target.id)}/meter`,
       {
         method: 'PATCH',
@@ -1034,6 +1086,7 @@ export async function updateSubscriberMeterOnly(params: {
         },
         body: JSON.stringify({ meterNumber: cleanMeter }),
       },
+      7500,
     ).catch(() => null);
     if (resp?.ok) {
       serverSaved = true;
@@ -1175,22 +1228,26 @@ export async function createRealSubscriberAsStaff(params: {
 
   let serverSaved = false;
   if (!isCloudOnly && params.staffToken) {
-    const resp = await fetch(`/api/stations/${encodeURIComponent(safeStationId)}/subscribers`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.staffToken}`,
+    const resp = await fetchWithTimeout(
+      `/api/stations/${encodeURIComponent(safeStationId)}/subscribers`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.staffToken}`,
+        },
+        body: JSON.stringify({
+          subscriberNumber: created.subscriberNumber,
+          subscriberName: created.subscriberName,
+          meterNumber: created.meterNumber,
+          phone: created.phone,
+          zoneStreet: created.zoneStreet,
+          previousReading: created.previousReading,
+          previousDebtYer: created.previousDebtYer,
+        }),
       },
-      body: JSON.stringify({
-        subscriberNumber: created.subscriberNumber,
-        subscriberName: created.subscriberName,
-        meterNumber: created.meterNumber,
-        phone: created.phone,
-        zoneStreet: created.zoneStreet,
-        previousReading: created.previousReading,
-        previousDebtYer: created.previousDebtYer,
-      }),
-    }).catch(() => null);
+      7500,
+    ).catch(() => null);
     if (resp && !resp.ok && resp.headers.get('content-type')?.includes('json')) {
       const errData = (await resp.json().catch(() => ({}))) as { error?: string };
       if (errData.error) throw new Error(errData.error);
@@ -1792,8 +1849,8 @@ export async function createOrUpdateAccountantInCloud(params: {
     updatedAt: nowIso,
   };
 
-  if (params.staffToken) {
-    const resp = await fetch(
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    const resp = await fetchWithTimeout(
       `/api/stations/${encodeURIComponent(safeStationId)}/accountants`,
       {
         method: 'POST',
@@ -1808,6 +1865,7 @@ export async function createOrUpdateAccountantInCloud(params: {
           active: profile.active,
         }),
       },
+      7500,
     ).catch(() => null);
     if (resp && !resp.ok && resp.headers.get('content-type')?.includes('json')) {
       const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -1889,8 +1947,8 @@ export async function toggleAccountantActiveStatus(params: {
     updatedAt: nowIso,
   };
 
-  if (params.staffToken) {
-    await fetch(
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    await fetchWithTimeout(
       `/api/stations/${encodeURIComponent(safeStationId)}/accountants/${encodeURIComponent(params.accountant.id)}`,
       {
         method: 'PATCH',
@@ -1900,6 +1958,7 @@ export async function toggleAccountantActiveStatus(params: {
         },
         body: JSON.stringify({ active: params.active }),
       },
+      7500,
     ).catch(() => {});
   }
 
@@ -2039,7 +2098,7 @@ export async function issueAccountantActivationCode(params: {
   let issuedCode = params.existingActivationCode?.trim().toUpperCase() || '';
 
   if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
-    const resp = await fetch(
+    const resp = await fetchWithTimeout(
       `/api/stations/${encodeURIComponent(safeStationId)}/accountants/issue-code`,
       {
         method: 'POST',
@@ -2054,6 +2113,7 @@ export async function issueAccountantActivationCode(params: {
           password: params.password || '',
         }),
       },
+      7500,
     ).catch(() => null);
 
     if (resp) {
@@ -2223,7 +2283,7 @@ export async function setAccountantPasswordBySelf(params: {
 
   let updatedFromServer: AccountantProfile | null = null;
   if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
-    const resp = await fetch(
+    const resp = await fetchWithTimeout(
       `/api/stations/${encodeURIComponent(safeStationId)}/accountants/${encodeURIComponent(params.accountant.id)}/password`,
       {
         method: 'POST',
@@ -2236,6 +2296,7 @@ export async function setAccountantPasswordBySelf(params: {
           password: params.password,
         }),
       },
+      7500,
     ).catch(() => null);
     if (resp) {
       const data = (await resp.json().catch(() => ({}))) as {
@@ -2311,11 +2372,15 @@ export async function loginAccountantByPhoneAndPassword(params: {
 
   // Try backend first
   try {
-    const resp = await fetch('/api/auth/accountant', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: cleanPhone, password: params.password }),
-    });
+    const resp = await fetchWithTimeout(
+      '/api/auth/accountant',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: cleanPhone, password: params.password }),
+      },
+      7000,
+    );
     const contentType = resp.headers.get('content-type')?.toLowerCase() ?? '';
     if (contentType.includes('application/json')) {
       const data = (await resp.json()) as {
@@ -2333,6 +2398,7 @@ export async function loginAccountantByPhoneAndPassword(params: {
   } catch (err) {
     if (
       err instanceof Error &&
+      err.name !== 'AbortError' &&
       !err.message.includes('Failed to fetch') &&
       !err.message.includes('NetworkError')
     ) {
@@ -2524,14 +2590,18 @@ export async function syncPendingAccountantQueue(params: {
               updatedCreditBalanceYer:
                 localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
             };
-        const resp = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${params.staffToken}`,
+        const resp = await fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${params.staffToken}`,
+            },
+            body: JSON.stringify(payload),
           },
-          body: JSON.stringify(payload),
-        });
+          7500,
+        );
         if (resp.ok || resp.status === 409) {
           serverSaved = true;
         }
@@ -2723,23 +2793,27 @@ export async function syncCorrectedSubscriberBalance(params: {
   const tasks: Promise<void>[] = [];
   if (!isCloudOnly && params.staffToken) {
     tasks.push(
-      fetch(`/api/stations/${encodeURIComponent(safeId)}/sync-batch`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${params.staffToken}`,
+      fetchWithTimeout(
+        `/api/stations/${encodeURIComponent(safeId)}/sync-batch`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.staffToken}`,
+          },
+          body: JSON.stringify({
+            subscribers: [
+              {
+                ...params.subscriber,
+                previousDebtYer: cleanDebt,
+                creditBalanceYer: cleanCredit,
+                updatedAt: new Date().toISOString(),
+              },
+            ],
+          }),
         },
-        body: JSON.stringify({
-          subscribers: [
-            {
-              ...params.subscriber,
-              previousDebtYer: cleanDebt,
-              creditBalanceYer: cleanCredit,
-              updatedAt: new Date().toISOString(),
-            },
-          ],
-        }),
-      })
+        7000,
+      )
         .then((r) => {
           if (r.ok) serverOk = true;
         })
@@ -2747,22 +2821,27 @@ export async function syncCorrectedSubscriberBalance(params: {
     );
   }
   tasks.push(
-    syncSubscriberAccountingDocToFirestore({
-      stationId: safeId,
-      subscriber: params.subscriber,
-      isTest: false,
-      updateFields: {
-        previousDebtYer: cleanDebt,
-        creditBalanceYer: cleanCredit,
-      },
-      accountantId: params.accountantId,
-      accountantCode: accCode,
-      managerCode: mgrCode,
-    })
-      .then(() => {
-        firestoreOk = true;
+    withTimeout(
+      syncSubscriberAccountingDocToFirestore({
+        stationId: safeId,
+        subscriber: params.subscriber,
+        isTest: false,
+        updateFields: {
+          previousDebtYer: cleanDebt,
+          creditBalanceYer: cleanCredit,
+        },
+        accountantId: params.accountantId,
+        accountantCode: accCode,
+        managerCode: mgrCode,
       })
-      .catch(() => {}),
+        .then(() => {
+          firestoreOk = true;
+          return true;
+        })
+        .catch(() => false),
+      7000,
+      false,
+    ).then(() => {}),
   );
   await Promise.all(tasks);
   return firestoreOk || serverOk;
@@ -2777,6 +2856,9 @@ export function subscribeAccountingRealtime(params: {
   const safeStationId = getSafeId(params.stationId);
   let cancelled = false;
   const unsubs: Unsubscribe[] = [];
+  let lastPaySig = '';
+  let lastLedSig = '';
+  let lastAccSig = '';
 
   unsubs.push(
     onSnapshot(
@@ -2795,6 +2877,12 @@ export function subscribeAccountingRealtime(params: {
         void loadStationAccountingLocal(safeStationId).then((local) => {
           if (cancelled) return;
           const merged = mergePaymentLists(list, local.payments);
+          const sig = `${merged.length}:${merged
+            .slice(0, 8)
+            .map((p) => `${p.id}:${p.syncStatus ?? ''}`)
+            .join('|')}`;
+          if (sig === lastPaySig) return;
+          lastPaySig = sig;
           void saveStationAccountingLocal(safeStationId, { payments: merged });
           params.onPayments(merged);
         });
@@ -2820,6 +2908,12 @@ export function subscribeAccountingRealtime(params: {
         void loadStationAccountingLocal(safeStationId).then((local) => {
           if (cancelled) return;
           const merged = mergeLedgerLists(list, local.ledger);
+          const sig = `${merged.length}:${merged
+            .slice(0, 8)
+            .map((l) => `${l.id}:${l.syncStatus ?? ''}`)
+            .join('|')}`;
+          if (sig === lastLedSig) return;
+          lastLedSig = sig;
           void saveStationAccountingLocal(safeStationId, { ledger: merged });
           params.onLedger(merged);
         });
@@ -2853,6 +2947,9 @@ export function subscribeAccountingRealtime(params: {
           });
           list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
           if (!cancelled) {
+            const sig = list.map((a) => `${a.id}:${a.active}:${a.updatedAt ?? ''}`).join('|');
+            if (sig === lastAccSig) return;
+            lastAccSig = sig;
             void saveStationAccountingLocal(safeStationId, { accountants: list });
             params.onAccountants?.(list);
           }
@@ -2890,17 +2987,21 @@ export async function fetchStationAccountingInitial(
   try {
     const serverFetchPromise =
       staffToken && !staffToken.startsWith('cloud_')
-        ? fetch(`/api/stations/${encodeURIComponent(safeId)}/payments`, {
-            headers: { Authorization: `Bearer ${staffToken}` },
-          })
+        ? fetchWithTimeout(
+            `/api/stations/${encodeURIComponent(safeId)}/payments`,
+            {
+              headers: { Authorization: `Bearer ${staffToken}` },
+            },
+            6000,
+          )
             .then((r) => (r.ok ? r.json() : null))
             .catch(() => null)
         : Promise.resolve(null);
 
     const [pSnap, lSnap, aSnap, serverData] = await Promise.all([
-      getDocs(collection(db, 'stations', safeId, 'payments')).catch(() => null),
-      getDocs(collection(db, 'stations', safeId, 'ledger')).catch(() => null),
-      getDocs(collection(db, 'stations', safeId, 'accountants')).catch(() => null),
+      withTimeout(getDocs(collection(db, 'stations', safeId, 'payments')), 6000, null),
+      withTimeout(getDocs(collection(db, 'stations', safeId, 'ledger')), 6000, null),
+      withTimeout(getDocs(collection(db, 'stations', safeId, 'accountants')), 6000, null),
       serverFetchPromise as Promise<{
         payments?: StationPaymentRecord[];
         ledger?: LedgerEntry[];

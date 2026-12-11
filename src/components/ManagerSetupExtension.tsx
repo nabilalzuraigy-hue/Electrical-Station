@@ -661,7 +661,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     setBusyAction('upload_excel');
     const safetyTimer = setTimeout(() => {
       setBusyAction((cur) => (cur === 'upload_excel' ? null : cur));
-    }, 30000);
+    }, 18000);
     try {
       const parsed = await parseFoundationalSubscribersExcelFile(file);
       const currentState = latestStateRef.current;
@@ -696,7 +696,7 @@ export const ManagerTestAndFoundationalCard: React.FC<ManagerTestAndFoundational
     setBusyAction('delete_excel');
     const safetyTimer = setTimeout(() => {
       setBusyAction((cur) => (cur === 'delete_excel' ? null : cur));
-    }, 25000);
+    }, 15000);
     try {
       const currentState = latestStateRef.current;
       const nextStation = await deleteFoundationalSubscribersFromStation({
