@@ -361,9 +361,10 @@ export function mergeAlertLists(
       map.set(al.id, { ...cur, photoUrl: al.photoUrl });
     }
   }
-  return Array.from(map.values()).sort((a, b) =>
-    String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')),
-  );
+  return Array.from(map.values()).sort((a, b) => {
+    const cmp = String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''));
+    return cmp !== 0 ? cmp : String(a.id ?? '').localeCompare(String(b.id ?? ''));
+  });
 }
 
 function entryChronologicalPriority(type: LedgerEntry['entryType']): number {

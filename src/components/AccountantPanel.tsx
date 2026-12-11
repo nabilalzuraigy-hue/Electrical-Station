@@ -55,6 +55,7 @@ import {
 } from '../lib/reconcileStation';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import { formatFirestoreUserMessage } from '../lib/firebase';
+import { compareChronologicalAsc, getRecordReceiptSeq } from '../lib/receiptSequence';
 import {
   PAYMENT_METHOD_LABELS,
   type AccountantProfile,
@@ -646,7 +647,16 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           Boolean(p.isTest) === isTest &&
           (p.subscriberId === selectedManualSub.id || p.subscriberNumber === subNum),
       )
-      .sort((a, b) => String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')));
+      .sort((a, b) =>
+        compareChronologicalAsc(
+          a.paidAt,
+          b.paidAt,
+          getRecordReceiptSeq(a),
+          getRecordReceiptSeq(b),
+          a.id,
+          b.id,
+        ),
+      );
   }, [selectedManualSub, payments, useTestLedger, officialStarted]);
 
   const paymentsById = useMemo(() => {
@@ -719,8 +729,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         receipts: state.receipts,
       });
 
-      setPayments((prev) => [result.payment, ...prev]);
-      setLedgerEntries((prev) => [result.ledgerEntry, ...prev]);
+      setPayments((prev) => mergePaymentLists(prev, [result.payment]));
+      setLedgerEntries((prev) => mergeLedgerLists(prev, [result.ledgerEntry]));
 
       if (isTest) {
         const nextTest = testSubscribers.map((s) =>
@@ -736,8 +746,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         setTestSubscribers(nextTest);
         await saveLocalTestModeBundle(state.station.stationId, {
           subscribers: nextTest,
-          payments: [result.payment, ...payments],
-          ledger: [result.ledgerEntry, ...ledgerEntries],
+          payments: mergePaymentLists(payments, [result.payment]),
+          ledger: mergeLedgerLists(ledgerEntries, [result.ledgerEntry]),
         });
       } else {
         const nextSubs = state.subscribers.map((s) =>
@@ -753,8 +763,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         onUpdateState({
           ...state,
           subscribers: nextSubs,
-          payments: mergePaymentLists([result.payment], state.payments ?? []),
-          ledger: mergeLedgerLists([result.ledgerEntry], state.ledger ?? []),
+          payments: mergePaymentLists(state.payments ?? [], [result.payment]),
+          ledger: mergeLedgerLists(state.ledger ?? [], [result.ledgerEntry]),
         });
         if (result.payment.syncStatus === 'pending' && isOnline) {
           onTriggerSilentSync?.();
@@ -764,12 +774,15 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       setPayAmount(result.updatedDebtYer > 0 ? String(result.updatedDebtYer) : '');
       setPayRef('');
       setPayNotes('');
+      const receiptLabel = result.payment.receiptNumber
+        ? `سند #${result.payment.receiptNumber} — `
+        : '';
       setFeedback({
         kind: 'ok',
         text:
           result.payment.syncStatus === 'pending'
-            ? `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك #${result.payment.subscriberNumber} باسم ${accOfficeFullTitle} محلياً وسيتم ترحيله تلقائياً عند توفر الاتصال.`
-            : `تم تسجيل السداد (${formatYer(result.payment.amountPaidYer)}) للمشترك #${result.payment.subscriberNumber} باسم ${accOfficeFullTitle}.`,
+            ? `تم تسجيل السداد (${receiptLabel}${formatYer(result.payment.amountPaidYer)}) للمشترك #${result.payment.subscriberNumber} باسم ${accOfficeFullTitle} محلياً وسيتم ترحيله تلقائياً عند توفر الاتصال.`
+            : `تم تسجيل السداد (${receiptLabel}${formatYer(result.payment.amountPaidYer)}) للمشترك #${result.payment.subscriberNumber} باسم ${accOfficeFullTitle}.`,
       });
     } catch (err) {
       setFeedback({
@@ -851,8 +864,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         readings: state.readings,
         receipts: state.receipts,
       });
-      setPayments((prev) => [res.reversalPayment, ...prev]);
-      setLedgerEntries((prev) => [res.ledgerEntry, ...prev]);
+      setPayments((prev) => mergePaymentLists(prev, [res.reversalPayment]));
+      setLedgerEntries((prev) => mergeLedgerLists(prev, [res.ledgerEntry]));
 
       if (reversingPayment.isTest) {
         const nextTest = testSubscribers.map((s) =>
@@ -867,8 +880,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         setTestSubscribers(nextTest);
         await saveLocalTestModeBundle(state.station.stationId, {
           subscribers: nextTest,
-          payments: [res.reversalPayment, ...payments],
-          ledger: [res.ledgerEntry, ...ledgerEntries],
+          payments: mergePaymentLists(payments, [res.reversalPayment]),
+          ledger: mergeLedgerLists(ledgerEntries, [res.ledgerEntry]),
         });
       } else {
         const nextSubs = state.subscribers.map((s) =>
@@ -883,8 +896,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         onUpdateState({
           ...state,
           subscribers: nextSubs,
-          payments: mergePaymentLists([res.reversalPayment], state.payments ?? []),
-          ledger: mergeLedgerLists([res.ledgerEntry], state.ledger ?? []),
+          payments: mergePaymentLists(state.payments ?? [], [res.reversalPayment]),
+          ledger: mergeLedgerLists(state.ledger ?? [], [res.ledgerEntry]),
         });
         if (res.reversalPayment.syncStatus === 'pending' && isOnline) {
           onTriggerSilentSync?.();
@@ -1078,7 +1091,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       className="min-h-[100dvh] md:h-[100dvh] w-full flex flex-col overflow-x-hidden md:overflow-hidden bg-slate-50 text-slate-900"
     >
       {/* Mobile Compact Fixed Top Bar (< 768px) */}
-      <header className="sticky top-0 h-14 shrink-0 bg-white border-b border-slate-200 px-3 flex md:hidden items-center justify-between gap-2 z-30 safe-top print:hidden">
+      <header className="sticky top-0 min-h-14 py-1.5 shrink-0 bg-white border-b border-slate-200 px-3 flex md:hidden items-center justify-between gap-2 z-30 safe-top print:hidden">
         <button
           type="button"
           onClick={() => setMobileDrawerOpen(true)}
@@ -1089,7 +1102,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         </button>
 
         <div className="min-w-0 flex-1 text-center">
-          <span className="text-sm font-extrabold text-slate-900 truncate block">
+          <span className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug break-words block">
             لوحة المحاسب - {state.station.stationName}
           </span>
         </div>
@@ -1142,7 +1155,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <span className="w-7 h-7 rounded-lg bg-emerald-500 text-slate-950 inline-flex items-center justify-center shrink-0">
                   <Zap className="w-4 h-4" />
                 </span>
-                <span className="text-xs font-extrabold text-white truncate">
+                <span className="text-xs font-extrabold text-white leading-snug">
                   نظام إدارة الكهرباء التجارية
                 </span>
               </div>
@@ -1158,10 +1171,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
 
             {/* Accountant & Station Identity */}
             <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-1.5">
-              <div className="text-sm font-extrabold text-white truncate">
+              <div className="text-sm font-extrabold text-white leading-snug break-words">
                 لوحة المحاسب - {state.station.stationName}
               </div>
-              <div className="text-xs font-bold text-emerald-200 truncate">
+              <div className="text-xs font-bold text-emerald-200 leading-snug break-words">
                 المحاسب: {accShortName}
               </div>
               <div className="text-[11px] text-emerald-100/80">
@@ -1298,7 +1311,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             نظام إدارة الكهرباء التجارية
           </span>
           <span className="text-xs text-slate-400">·</span>
-          <span className="text-xs font-bold text-slate-600 truncate">
+          <span className="text-xs font-bold text-slate-600 leading-snug">
             {state.station.stationName}
           </span>
           {useTestLedger && !officialStarted && (
@@ -1379,10 +1392,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           <div className="p-4 space-y-5">
             {/* Accountant & Station Identity */}
             <div className="rounded-xl bg-white/10 border border-white/15 p-3.5 space-y-1.5">
-              <div className="text-sm font-extrabold text-white truncate">
+              <div className="text-sm font-extrabold text-white leading-snug break-words">
                 لوحة المحاسب - {state.station.stationName}
               </div>
-              <div className="text-xs font-bold text-emerald-200 truncate">
+              <div className="text-xs font-bold text-emerald-200 leading-snug break-words">
                 المحاسب: {accShortName}
               </div>
               <div className="text-[11px] text-emerald-100/80">
@@ -1619,16 +1632,13 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             : 'bg-white/10 border-white/15'
                         }`}
                       >
-                        <div
-                          className="text-xs font-bold text-emerald-100 truncate"
-                          title={title}
-                        >
+                        <div className="text-xs font-bold text-emerald-100 leading-snug break-words">
                           {title}
                         </div>
                         <div className="text-lg font-extrabold font-mono-nums text-white">
                           {formatCompactYer(slot.totalYer)}
                         </div>
-                        <div className="text-[11px] text-emerald-100/80 font-mono-nums truncate">
+                        <div className="text-[11px] text-emerald-100/80 font-mono-nums leading-snug">
                           سندات: {slot.receiptsCount} · دورة: {formatCompactYer(slot.currentCycleYer)}
                         </div>
                       </div>
@@ -1637,19 +1647,16 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
 
                   {/* ONE Merged Card for Hamed Al-Radami (Accountant + Office Collector) */}
                   <div className="rounded-xl bg-emerald-400/20 border border-emerald-300/50 p-3 space-y-0.5">
-                    <div
-                      className="text-xs font-extrabold text-white truncate"
-                      title={`تحصيل ${dailySummary.accountantName} - محاسب / مكتب`}
-                    >
+                    <div className="text-xs font-extrabold text-white leading-snug break-words">
                       تحصيل {dailySummary.accountantName} - محاسب / مكتب
                     </div>
-                    <div className="text-[10px] font-semibold text-emerald-200 truncate">
+                    <div className="text-[10px] font-semibold text-emerald-200 leading-snug">
                       محاسب + محصل مكتبي
                     </div>
                     <div className="text-lg font-extrabold font-mono-nums text-emerald-200">
                       {formatCompactYer(dailySummary.accountantCashTodayYer)}
                     </div>
-                    <div className="text-[11px] text-emerald-100/90 font-mono-nums truncate">
+                    <div className="text-[11px] text-emerald-100/90 font-mono-nums leading-snug">
                       سندات المكتب: {dailySummary.accountantReceiptsCount} · دورة:{' '}
                       {formatCompactYer(dailySummary.accountantCurrentCycleYer)}
                     </div>
@@ -1657,9 +1664,9 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 </div>
 
                 {/* 4 Cycle & Arrears Split Metrics */}
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs shrink-0">
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2 text-xs shrink-0">
                   <div className="rounded-xl bg-white/10 border border-white/15 px-3 py-2 flex flex-col justify-between gap-1">
-                    <span className="text-[11px] text-emerald-100/90 truncate">
+                    <span className="text-[11px] text-emerald-100/90 leading-snug">
                       تحصيل نفس الدورة
                     </span>
                     <span className="font-mono-nums font-extrabold text-emerald-200 text-sm">
@@ -1667,7 +1674,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     </span>
                   </div>
                   <div className="rounded-xl bg-white/10 border border-white/15 px-3 py-2 flex flex-col justify-between gap-1">
-                    <span className="text-[11px] text-emerald-100/90 truncate">
+                    <span className="text-[11px] text-emerald-100/90 leading-snug">
                       تحصيل المتأخرات القديمة
                     </span>
                     <span className="font-mono-nums font-extrabold text-amber-200 text-sm">
@@ -1675,7 +1682,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     </span>
                   </div>
                   <div className="rounded-xl bg-white/10 border border-white/15 px-3 py-2 flex flex-col justify-between gap-1">
-                    <span className="text-[11px] text-emerald-100/90 truncate">
+                    <span className="text-[11px] text-emerald-100/90 leading-snug">
                       متأخرات الدورة الحالية
                     </span>
                     <span className="font-mono-nums font-extrabold text-rose-200 text-sm">
@@ -1683,7 +1690,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     </span>
                   </div>
                   <div className="rounded-xl bg-white/10 border border-white/15 px-3 py-2 flex flex-col justify-between gap-1">
-                    <span className="text-[11px] text-emerald-100/90 truncate">
+                    <span className="text-[11px] text-emerald-100/90 leading-snug">
                       المتأخرات القديمة المتبقية
                     </span>
                     <span className="font-mono-nums font-extrabold text-rose-200 text-sm">
@@ -1699,10 +1706,10 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                       key={m}
                       className="rounded-lg bg-white/10 border border-white/10 px-2.5 py-2 flex flex-col gap-0.5"
                     >
-                      <span className="text-[11px] text-emerald-100/85 truncate">
+                      <span className="text-[11px] text-emerald-100/85 leading-snug">
                         {PAYMENT_METHOD_LABELS[m]}
                       </span>
-                      <span className="font-mono-nums font-bold text-white truncate">
+                      <span className="font-mono-nums font-bold text-white break-words">
                         {formatCompactYer(dailySummary.byMethod[m] ?? 0)}
                       </span>
                     </div>
@@ -1804,7 +1811,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             <span className="font-mono-nums font-extrabold text-sm text-teal-800 shrink-0">
                               #{subNum}
                             </span>
-                            <span className="text-sm font-extrabold text-slate-900 truncate">
+                            <span className="text-sm font-extrabold text-slate-900 leading-snug break-words">
                               {sub.subscriberName?.trim() || `مشترك #${subNum}`}
                             </span>
                           </div>
@@ -1813,8 +1820,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           </span>
                         </div>
 
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600">
-                          <span className="truncate">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                          <span className="leading-snug">
                             {sub.zoneStreet} · ترتيب{' '}
                             <span className="font-mono-nums">{sub.sequenceOrder}</span>
                           </span>
@@ -1892,7 +1899,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                 <span className="text-base font-extrabold font-mono-nums text-teal-800">
                                   #{subNum}
                                 </span>
-                                <h2 className="text-base font-extrabold text-slate-900 truncate">
+                                <h2 className="text-base font-extrabold text-slate-900 leading-snug break-words">
                                   {selectedManualSub.subscriberName?.trim() || `مشترك #${subNum}`}
                                 </h2>
                                 <span className="text-xs text-slate-500 font-mono-nums">
@@ -1918,7 +1925,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                   setEditingMeterSub(selectedManualSub as Subscriber);
                                   setNewMeterDraft(selectedManualSub.meterNumber || '');
                                 }}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg shrink-0 cursor-pointer"
                               >
                                 <Wrench className="w-3.5 h-3.5" />
                                 <span>تغيير العداد</span>
@@ -1931,7 +1938,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => setManualDetailView('subscribers')}
-                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[42px] px-2 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border text-center leading-snug cursor-pointer transition-colors ${
                                 manualDetailView === 'subscribers'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
@@ -1944,20 +1951,20 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => setManualDetailView('pay')}
-                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[42px] px-2 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border text-center leading-snug cursor-pointer transition-colors ${
                                 manualDetailView === 'pay'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
                               }`}
                             >
                               <Banknote className="w-3.5 h-3.5 shrink-0" />
-                              <span className="truncate">تسجيل المدفوعات يدوياً</span>
+                              <span>تسجيل المدفوعات يدوياً</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => setManualDetailView('accounts')}
-                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[42px] px-2 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border text-center leading-snug cursor-pointer transition-colors ${
                                 manualDetailView === 'accounts'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
@@ -1970,7 +1977,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => setManualDetailView('statement')}
-                              className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border whitespace-nowrap cursor-pointer transition-colors ${
+                              className={`min-h-[42px] px-2 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border text-center leading-snug cursor-pointer transition-colors ${
                                 manualDetailView === 'statement'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-100'
@@ -1987,7 +1994,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           {/* Sub-view 1: تسجيل المدفوعات يدوياً (Invoice + Arrears + Payment Field + Save) */}
                           {manualDetailView === 'pay' && (
                             <>
-                              <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
+                              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
                                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-0.5">
                                   <div className="text-[11px] text-slate-500 font-bold">
                                     الفاتورة الحالية (ثابتة)
@@ -2007,7 +2014,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                   <div className="text-sm font-extrabold font-mono-nums text-rose-700">
                                     {formatYer(effectiveDebt)}
                                   </div>
-                                  <div className="text-[10px] text-rose-800/80 font-mono-nums truncate">
+                                  <div className="text-[10px] text-rose-800/80 font-mono-nums leading-snug break-words">
                                     قديمة:{' '}
                                     {formatCompactYer(
                                       selectedManualBreakdown?.remainingOldArrearsYer ?? 0,
@@ -2048,7 +2055,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                 onSubmit={handleSubmitManualPayment}
                                 className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
                               >
-                                <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
                                   <span className="text-xs font-extrabold text-slate-900">
                                     نموذج السداد اليدوي (حقل السداد)
                                   </span>
@@ -2057,7 +2064,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                   </span>
                                 </div>
 
-                                <div className="grid grid-cols-2 gap-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                   <div>
                                     <div className="flex items-center justify-between mb-1">
                                       <label className="text-xs font-bold text-slate-700">
@@ -2265,6 +2272,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                         >
                                           <div className="space-y-0.5 min-w-0">
                                             <div className="font-bold text-slate-900">
+                                              {p.receiptNumber && !p.isReversal && (
+                                                <span className="font-mono-nums font-extrabold text-teal-800 ml-1.5">
+                                                  سند #{p.receiptNumber} ·
+                                                </span>
+                                              )}
                                               {PAYMENT_METHOD_LABELS[p.method]} ·{' '}
                                               <span className="text-teal-800">{displayRecorder}</span>
                                             </div>
@@ -2474,7 +2486,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                       }`}
                     >
                       <div>
-                        <div className="text-sm font-extrabold text-slate-900 truncate" title={title}>
+                        <div className="text-sm font-extrabold text-slate-900 leading-snug break-words">
                           {title}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">محصّل ميداني</div>
@@ -2499,10 +2511,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 {/* Single Merged Card for Hamed Al-Radami (Accountant + Office Collector) */}
                 <div className="rounded-2xl bg-[#062738] text-white border border-[#083545] p-4 flex flex-col justify-between gap-3">
                   <div>
-                    <div
-                      className="text-sm font-extrabold text-white truncate"
-                      title={`تحصيل ${dailySummary.accountantName} - محاسب / مكتب`}
-                    >
+                    <div className="text-sm font-extrabold text-white leading-snug break-words">
                       تحصيل {dailySummary.accountantName} - محاسب / مكتب
                     </div>
                     <div className="text-xs text-emerald-200 mt-0.5">
@@ -2617,6 +2626,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 <table className="w-full min-w-[660px] text-xs sm:text-sm text-right">
                   <thead className="sticky top-0 z-10 bg-slate-50 text-slate-700 text-xs border-b border-slate-200">
                     <tr>
+                      <th className="py-3 px-4 font-bold">رقم السند</th>
                       <th className="py-3 px-4 font-bold">التاريخ والوقت</th>
                       <th className="py-3 px-4 font-bold">المشترك</th>
                       <th className="py-3 px-4 font-bold">المبلغ</th>
@@ -2647,6 +2657,9 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                             rc.isReversal ? 'bg-amber-50/50' : ''
                           }`}
                         >
+                          <td className="py-2.5 px-4 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
+                            {rc.receiptNumber || rc.id}
+                          </td>
                           <td className="py-2.5 px-4 font-mono-nums text-xs text-slate-600 whitespace-nowrap">
                             {new Date(rc.paidAt).toLocaleString('ar-YE')}
                           </td>
@@ -2709,7 +2722,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                     })}
                     {receiptsLogRows.length === 0 && (
                       <tr>
-                        <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
+                        <td colSpan={8} className="py-12 text-center text-xs text-slate-500">
                           لا توجد سندات تحصيل مسجلة في هذا النطاق الزمني.
                         </td>
                       </tr>

@@ -879,10 +879,10 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                               <FileSpreadsheet className="w-6 h-6" />
                             </div>
                             <div className="min-w-0">
-                              <div className="text-sm font-extrabold text-white truncate">
+                              <div className="text-sm font-extrabold text-white leading-snug">
                                 استيراد كشف التأسيس Excel (1 – 8999)
                               </div>
-                              <div className="text-xs text-emerald-100/80 truncate">
+                              <div className="text-xs text-emerald-100/80 leading-snug">
                                 تحديد النوع: شهري (1-30) / نصف شهري (1-15 و 16-30)
                               </div>
                             </div>
@@ -892,7 +892,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                           </span>
                         </div>
 
-                        <div className="grid grid-cols-5 gap-2 text-center">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
                           {[
                             '1. حميد عداعد',
                             '2. محصل 2',
@@ -909,7 +909,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                               }`}
                             >
                               <Users className="w-4 h-4 mx-auto text-emerald-300 mb-1" />
-                              <div className="text-[10px] sm:text-[11px] font-bold text-white truncate">
+                              <div className="text-[10px] sm:text-[11px] font-bold text-white leading-snug">
                                 {name}
                               </div>
                               <div className="text-[10px] font-mono-nums text-emerald-200/80 mt-0.5">
@@ -1027,7 +1027,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                                   : 'bg-white/10 border-white/15 text-white'
                               }`}
                             >
-                              <div className="text-[10px] opacity-85 truncate">{c.title}</div>
+                              <div className="text-[10px] opacity-85 leading-snug">{c.title}</div>
                               <div className="text-base sm:text-lg font-extrabold font-mono-nums mt-1">
                                 {c.val}
                               </div>
@@ -1108,7 +1108,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                               />
                             </div>
                             <div
-                              className={`text-[10px] mt-1 truncate font-bold ${
+                              className={`text-[10px] mt-1 leading-tight font-bold ${
                                 idx === sceneIndex
                                   ? 'text-emerald-300'
                                   : 'text-slate-400 group-hover:text-white'
@@ -1575,7 +1575,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                             : 'bg-slate-50 border-slate-200'
                       }`}
                     >
-                      <div className="text-[11px] font-bold text-slate-700 truncate">{lbl}</div>
+                      <div className="text-[11px] font-bold text-slate-700 leading-snug">{lbl}</div>
                       <div className="text-base font-extrabold font-mono-nums text-slate-900 mt-1">
                         {simSlotTotals.totals[idx].toLocaleString()}
                       </div>
@@ -1587,7 +1587,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                     </div>
                   ))}
                   <div className="rounded-xl bg-emerald-600 text-white border border-emerald-700 p-3 col-span-2 md:col-span-1">
-                    <div className="text-[11px] font-bold text-emerald-100 truncate">
+                    <div className="text-[11px] font-bold text-emerald-100 leading-snug">
                       7. الإجمالي الكلي
                     </div>
                     <div className="text-lg font-extrabold font-mono-nums mt-1">

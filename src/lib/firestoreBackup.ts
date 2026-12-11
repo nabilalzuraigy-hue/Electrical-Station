@@ -35,6 +35,11 @@ import {
 import { idbGet, idbSet } from './indexedDbCache';
 import { sanitizeGeneratorList } from './generationLoss';
 import {
+  compareChronologicalAsc,
+  getRecordReceiptSeq,
+  parseReceiptNumberSeq,
+} from './receiptSequence';
+import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
   type AccessCodeRecord,
@@ -1306,30 +1311,32 @@ export async function loadStaffVaultFromFirestore(
 
     const rawSubscribers = Object.values(bucket.subscribers ?? {});
     const readings = Object.values(bucket.readings ?? {}).sort((a, b) =>
-      String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+      compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
     );
     const receipts = Object.values(bucket.receipts ?? {}).sort((a, b) =>
-      String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+      compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
     );
     const alerts = Object.values(bucket.alerts ?? {}).sort((a, b) =>
-      String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')),
+      compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
     );
     const expenses = Object.values(bucket.expenses ?? {}).sort((a, b) =>
-      String(b.date || b.createdAt || '').localeCompare(
-        String(a.date || a.createdAt || ''),
-      ),
+      compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
     );
     const collectorLocations = Object.values(
       bucket.collectorLocations ?? {},
     ).sort((a, b) =>
-      String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')),
+      compareChronologicalAsc(a.updatedAt, b.updatedAt, undefined, undefined, a.collectorCode, b.collectorCode),
     );
     const payments = Object.values(bucket.payments ?? {})
       .filter((p) => !p.isTest)
-      .sort((a, b) => String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')));
+      .sort((a, b) =>
+        compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+      );
     const ledger = Object.values(bucket.ledger ?? {})
       .filter((l) => !l.isTest)
-      .sort((a, b) => String(b.date || b.createdAt || '').localeCompare(String(a.date || a.createdAt || '')));
+      .sort((a, b) =>
+        compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
+      );
     const subscribers = reconcileSubscribersWithFullLedger({
       subscribers: rawSubscribers,
       readings,
@@ -1501,6 +1508,11 @@ export async function saveCollectorReceiptTextToFirestore(params: {
     const rawSubName = (receipt.subscriberName || 'مشترك').trim();
     const safeSubName = rawSubName.length >= 2 ? rawSubName.slice(0, 120) : rawSubName.padEnd(2, '.');
 
+    const rcSeq =
+      typeof receipt.receiptSeq === 'number' && Number.isInteger(receipt.receiptSeq) && receipt.receiptSeq >= 1
+        ? receipt.receiptSeq
+        : parseReceiptNumberSeq(receipt.receiptNumber);
+
     await setDoc(doc(db, 'stations', safeStationId, 'receipts', safeDocId), {
       subscriberId: sanitizeVaultDocId(receipt.subscriberId),
       meterNumber: safeMeter,
@@ -1510,6 +1522,11 @@ export async function saveCollectorReceiptTextToFirestore(params: {
       remainingBalanceYer: Math.max(0, Number(receipt.remainingBalanceYer) || 0),
       collectorUid,
       collectorName: (receipt.collectorName || 'المحصّل').slice(0, 120),
+      ...(rcSeq >= 1 ? { receiptSeq: rcSeq } : {}),
+      ...(receipt.receiptNumber ? { receiptNumber: String(receipt.receiptNumber).slice(0, 40) } : {}),
+      ...(typeof receipt.receiptProvisional === 'boolean'
+        ? { receiptProvisional: receipt.receiptProvisional }
+        : {}),
       paidAt: paidAtTs,
       createdAt: serverTimestamp(),
     });
@@ -1729,6 +1746,10 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
   const receipts: PaymentReceipt[] = [];
   rcSnap?.forEach((d) => {
     const x = d.data() as Record<string, unknown>;
+    const rcSeq =
+      typeof x.receiptSeq === 'number' && Number.isFinite(x.receiptSeq) && x.receiptSeq >= 1
+        ? Math.round(x.receiptSeq)
+        : undefined;
     receipts.push({
       id: d.id,
       subscriberId: String(x.subscriberId ?? ''),
@@ -1739,6 +1760,13 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
       remainingBalanceYer: Number(x.remainingBalanceYer ?? 0),
       collectorUid: String(x.collectorUid ?? ''),
       collectorName: String(x.collectorName ?? 'المحصّل'),
+      ...(rcSeq ? { receiptSeq: rcSeq } : {}),
+      ...(typeof x.receiptNumber === 'string' && x.receiptNumber
+        ? { receiptNumber: x.receiptNumber }
+        : {}),
+      ...(typeof x.receiptProvisional === 'boolean'
+        ? { receiptProvisional: x.receiptProvisional }
+        : {}),
       paidAt: timestampToIso(x.paidAt ?? x.createdAt),
       syncStatus: 'synced',
     });
@@ -1818,12 +1846,24 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
     }
   });
 
-  readings.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-  receipts.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-  alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  collectorLocations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  payments.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
-  ledger.sort((a, b) => String(b.date || b.createdAt).localeCompare(String(a.date || a.createdAt)));
+  readings.sort((a, b) =>
+    compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
+  );
+  receipts.sort((a, b) =>
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+  );
+  alerts.sort((a, b) =>
+    compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
+  );
+  collectorLocations.sort((a, b) =>
+    compareChronologicalAsc(a.updatedAt, b.updatedAt, undefined, undefined, a.collectorCode, b.collectorCode),
+  );
+  payments.sort((a, b) =>
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+  );
+  ledger.sort((a, b) =>
+    compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
+  );
 
   return { readings, receipts, alerts, collectorLocations, payments, ledger };
 }
@@ -2061,6 +2101,10 @@ function mapSnapshotReading(id: string, x: Record<string, unknown>): MeterReadin
 }
 
 function mapSnapshotReceipt(id: string, x: Record<string, unknown>): PaymentReceipt {
+  const rcSeq =
+    typeof x.receiptSeq === 'number' && Number.isFinite(x.receiptSeq) && x.receiptSeq >= 1
+      ? Math.round(x.receiptSeq)
+      : undefined;
   return {
     id,
     subscriberId: String(x.subscriberId ?? ''),
@@ -2071,6 +2115,13 @@ function mapSnapshotReceipt(id: string, x: Record<string, unknown>): PaymentRece
     remainingBalanceYer: Number(x.remainingBalanceYer ?? 0),
     collectorUid: String(x.collectorUid ?? ''),
     collectorName: String(x.collectorName ?? 'المحصّل'),
+    ...(rcSeq ? { receiptSeq: rcSeq } : {}),
+    ...(typeof x.receiptNumber === 'string' && x.receiptNumber
+      ? { receiptNumber: x.receiptNumber }
+      : {}),
+    ...(typeof x.receiptProvisional === 'boolean'
+      ? { receiptProvisional: x.receiptProvisional }
+      : {}),
     paidAt: timestampToIso(x.paidAt ?? x.createdAt),
     syncStatus: 'synced',
     firestoreSynced: true,
@@ -2995,7 +3046,9 @@ export function subscribeRoleRealtimeSync(
         snap.forEach((d) =>
           readings.push(mapSnapshotReading(d.id, d.data() as Record<string, unknown>)),
         );
-        readings.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+        readings.sort((a, b) =>
+          compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
+        );
         enqueueActivityUpdate({ readings });
       },
       () => {},
@@ -3011,7 +3064,9 @@ export function subscribeRoleRealtimeSync(
         snap.forEach((d) =>
           receipts.push(mapSnapshotReceipt(d.id, d.data() as Record<string, unknown>)),
         );
-        receipts.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+        receipts.sort((a, b) =>
+          compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+        );
         enqueueActivityUpdate({ receipts });
       },
       () => {},
@@ -3029,7 +3084,9 @@ export function subscribeRoleRealtimeSync(
             mapSnapshotAlert(d.id, safeStationId, d.data() as Record<string, unknown>),
           ),
         );
-        alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        alerts.sort((a, b) =>
+          compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
+        );
         enqueueActivityUpdate({ alerts });
       },
       () => {},
@@ -3047,7 +3104,9 @@ export function subscribeRoleRealtimeSync(
             mapSnapshotLocation(d.id, d.data() as Record<string, unknown>),
           ),
         );
-        collectorLocations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        collectorLocations.sort((a, b) =>
+          compareChronologicalAsc(a.updatedAt, b.updatedAt, undefined, undefined, a.collectorCode, b.collectorCode),
+        );
         enqueueActivityUpdate({ collectorLocations });
       },
       () => {},
@@ -3124,7 +3183,9 @@ export function subscribeRoleRealtimeSync(
             payments.push(mapped);
           }
         });
-        payments.sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+        payments.sort((a, b) =>
+          compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+        );
         enqueueActivityUpdate({ payments });
       },
       () => {},
@@ -3146,7 +3207,9 @@ export function subscribeRoleRealtimeSync(
             ledger.push(mapped);
           }
         });
-        ledger.sort((a, b) => String(b.date || b.createdAt).localeCompare(String(a.date || a.createdAt)));
+        ledger.sort((a, b) =>
+          compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
+        );
         enqueueActivityUpdate({ ledger });
       },
       () => {},

@@ -805,18 +805,18 @@ export async function cloudAdminFetchStationDetails(stationId: string): Promise<
   return {
     station: enrichStationCounts(st, bucket),
     readings: Object.values(bucket.readings).sort((a, b) =>
-      String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+      String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')),
     ),
     receipts: Object.values(bucket.receipts).sort((a, b) =>
-      String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+      String(a.paidAt ?? '').localeCompare(String(b.paidAt ?? '')),
     ),
     expenses: Object.values(bucket.expenses).sort((a, b) =>
-      String(b.date || b.createdAt || '').localeCompare(
-        String(a.date || a.createdAt || ''),
+      String(a.date || a.createdAt || '').localeCompare(
+        String(b.date || b.createdAt || ''),
       ),
     ),
     alerts: Object.values(bucket.alerts).sort((a, b) =>
-      String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')),
+      String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')),
     ),
   };
 }

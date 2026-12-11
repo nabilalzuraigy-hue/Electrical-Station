@@ -1543,7 +1543,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                         st.aiPhotoVerificationSealed.length > 0 && (
                         <span
                           dir="ltr"
-                          className="text-[10px] font-mono-nums text-emerald-700 truncate max-w-[190px]"
+                          className="text-[10px] font-mono-nums text-emerald-700 break-all max-w-[190px]"
                         >
                           {st.aiPhotoVerificationSealed.slice(0, 22)}...
                         </span>
@@ -1789,7 +1789,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                       className="py-2 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-bold text-slate-900 truncate">
+                        <div className="font-bold text-slate-900 break-words">
                           {rd.subscriberName}
                         </div>
                         <div className="text-[11px] text-slate-500 font-mono-nums">
@@ -1826,7 +1826,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                       className="py-2 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-bold text-slate-900 truncate">
+                        <div className="font-bold text-slate-900 break-words">
                           {rc.subscriberName}
                         </div>
                         <div className="text-[11px] text-slate-500 font-mono-nums">
@@ -1863,10 +1863,10 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
                       className="py-2 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-bold text-slate-900 truncate">
+                        <div className="font-bold text-slate-900 break-words">
                           {exp.date} — {exp.amountYer} ر.ي
                         </div>
-                        <div className="text-[11px] text-slate-500 truncate">
+                        <div className="text-[11px] text-slate-500 break-words">
                           {exp.note || exp.category}
                         </div>
                       </div>

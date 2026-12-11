@@ -141,6 +141,22 @@
       },
       "required": ["pricePerKwh", "minCharge", "stationName", "mainGeneratorKwh", "updatedAt", "updatedBy", "version"]
     },
+    "ReceiptCounter": {
+      "title": "ReceiptCounter",
+      "description": "Atomic per-station sequential receipt counter shared across collectors and accountants.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "lastSeq": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "managerCode": { "type": "string", "maxLength": 40 },
+        "collectorCode": { "type": "string", "maxLength": 40 },
+        "accountantId": { "type": "string", "maxLength": 128 },
+        "accountantCode": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["stationId", "lastSeq", "updatedAt"]
+    },
     "Subscriber": {
       "title": "Subscriber",
       "description": "Electricity station subscriber meter record keyed by subscriberNumber.",
@@ -208,6 +224,9 @@
       "description": "Immediate cash payment receipt collected in the field.",
       "type": "object",
       "properties": {
+        "receiptSeq": { "type": "number" },
+        "receiptNumber": { "type": "string", "maxLength": 40 },
+        "receiptProvisional": { "type": "boolean" },
         "subscriberId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "subscriberNumber": { "type": "string", "maxLength": 40 },
         "meterNumber": { "type": "string", "maxLength": 40 },
@@ -321,6 +340,9 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
+        "receiptSeq": { "type": "number" },
+        "receiptNumber": { "type": "string", "maxLength": 40 },
+        "receiptProvisional": { "type": "boolean" },
         "stationId": { "type": "string", "maxLength": 128 },
         "subscriberId": { "type": "string", "maxLength": 128 },
         "subscriberNumber": { "type": "string", "maxLength": 40 },
@@ -339,6 +361,7 @@
         "isReversal": { "type": "boolean" },
         "reversedPaymentId": { "type": "string", "maxLength": 128 },
         "isTest": { "type": "boolean" },
+        "collectorCode": { "type": "string", "maxLength": 40 },
         "accountantId": { "type": "string", "maxLength": 128 },
         "accountantCode": { "type": "string", "maxLength": 40 },
         "managerCode": { "type": "string", "maxLength": 40 },
@@ -543,7 +566,7 @@
     },
     "/stations/{stationId}/settings/{settingId}": {
       "schema": { "$ref": "#/entities/StationTariffSettings" },
-      "description": "Live station tariff settings edited exclusively by the station manager."
+      "description": "Live station tariff settings (tariff) and per-station sequential receipt counter (receiptCounter)."
     },
     "/stations/{stationId}/subscribers/{subscriberId}": {
       "schema": { "$ref": "#/entities/Subscriber" },

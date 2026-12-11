@@ -30,6 +30,14 @@ import {
 } from './reconcileStation';
 import { idbGet, idbSet } from './indexedDbCache';
 import { cloudAdminRegisterIssuedCode } from './cloudAdminStore';
+import {
+  claimCanonicalReceiptSequence,
+  compareChronologicalAsc,
+  getRecordReceiptSeq,
+  reserveLocalReceiptSequence,
+  resolveReceiptSequenceForSync,
+  setLocalReceiptCounterFloor,
+} from './receiptSequence';
 
 import {
   normalizeDigits,
@@ -364,7 +372,7 @@ export function mergePaymentLists(
     }
   });
   return Array.from(map.values()).sort((a, b) =>
-    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
   );
 }
 
@@ -395,7 +403,7 @@ export function mergeLedgerLists(
     }
   });
   return Array.from(map.values()).sort((a, b) =>
-    String(b.date ?? '').localeCompare(String(a.date ?? '')),
+    compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
   );
 }
 
@@ -549,6 +557,34 @@ export async function recordManualPayment(params: {
   const debtAfter = Math.max(0, Math.round(netAfter));
   const creditAfter = Math.max(0, Math.round(-netAfter));
 
+  const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+  let seqMeta: { receiptSeq: number; receiptNumber: string; receiptProvisional: boolean } | null = null;
+  if (!params.isTest) {
+    seqMeta = onlineNow
+      ? await claimCanonicalReceiptSequence({
+          stationId: safeStationId,
+          staffToken: params.staffToken,
+          receipts: params.receipts,
+          payments: params.existingPayments,
+          managerCode: params.managerCode,
+          accountantId: params.accountantId,
+          accountantCode: accCode,
+          updatedBy: params.recordedByName,
+        })
+      : reserveLocalReceiptSequence({
+          stationId: safeStationId,
+          receipts: params.receipts,
+          payments: params.existingPayments,
+          provisional: true,
+        });
+  } else {
+    seqMeta = reserveLocalReceiptSequence({
+      stationId: `test_${safeStationId}`,
+      payments: params.existingPayments.filter((p) => p.isTest),
+      provisional: false,
+    });
+  }
+
   const payment: StationPaymentRecord = {
     id: paymentId,
     stationId: safeStationId,
@@ -563,6 +599,13 @@ export async function recordManualPayment(params: {
     recordedByRole: params.recordedByRole,
     recordedByName: params.recordedByName,
     ...(accCode ? { accountantCode: accCode } : {}),
+    ...(seqMeta
+      ? {
+          receiptSeq: seqMeta.receiptSeq,
+          receiptNumber: seqMeta.receiptNumber,
+          receiptProvisional: seqMeta.receiptProvisional,
+        }
+      : {}),
     paidAt: nowIso,
     balanceBeforeYer: debtBefore,
     balanceAfterYer: debtAfter,
@@ -585,7 +628,7 @@ export async function recordManualPayment(params: {
     subscriberName: params.subscriber.subscriberName,
     entryType: 'payment',
     date: nowIso,
-    description: `سداد ${methodLabel}${ref ? ` (رقم العملية: ${ref})` : ''}${params.notes?.trim() ? ` · ${params.notes.trim()}` : ''}`,
+    description: `سداد ${methodLabel}${payment.receiptNumber ? ` (سند #${payment.receiptNumber})` : ''}${ref ? ` (رقم العملية: ${ref})` : ''}${params.notes?.trim() ? ` · ${params.notes.trim()}` : ''}`,
     debitYer: 0,
     creditYer: amount,
     balanceAfterYer: debtAfter,
@@ -605,12 +648,11 @@ export async function recordManualPayment(params: {
   // Persist locally immediately (even when completely offline)
   if (!params.isTest) {
     await saveStationAccountingLocal(safeStationId, {
-      payments: [payment, ...params.existingPayments],
-      ledger: [ledgerEntry, ...params.existingLedger],
+      payments: [...params.existingPayments, payment],
+      ledger: [...params.existingLedger, ledgerEntry],
     });
   }
 
-  const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
   if (!onlineNow) {
     return {
       payment,
@@ -647,6 +689,20 @@ export async function recordManualPayment(params: {
       );
       if (resp.ok) {
         serverSaved = true;
+        const serverJson = (await resp.json().catch(() => null)) as {
+          payment?: { receiptSeq?: number; receiptNumber?: string };
+        } | null;
+        if (
+          !params.isTest &&
+          typeof serverJson?.payment?.receiptSeq === 'number' &&
+          serverJson.payment.receiptSeq >= 1
+        ) {
+          payment.receiptSeq = serverJson.payment.receiptSeq;
+          payment.receiptNumber =
+            serverJson.payment.receiptNumber || payment.receiptNumber;
+          payment.receiptProvisional = false;
+          setLocalReceiptCounterFloor(safeStationId, serverJson.payment.receiptSeq);
+        }
       } else if (resp.status === 409) {
         const d = (await resp.json().catch(() => ({}))) as { error?: string };
         if (!params.isTest) {
@@ -678,6 +734,13 @@ export async function recordManualPayment(params: {
     ...(payment.notes ? { notes: payment.notes } : {}),
     recordedByRole: payment.recordedByRole,
     recordedByName: payment.recordedByName || 'المحاسب',
+    ...(typeof payment.receiptSeq === 'number' && payment.receiptSeq >= 1
+      ? { receiptSeq: payment.receiptSeq }
+      : {}),
+    ...(payment.receiptNumber ? { receiptNumber: payment.receiptNumber } : {}),
+    ...(typeof payment.receiptProvisional === 'boolean'
+      ? { receiptProvisional: false }
+      : {}),
     paidAt: payment.paidAt,
     balanceBeforeYer: payment.balanceBeforeYer,
     balanceAfterYer: payment.balanceAfterYer,
@@ -751,6 +814,9 @@ export async function recordManualPayment(params: {
   payment.serverSynced = isCloudOnly ? undefined : serverSaved;
   payment.firestoreSynced = firestoreSaved;
   payment.syncStatus = overallSynced ? 'synced' : 'pending';
+  if (firestoreSaved && !params.isTest) {
+    payment.receiptProvisional = false;
+  }
 
   ledgerEntry.serverSynced = isCloudOnly ? undefined : serverSaved;
   ledgerEntry.firestoreSynced = firestoreSaved;
@@ -758,8 +824,8 @@ export async function recordManualPayment(params: {
 
   if (!params.isTest) {
     await saveStationAccountingLocal(safeStationId, {
-      payments: [payment, ...params.existingPayments],
-      ledger: [ledgerEntry, ...params.existingLedger],
+      payments: [...params.existingPayments, payment],
+      ledger: [...params.existingLedger, ledgerEntry],
     });
   }
 
@@ -890,8 +956,8 @@ export async function createReversingPaymentEntry(params: {
 
   if (!params.originalPayment.isTest) {
     await saveStationAccountingLocal(safeStationId, {
-      payments: [reversalPayment, ...params.existingPayments],
-      ledger: [ledgerEntry, ...params.existingLedger],
+      payments: [...params.existingPayments, reversalPayment],
+      ledger: [...params.existingLedger, ledgerEntry],
     });
   }
 
@@ -1022,8 +1088,8 @@ export async function createReversingPaymentEntry(params: {
 
   if (!params.originalPayment.isTest) {
     await saveStationAccountingLocal(safeStationId, {
-      payments: [reversalPayment, ...params.existingPayments],
-      ledger: [ledgerEntry, ...params.existingLedger],
+      payments: [...params.existingPayments, reversalPayment],
+      ledger: [...params.existingLedger, ledgerEntry],
     });
   }
 
@@ -1509,6 +1575,10 @@ export function computeDailyReconciliation(params: {
 
         dedupedReceipts.push({
           id: rc.id,
+          ...(typeof rc.receiptSeq === 'number' && rc.receiptSeq >= 1
+            ? { receiptSeq: rc.receiptSeq }
+            : {}),
+          ...(rc.receiptNumber ? { receiptNumber: rc.receiptNumber } : {}),
           subscriberId: rc.subscriberId,
           subscriberNumber: subNum,
           meterNumber: rc.meterNumber || matchedSub?.meterNumber || '',
@@ -1539,6 +1609,10 @@ export function computeDailyReconciliation(params: {
 
         dedupedReceipts.push({
           id: rc.id,
+          ...(typeof rc.receiptSeq === 'number' && rc.receiptSeq >= 1
+            ? { receiptSeq: rc.receiptSeq }
+            : {}),
+          ...(rc.receiptNumber ? { receiptNumber: rc.receiptNumber } : {}),
           subscriberId: rc.subscriberId,
           subscriberNumber: subNum,
           meterNumber: rc.meterNumber || matchedSub?.meterNumber || '',
@@ -1650,6 +1724,10 @@ export function computeDailyReconciliation(params: {
 
     dedupedReceipts.push({
       id: p.id,
+      ...(typeof p.receiptSeq === 'number' && p.receiptSeq >= 1
+        ? { receiptSeq: p.receiptSeq }
+        : {}),
+      ...(p.receiptNumber ? { receiptNumber: p.receiptNumber } : {}),
       subscriberId: p.subscriberId,
       subscriberNumber: p.subscriberNumber || p.subscriberId.replace(/^sub_/, ''),
       meterNumber: p.meterNumber || '',
@@ -1668,7 +1746,9 @@ export function computeDailyReconciliation(params: {
     });
   }
 
-  dedupedReceipts.sort((a, b) => String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')));
+  dedupedReceipts.sort((a, b) =>
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+  );
   const slotsTotal = slots.reduce((sum, s) => sum + Math.round(s.totalYer), 0);
   const roundedCollectorCash = Math.round(collectorCashTodayYer || slotsTotal);
   const roundedAccountantCash = Math.round(accountantCashTodayYer);
@@ -1762,7 +1842,7 @@ export function exportDailyReconciliationExcel(params: {
       'رقم العداد': item.meterNumber || 'بدون عداد',
       'اسم المشترك': item.subscriberName,
       'الوسيلة': PAYMENT_METHOD_LABELS[item.method],
-      'رقم السند': item.id,
+      'رقم السند': item.receiptNumber || item.id,
       'المبلغ (ر.ي)': item.amountPaidYer,
       'من نفس الدورة (ر.ي)': item.appliedToCurrentCycleYer,
       'من المتأخرات القديمة (ر.ي)': item.appliedToOldArrearsYer,
@@ -2469,6 +2549,18 @@ export function mapFirestorePaymentDoc(
     ...(typeof x.accountantCode === 'string' && x.accountantCode
       ? { accountantCode: x.accountantCode }
       : {}),
+    ...(typeof x.collectorCode === 'string' && x.collectorCode
+      ? { collectorCode: x.collectorCode }
+      : {}),
+    ...(typeof x.receiptSeq === 'number' && Number.isFinite(x.receiptSeq) && x.receiptSeq >= 1
+      ? { receiptSeq: Math.round(x.receiptSeq) }
+      : {}),
+    ...(typeof x.receiptNumber === 'string' && x.receiptNumber
+      ? { receiptNumber: x.receiptNumber }
+      : {}),
+    ...(typeof x.receiptProvisional === 'boolean'
+      ? { receiptProvisional: x.receiptProvisional }
+      : {}),
     paidAt: String(x.paidAt ?? new Date().toISOString()),
     balanceBeforeYer: Number(x.balanceBeforeYer ?? 0),
     balanceAfterYer: Number(x.balanceAfterYer ?? 0),
@@ -2561,13 +2653,36 @@ export async function syncPendingAccountantQueue(params: {
 
   let syncedCount = 0;
 
-  for (const payment of local.payments) {
-    if (!isPendingAccountingItem(payment)) continue;
+  for (const rawPayment of local.payments) {
+    if (!isPendingAccountingItem(rawPayment)) continue;
+    let payment = rawPayment;
     const pairedLedger = local.ledger.find((l) => l.refId === payment.id);
     const localSub = subById.get(payment.subscriberId);
     const accCode = payment.accountantCode
       ? normalizeCodeForHash(payment.accountantCode)
       : defaultAccCode;
+
+    if (!payment.isReversal && !payment.isTest && (!payment.receiptSeq || payment.receiptProvisional)) {
+      const resolvedSeq = await resolveReceiptSequenceForSync({
+        stationId: safeId,
+        itemId: payment.id,
+        currentSeq: payment.receiptSeq,
+        currentNumber: payment.receiptNumber,
+        currentProvisional: payment.receiptProvisional,
+        existingPayments: Array.from(updatedPaymentsMap.values()),
+        staffToken: params.staffToken,
+        managerCode: mgrCode,
+        accountantId: params.accountantId,
+        accountantCode: accCode,
+        updatedBy: payment.recordedByName,
+      });
+      payment = {
+        ...payment,
+        receiptSeq: resolvedSeq.receiptSeq,
+        receiptNumber: resolvedSeq.receiptNumber,
+        receiptProvisional: resolvedSeq.receiptProvisional,
+      };
+    }
 
     let serverSaved = isCloudOnly ? true : Boolean(payment.serverSynced);
     if (!isCloudOnly && !serverSaved && params.staffToken) {
@@ -2604,6 +2719,24 @@ export async function syncPendingAccountantQueue(params: {
         );
         if (resp.ok || resp.status === 409) {
           serverSaved = true;
+          if (resp.ok && !payment.isReversal && !payment.isTest) {
+            const respJson = (await resp.json().catch(() => null)) as {
+              payment?: { receiptSeq?: number; receiptNumber?: string };
+            } | null;
+            if (
+              typeof respJson?.payment?.receiptSeq === 'number' &&
+              respJson.payment.receiptSeq >= 1
+            ) {
+              payment = {
+                ...payment,
+                receiptSeq: respJson.payment.receiptSeq,
+                receiptNumber:
+                  respJson.payment.receiptNumber || payment.receiptNumber,
+                receiptProvisional: false,
+              };
+              setLocalReceiptCounterFloor(safeId, respJson.payment.receiptSeq);
+            }
+          }
         }
       } catch {
         // Keep pending for next retry
@@ -2628,6 +2761,13 @@ export async function syncPendingAccountantQueue(params: {
         ...(payment.notes ? { notes: payment.notes } : {}),
         recordedByRole: payment.recordedByRole,
         recordedByName: payment.recordedByName || 'المحاسب',
+        ...(typeof payment.receiptSeq === 'number' && payment.receiptSeq >= 1
+          ? { receiptSeq: payment.receiptSeq }
+          : {}),
+        ...(payment.receiptNumber ? { receiptNumber: payment.receiptNumber } : {}),
+        ...(!payment.isReversal && !payment.isTest
+          ? { receiptProvisional: false }
+          : {}),
         paidAt: payment.paidAt,
         balanceBeforeYer: payment.balanceBeforeYer,
         balanceAfterYer: payment.balanceAfterYer,
@@ -2723,6 +2863,9 @@ export async function syncPendingAccountantQueue(params: {
 
     const updatedPayment: StationPaymentRecord = {
       ...payment,
+      ...(firestoreSaved && !payment.isReversal && !payment.isTest
+        ? { receiptProvisional: false }
+        : {}),
       ...(isCloudOnly ? {} : { serverSynced: serverSaved }),
       firestoreSynced: firestoreSaved,
       syncStatus: overallSynced ? 'synced' : 'pending',
@@ -2743,10 +2886,10 @@ export async function syncPendingAccountantQueue(params: {
   }
 
   const updatedPayments = Array.from(updatedPaymentsMap.values()).sort((a, b) =>
-    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
   );
   const updatedLedger = Array.from(updatedLedgerMap.values()).sort((a, b) =>
-    String(b.date ?? '').localeCompare(String(a.date ?? '')),
+    compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
   );
 
   await saveStationAccountingLocal(safeId, {

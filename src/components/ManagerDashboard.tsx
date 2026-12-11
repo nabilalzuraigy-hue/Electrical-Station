@@ -67,9 +67,11 @@ import {
 import { DieselProfitLossSection } from './DieselProfitLossSection';
 import { ManagerGenerationSection } from './ManagerGenerationSection';
 import {
+  ManagerFoundationalExcelCard,
   ManagerStaffManagementCard,
   ManagerTestAndFoundationalCard,
 } from './ManagerSetupExtension';
+import { compareChronologicalAsc } from '../lib/receiptSequence';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import {
   PAYMENT_METHOD_LABELS,
@@ -255,8 +257,13 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 const map = new Map<string, MeterMatchRecord>();
                 [...prev, ...data.matches!].forEach((m) => map.set(m.id, m));
                 return Array.from(map.values()).sort((a, b) =>
-                  (b.matchedAt || b.capturedAt).localeCompare(
+                  compareChronologicalAsc(
                     a.matchedAt || a.capturedAt,
+                    b.matchedAt || b.capturedAt,
+                    undefined,
+                    undefined,
+                    a.id,
+                    b.id,
                   ),
                 );
               });
@@ -905,7 +912,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   const sortedAlerts = useMemo(() => {
     const all = [...(state.alerts ?? [])].sort((a, b) =>
-      b.createdAt.localeCompare(a.createdAt),
+      compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
     );
     if (alertFilter === 'pending') {
       return all.filter((al) => al.status === 'pending');
@@ -1355,10 +1362,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           {/* Top Header */}
           <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-4">
             <div className="min-w-0">
-              <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 truncate">
+              <h1 className="text-base sm:text-xl font-extrabold text-slate-900 leading-snug break-words">
                 لوحة مدير المحطة - {state.station.stationName}
               </h1>
-              <p className="text-xs text-slate-600 mt-0.5">
+              <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
                 {state.station.licenseStatus === 'active'
                   ? 'النسخة نشطة ومستقلة'
                   : 'النسخة موقوفة من الأدمن المطور'}
@@ -1369,29 +1376,29 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => exportStationReportExcel(state)}
-                className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-white border border-slate-300 text-slate-800 rounded-xl hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-white border border-slate-300 text-slate-800 rounded-xl hover:bg-slate-50 transition-colors shrink-0 cursor-pointer"
               >
-                <Download className="w-4 h-4 text-teal-700" />
-                تصدير Excel
+                <Download className="w-4 h-4 text-teal-700 shrink-0" />
+                <span>تصدير Excel</span>
               </button>
               {onOpenGuide && (
                 <button
                   type="button"
                   onClick={onOpenGuide}
-                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-teal-50 border border-teal-200 text-teal-800 rounded-xl hover:bg-teal-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-teal-50 border border-teal-200 text-teal-800 rounded-xl hover:bg-teal-100 transition-colors shrink-0 cursor-pointer"
                 >
-                  <BookOpen className="w-4 h-4" />
-                  الدليل
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  <span>الدليل</span>
                 </button>
               )}
               {onLogout && (
                 <button
                   type="button"
                   onClick={onLogout}
-                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl transition-colors shrink-0 cursor-pointer"
                 >
-                  <LogOut className="w-4 h-4" />
-                  خروج
+                  <LogOut className="w-4 h-4 shrink-0" />
+                  <span>خروج</span>
                 </button>
               )}
             </div>
@@ -1405,11 +1412,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <div className="grid grid-cols-2 gap-3">
               {/* 1. إجمالي المشتركين */}
               <div className="rounded-2xl bg-white/10 border border-white/15 p-3.5 sm:p-4 flex flex-col justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 truncate">
+                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 leading-snug break-words">
                   إجمالي المشتركين
                 </span>
-                <div className="flex items-baseline justify-between gap-1">
-                  <span className="text-xl sm:text-2xl font-extrabold text-white font-mono-nums truncate">
+                <div className="flex flex-wrap items-baseline justify-between gap-1">
+                  <span className="text-lg sm:text-2xl font-extrabold text-white font-mono-nums">
                     {metrics.activeSubscribers}
                   </span>
                   <span className="text-[11px] text-emerald-100/75 shrink-0">
@@ -1420,14 +1427,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
               {/* 2. المباع مقابل المولد */}
               <div className="rounded-2xl bg-white/10 border border-white/15 p-3.5 sm:p-4 flex flex-col justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 truncate">
+                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 leading-snug break-words">
                   المباع مقابل المولد
                 </span>
                 <div className="min-w-0">
-                  <div className="text-xl sm:text-2xl font-extrabold text-white font-mono-nums truncate">
+                  <div className="text-lg sm:text-2xl font-extrabold text-white font-mono-nums break-words">
                     {formatKwh(metrics.totalKwhSold)}
                   </div>
-                  <div className="text-[11px] text-emerald-100/85 font-mono-nums truncate mt-0.5">
+                  <div className="text-[11px] text-emerald-100/85 font-mono-nums leading-snug mt-0.5 break-words">
                     {metrics.mainGen > 0
                       ? `المولد: ${formatKwh(metrics.mainGen)}`
                       : 'لم يسجل توليد بعد'}
@@ -1437,24 +1444,24 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
               {/* 3. إجمالي النقد المحصل */}
               <div className="rounded-2xl bg-white/10 border border-white/15 p-3.5 sm:p-4 flex flex-col justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 truncate">
+                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 leading-snug break-words">
                   إجمالي النقد المحصل
                 </span>
-                <div className="text-xl sm:text-2xl font-extrabold text-emerald-300 font-mono-nums truncate">
+                <div className="text-lg sm:text-2xl font-extrabold text-emerald-300 font-mono-nums break-words">
                   {formatCompactYer(metrics.totalCollectedCash)}
                 </div>
               </div>
 
               {/* 4. المتأخرات غير المسددة */}
               <div className="rounded-2xl bg-white/10 border border-white/15 p-3.5 sm:p-4 flex flex-col justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 truncate">
+                <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 leading-snug break-words">
                   المتأخرات غير المسددة
                 </span>
                 <div className="min-w-0">
-                  <div className="text-xl sm:text-2xl font-extrabold text-rose-200 font-mono-nums truncate">
+                  <div className="text-lg sm:text-2xl font-extrabold text-rose-200 font-mono-nums break-words">
                     {formatCompactYer(metrics.totalUnpaidDebts)}
                   </div>
-                  <div className="text-[10px] text-rose-100/85 font-mono-nums truncate mt-0.5">
+                  <div className="text-[10px] text-rose-100/85 font-mono-nums leading-snug mt-0.5 break-words">
                     حالية: {formatCompactYer(managerArrearsSplit.totalCurrentCycleArrearsYer)} · قديمة:{' '}
                     {formatCompactYer(managerArrearsSplit.totalOldArrearsYer)}
                   </div>
@@ -1463,7 +1470,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             </div>
           </section>
 
-          {/* ONLY ONE Section Below: Closed-by-Default Synced Receipts Accordion */}
+          {/* Foundational Excel Upload / Replace / Delete directly on Home (No restrictions) */}
+          <ManagerFoundationalExcelCard
+            state={state}
+            staffToken={staffToken}
+            onUpdateState={onUpdateState}
+          />
+
+          {/* Closed-by-Default Synced Receipts Accordion */}
           <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
             <button
               type="button"
@@ -1473,8 +1487,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             >
               <div className="flex items-center gap-2 min-w-0">
                 <Banknote className="w-4 h-4 text-teal-700 shrink-0" />
-                <span className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
-                  آخر سندات القبض المزامنة ({managerAllTimeSummary.dedupedReceipts.length}) — اضغط للعرض
+                <span className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug break-words">
+                  سندات القبض المزامنة ({managerAllTimeSummary.dedupedReceipts.length}) — من الأقدم إلى الأحدث
                 </span>
               </div>
               <ChevronDown
@@ -1494,6 +1508,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   <table className="w-full text-xs text-right">
                     <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 sticky top-0">
                       <tr>
+                        <th className="py-2 px-3 font-bold">رقم السند</th>
                         <th className="py-2 px-3 font-bold">التاريخ</th>
                         <th className="py-2 px-3 font-bold">المشترك</th>
                         <th className="py-2 px-3 font-bold">المبلغ</th>
@@ -1504,8 +1519,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {managerAllTimeSummary.dedupedReceipts.slice(0, 50).map((rc) => (
+                      {managerAllTimeSummary.dedupedReceipts.slice(-50).map((rc) => (
                         <tr key={rc.id}>
+                          <td className="py-2 px-3 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
+                            {rc.receiptNumber || rc.id}
+                          </td>
                           <td className="py-2 px-3 font-mono-nums text-slate-600 whitespace-nowrap">
                             {new Date(rc.paidAt).toLocaleString('ar-YE')}
                           </td>
@@ -1579,7 +1597,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           </div>
 
           {/* 7 Collection Cards: 5 Field Collectors + 1 Office/Accountant (Hamed) + Grand Total */}
-          <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5">
             {managerDailySummary.collectorSlots.map((slot) => {
               const isSlot1 = slot.slotNumber === 1;
               const title =
@@ -1589,22 +1607,19 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               return (
                 <div
                   key={slot.slotNumber}
-                  className={`rounded-xl border p-3 space-y-1 ${
+                  className={`rounded-xl border p-3.5 space-y-1.5 ${
                     isSlot1
                       ? 'bg-teal-50/90 border-teal-300'
                       : 'bg-slate-50 border-slate-200'
                   }`}
                 >
-                  <div
-                    className="text-[11px] font-bold text-slate-700 truncate"
-                    title={title}
-                  >
+                  <div className="text-xs font-bold text-slate-800 leading-snug break-words">
                     {title}
                   </div>
-                  <div className="text-base sm:text-lg font-extrabold font-mono-nums text-slate-900">
+                  <div className="text-lg font-extrabold font-mono-nums text-slate-900">
                     {formatCompactYer(slot.totalYer)}
                   </div>
-                  <div className="text-[10px] text-slate-500 font-mono-nums truncate">
+                  <div className="text-[11px] text-slate-600 font-mono-nums leading-snug">
                     سندات: {slot.receiptsCount} · دورة:{' '}
                     {formatCompactYer(slot.currentCycleYer)}
                   </div>
@@ -1612,66 +1627,63 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               );
             })}
 
-            <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-3 space-y-1">
-              <div
-                className="text-[11px] font-extrabold text-sky-900 truncate"
-                title={`تحصيل ${managerDailySummary.accountantName} - محاسب / مكتب`}
-              >
+            <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-3.5 space-y-1.5">
+              <div className="text-xs font-extrabold text-sky-900 leading-snug break-words">
                 تحصيل {managerDailySummary.accountantName} - محاسب / مكتب
               </div>
-              <div className="text-[10px] font-semibold text-sky-700 truncate">
+              <div className="text-[11px] font-semibold text-sky-700 leading-snug">
                 محاسب + محصل مكتبي
               </div>
-              <div className="text-base sm:text-lg font-extrabold font-mono-nums text-sky-950">
+              <div className="text-lg font-extrabold font-mono-nums text-sky-950">
                 {formatCompactYer(managerDailySummary.accountantCashTodayYer)}
               </div>
-              <div className="text-[10px] text-sky-800 font-mono-nums truncate">
+              <div className="text-[11px] text-sky-800 font-mono-nums leading-snug">
                 سندات المكتب: {managerDailySummary.accountantReceiptsCount} · دورة:{' '}
                 {formatCompactYer(managerDailySummary.accountantCurrentCycleYer)}
               </div>
               {managerDailySummary.walletsTodayYer > 0 && (
-                <div className="text-[10px] text-sky-700 font-mono-nums truncate">
+                <div className="text-[11px] text-sky-700 font-mono-nums leading-snug">
                   محافظ وحوالات: {formatCompactYer(managerDailySummary.walletsTodayYer)}
                 </div>
               )}
             </div>
 
-            <div className="rounded-xl bg-emerald-700 text-white border border-emerald-800 p-3 space-y-1 col-span-2 md:col-span-1">
-              <div className="text-[11px] font-extrabold text-emerald-100 truncate">
+            <div className="rounded-xl bg-emerald-700 text-white border border-emerald-800 p-3.5 space-y-1.5 sm:col-span-2 lg:col-span-1">
+              <div className="text-xs font-extrabold text-emerald-100 leading-snug">
                 7. الإجمالي الكلي
               </div>
-              <div className="text-base sm:text-xl font-extrabold font-mono-nums">
+              <div className="text-lg sm:text-xl font-extrabold font-mono-nums">
                 {formatCompactYer(managerDailySummary.sevenCardTotalYer)}
               </div>
-              <div className="text-[10px] text-emerald-100 font-mono-nums truncate">
+              <div className="text-[11px] text-emerald-100 font-mono-nums leading-snug break-words">
                 5 محصلين + {managerDailySummary.accountantName} (مكتب)
               </div>
             </div>
           </div>
 
           {/* 4 Small Cycle / Arrears Split Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
             <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 flex items-center justify-between gap-2">
-              <span className="text-slate-700 font-semibold">تحصيل نفس الدورة</span>
-              <span className="font-mono-nums font-extrabold text-teal-800">
+              <span className="text-slate-700 font-semibold leading-snug">تحصيل نفس الدورة</span>
+              <span className="font-mono-nums font-extrabold text-teal-800 shrink-0">
                 {formatCompactYer(managerDailySummary.currentCycleCollectedYer)}
               </span>
             </div>
             <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 flex items-center justify-between gap-2">
-              <span className="text-slate-700 font-semibold">تحصيل المتأخرات القديمة</span>
-              <span className="font-mono-nums font-extrabold text-amber-800">
+              <span className="text-slate-700 font-semibold leading-snug">تحصيل المتأخرات القديمة</span>
+              <span className="font-mono-nums font-extrabold text-amber-800 shrink-0">
                 {formatCompactYer(managerDailySummary.oldArrearsCollectedYer)}
               </span>
             </div>
             <div className="rounded-xl bg-rose-50/70 border border-rose-200 px-3 py-2.5 flex items-center justify-between gap-2">
-              <span className="text-rose-800 font-semibold">متأخرات الدورة الحالية</span>
-              <span className="font-mono-nums font-extrabold text-rose-900">
+              <span className="text-rose-800 font-semibold leading-snug">متأخرات الدورة الحالية</span>
+              <span className="font-mono-nums font-extrabold text-rose-900 shrink-0">
                 {formatCompactYer(managerArrearsSplit.totalCurrentCycleArrearsYer)}
               </span>
             </div>
             <div className="rounded-xl bg-rose-50/70 border border-rose-200 px-3 py-2.5 flex items-center justify-between gap-2">
-              <span className="text-rose-800 font-semibold">المتأخرات القديمة المتبقية</span>
-              <span className="font-mono-nums font-extrabold text-rose-900">
+              <span className="text-rose-800 font-semibold leading-snug">المتأخرات القديمة المتبقية</span>
+              <span className="font-mono-nums font-extrabold text-rose-900 shrink-0">
                 {formatCompactYer(managerArrearsSplit.totalOldArrearsYer)}
               </span>
             </div>
@@ -1695,7 +1707,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               role="tab"
               aria-selected={lossGenTariffTab === 'generation'}
               onClick={() => setLossGenTariffTab('generation')}
-              className={`min-h-[44px] px-2 py-2 text-xs sm:text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`min-h-[48px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold rounded-xl transition-colors flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-center leading-tight cursor-pointer ${
                 lossGenTariffTab === 'generation'
                   ? 'bg-teal-700 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
@@ -1715,7 +1727,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               role="tab"
               aria-selected={lossGenTariffTab === 'zone_loss'}
               onClick={() => setLossGenTariffTab('zone_loss')}
-              className={`min-h-[44px] px-2 py-2 text-xs sm:text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`min-h-[48px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold rounded-xl transition-colors flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-center leading-tight cursor-pointer ${
                 lossGenTariffTab === 'zone_loss'
                   ? 'bg-teal-700 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
@@ -1735,7 +1747,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               role="tab"
               aria-selected={lossGenTariffTab === 'tariff_generator'}
               onClick={() => setLossGenTariffTab('tariff_generator')}
-              className={`min-h-[44px] px-2 py-2 text-xs sm:text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`min-h-[48px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold rounded-xl transition-colors flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-center leading-tight cursor-pointer ${
                 lossGenTariffTab === 'tariff_generator'
                   ? 'bg-teal-700 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
@@ -2013,9 +2025,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   onClick={() => setTariffAiAccordionOpen((v) => !v)}
                   className="w-full min-h-[52px] px-4 py-3 text-right flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors cursor-pointer"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <Sparkles className="w-4 h-4 text-teal-700 shrink-0" />
-                    <span className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
+                    <span className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug">
                       مطابقة صورة العداد مع رقم القراءة
                     </span>
                     <span
@@ -2094,7 +2106,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       className="w-full min-h-[44px] px-3 py-2 text-base font-bold border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
                         سعر الكيلووات (ر.ي)
@@ -2176,18 +2188,18 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       {activeScreen === 'subscribers_collectors' && (
         <div className="space-y-4">
           {/* 3 Buttons ONLY */}
-          <div className="grid grid-cols-3 gap-2 bg-white border border-slate-200 rounded-2xl p-1.5">
+          <div className="grid grid-cols-3 gap-1.5 sm:gap-2 bg-white border border-slate-200 rounded-2xl p-1.5">
             <button
               type="button"
               onClick={() => setSubColView('subscribers')}
-              className={`min-h-[46px] px-2 py-2 text-xs sm:text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`min-h-[50px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold rounded-xl transition-colors flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-center leading-tight cursor-pointer ${
                 subColView === 'subscribers'
                   ? 'bg-teal-700 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
               }`}
             >
               <Users className="w-4 h-4 shrink-0" />
-              <span className="truncate">
+              <span>
                 سجل المشتركين ({reconciledSubscribers.length})
               </span>
             </button>
@@ -2195,14 +2207,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <button
               type="button"
               onClick={() => setSubColView('collectors')}
-              className={`min-h-[46px] px-2 py-2 text-xs sm:text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`min-h-[50px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold rounded-xl transition-colors flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-center leading-tight cursor-pointer ${
                 subColView === 'collectors'
                   ? 'bg-teal-700 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
               }`}
             >
               <Users className="w-4 h-4 shrink-0" />
-              <span className="truncate">
+              <span>
                 إدارة المحصلين ({state.collectors.length})
               </span>
             </button>
@@ -2210,14 +2222,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <button
               type="button"
               onClick={() => setSubColView('diesel_profit')}
-              className={`min-h-[46px] px-2 py-2 text-xs sm:text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+              className={`min-h-[50px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold rounded-xl transition-colors flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-center leading-tight cursor-pointer ${
                 subColView === 'diesel_profit'
                   ? 'bg-teal-700 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-slate-100'
               }`}
             >
               <Flame className="w-4 h-4 shrink-0" />
-              <span className="truncate">الديزل والأرباح</span>
+              <span>الديزل والأرباح</span>
             </button>
           </div>
 
@@ -2630,7 +2642,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             >
               <div className="flex items-center gap-2 min-w-0">
                 <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
-                <span className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
+                <span className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug">
                   التنبيهات الفورية ومطابقة الصور
                 </span>
                 {pendingAlertsCount > 0 && (
@@ -3005,8 +3017,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             >
               <div className="flex items-center gap-2 min-w-0">
                 <Settings className="w-4 h-4 text-teal-700 shrink-0" />
-                <span className="text-xs sm:text-sm font-extrabold text-slate-900 truncate">
-                  إعدادات عامة أخرى (الوضع التجريبي، Excel التأسيسي، بيانات المحطة)
+                <span className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug">
+                  إعدادات عامة أخرى (الوضع التجريبي وبيانات المحطة)
                 </span>
               </div>
               <ChevronDown
@@ -3018,10 +3030,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
             {settingsGeneralOpen && (
               <div className="border-t border-slate-200 p-4 space-y-4">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                   <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
                     <div className="text-slate-500">معرف المحطة</div>
-                    <div className="font-mono-nums font-bold text-slate-900 mt-0.5 truncate">
+                    <div className="font-mono-nums font-bold text-slate-900 mt-0.5 break-all">
                       {state.station.stationId}
                     </div>
                   </div>
@@ -3117,7 +3129,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     </span>
                   )}
                 </div>
-                <span className="text-[10px] sm:text-xs font-bold leading-tight text-center line-clamp-2">
+                <span className="text-[10px] sm:text-xs font-bold leading-tight text-center break-words">
                   {item.label}
                 </span>
               </button>

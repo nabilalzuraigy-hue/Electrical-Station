@@ -368,6 +368,9 @@ export interface MeterReading {
 
 export interface PaymentReceipt {
   id: string;
+  receiptSeq?: number;
+  receiptNumber?: string;
+  receiptProvisional?: boolean;
   subscriberId: string;
   meterNumber: string;
   subscriberName: string;
@@ -421,6 +424,9 @@ export interface AccountantProfile {
 
 export interface StationPaymentRecord {
   id: string;
+  receiptSeq?: number;
+  receiptNumber?: string;
+  receiptProvisional?: boolean;
   stationId: string;
   subscriberId: string;
   subscriberNumber: string;
@@ -503,6 +509,8 @@ export interface CollectorCollectionSlot {
 
 export interface UnifiedDailyReceiptRow {
   id: string;
+  receiptSeq?: number;
+  receiptNumber?: string;
   subscriberId: string;
   subscriberNumber: string;
   meterNumber: string;

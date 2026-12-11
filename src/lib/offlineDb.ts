@@ -52,6 +52,12 @@ import {
   verifyDeveloperPasscodeStatic,
 } from './devicePinAuth';
 import {
+  compareChronologicalAsc,
+  getRecordReceiptSeq,
+  resolveReceiptSequenceForSync,
+  setLocalReceiptCounterFloor,
+} from './receiptSequence';
+import {
   clearCloudVaultLocalCache,
   CLOUD_ADMIN_TOKEN,
   canUseCloudAdminFallback,
@@ -966,26 +972,37 @@ function mapServerState(raw: {
       ...s,
       syncStatus: 'synced',
     })),
-    readings: (raw.readings ?? []).map((r) => ({
-      ...r,
-      syncStatus: 'synced',
-    })),
-    receipts: (raw.receipts ?? []).map((rc) => ({
-      ...rc,
-      syncStatus: 'synced',
-    })),
-    alerts: (raw.alerts ?? []).map((al) => ({
-      ...al,
-      syncStatus: 'synced',
-    })),
-    expenses: raw.expenses ?? [],
+    readings: (raw.readings ?? [])
+      .map((r) => ({ ...r, syncStatus: 'synced' as const }))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
+      ),
+    receipts: (raw.receipts ?? [])
+      .map((rc) => ({ ...rc, syncStatus: 'synced' as const }))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+      ),
+    alerts: (raw.alerts ?? [])
+      .map((al) => ({ ...al, syncStatus: 'synced' as const }))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
+      ),
+    expenses: (raw.expenses ?? []).sort((a, b) =>
+      compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
+    ),
     collectorLocations: raw.collectorLocations ?? [],
     payments: (raw.payments ?? [])
       .filter((p) => !p.isTest)
-      .map((p) => ({ ...p, syncStatus: 'synced' as const })),
+      .map((p) => ({ ...p, syncStatus: 'synced' as const }))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+      ),
     ledger: (raw.ledger ?? [])
       .filter((l) => !l.isTest)
-      .map((l) => ({ ...l, syncStatus: 'synced' as const })),
+      .map((l) => ({ ...l, syncStatus: 'synced' as const }))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
+      ),
   };
 }
 
@@ -1032,7 +1049,7 @@ function mergeCloudActivityIntoState(
       }
     });
   const readings = Array.from(rdMap.values()).sort((a, b) =>
-    String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+    compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
   );
 
   const rcMap = new Map<string, PaymentReceipt>();
@@ -1058,7 +1075,7 @@ function mergeCloudActivityIntoState(
       }
     });
   const receipts = Array.from(rcMap.values()).sort((a, b) =>
-    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
   );
 
   const cloudAlertsSynced = activity.alerts
@@ -1082,7 +1099,7 @@ function mergeCloudActivityIntoState(
     }
   });
   const collectorLocations = Array.from(locMap.values()).sort((a, b) =>
-    String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')),
+    compareChronologicalAsc(a.updatedAt, b.updatedAt, undefined, undefined, a.collectorCode, b.collectorCode),
   );
 
   const payments = mergePaymentLists(
@@ -1502,7 +1519,7 @@ function mergeLocalPendingWithCloud(
     ...keepLocalReadings.filter((r) => !rdIds.has(r.id)),
     ...mergedCloudReadings,
   ].sort((a, b) =>
-    String(b.recordedAt ?? '').localeCompare(String(a.recordedAt ?? '')),
+    compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
   );
 
   const keepLocalReceipts = local.receipts.filter(
@@ -1513,7 +1530,7 @@ function mergeLocalPendingWithCloud(
     ...keepLocalReceipts.filter((rc) => !rcIds.has(rc.id)),
     ...cloud.receipts,
   ].sort((a, b) =>
-    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+    compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
   );
 
   const pendingAlerts = (local.alerts ?? []).filter(
@@ -3558,27 +3575,70 @@ export async function syncStationPendingBatches(params: {
     const fallbackCode = isCloudOnly
       ? normalizeActivationCode(params.staffToken.slice('cloud_'.length))
       : '';
-    const safeBatch = batch.map((rc) =>
-      fallbackCode && !/^[A-Z0-9-]+$/.test(rc.collectorUid || '')
-        ? { ...rc, collectorUid: fallbackCode }
-        : rc,
-    );
+    const resolvedBatch: PaymentReceipt[] = [];
+    for (const rc of batch) {
+      let updatedRc =
+        fallbackCode && !/^[A-Z0-9-]+$/.test(rc.collectorUid || '')
+          ? { ...rc, collectorUid: fallbackCode }
+          : rc;
+      if (!updatedRc.receiptSeq || updatedRc.receiptProvisional) {
+        const resolved = await resolveReceiptSequenceForSync({
+          stationId,
+          itemId: updatedRc.id,
+          currentSeq: updatedRc.receiptSeq,
+          currentNumber: updatedRc.receiptNumber,
+          currentProvisional: updatedRc.receiptProvisional,
+          existingReceipts: [
+            ...working.receipts.filter((w) => !resolvedBatch.some((rb) => rb.id === w.id)),
+            ...resolvedBatch,
+          ],
+          existingPayments: working.payments,
+          staffToken: params.staffToken,
+          managerCode: params.managerCode || working.station.licenseCode,
+          collectorCode: updatedRc.collectorUid,
+          accountantId: params.accountantId,
+          accountantCode: params.accountantCode,
+          updatedBy: updatedRc.collectorName,
+        });
+        updatedRc = {
+          ...updatedRc,
+          receiptSeq: resolved.receiptSeq,
+          receiptNumber: resolved.receiptNumber,
+          receiptProvisional: resolved.receiptProvisional,
+        };
+      }
+      resolvedBatch.push(updatedRc);
+    }
+
+    const resolvedById = new Map(resolvedBatch.map((r) => [r.id, r]));
+    working = {
+      ...working,
+      receipts: working.receipts.map((rc) => resolvedById.get(rc.id) ?? rc),
+    };
+
     const affectedSubs = Array.from(
-      new Set(safeBatch.map((rc) => rc.subscriberId)),
+      new Set(resolvedBatch.map((rc) => rc.subscriberId)),
     )
       .map((id) => subById.get(id))
       .filter((s): s is Subscriber => Boolean(s));
 
     let serverOk = false;
     if (!isCloudOnly) {
-      const serverPayload = safeBatch.filter(
+      const serverPayload = resolvedBatch.filter(
         (rc) => rc.syncStatus === 'pending' || !rc.serverSynced,
       );
       if (serverPayload.length === 0) {
         serverOk = true;
       } else {
         try {
-          await apiRequest(
+          const batchResp = await apiRequest<{
+            ok?: boolean;
+            reassignedReceipts?: Array<{
+              id: string;
+              receiptSeq: number;
+              receiptNumber: string;
+            }>;
+          }>(
             `/api/stations/${encodeURIComponent(stationId)}/sync-batch`,
             {
               method: 'POST',
@@ -3590,6 +3650,25 @@ export async function syncStationPendingBatches(params: {
             },
             params.staffToken,
           );
+          if (Array.isArray(batchResp?.reassignedReceipts)) {
+            for (const item of batchResp.reassignedReceipts) {
+              const cur = resolvedById.get(item.id);
+              if (cur && item.receiptSeq >= 1) {
+                const updated: PaymentReceipt = {
+                  ...cur,
+                  receiptSeq: item.receiptSeq,
+                  receiptNumber: item.receiptNumber,
+                  receiptProvisional: false,
+                };
+                resolvedById.set(item.id, updated);
+                setLocalReceiptCounterFloor(stationId, item.receiptSeq);
+              }
+            }
+            working = {
+              ...working,
+              receipts: working.receipts.map((rc) => resolvedById.get(rc.id) ?? rc),
+            };
+          }
           serverOk = true;
         } catch (err) {
           if (!(err instanceof StaticHostingNoBackendError)) {
@@ -3599,11 +3678,15 @@ export async function syncStationPendingBatches(params: {
       }
     }
 
+    const finalSafeBatch = resolvedBatch.map((rc) => resolvedById.get(rc.id) ?? rc);
     const firestoreResults = await Promise.all(
-      safeBatch.map((rc) =>
-        rc.firestoreSynced === true
+      finalSafeBatch.map((rc) =>
+        rc.firestoreSynced === true && !rc.receiptProvisional
           ? Promise.resolve(true)
-          : saveCollectorReceiptTextToFirestore({ stationId, receipt: rc }),
+          : saveCollectorReceiptTextToFirestore({
+              stationId,
+              receipt: { ...rc, receiptProvisional: false },
+            }),
       ),
     );
 
@@ -3613,9 +3696,19 @@ export async function syncStationPendingBatches(params: {
     >();
     const syncedSubIds = new Set<string>();
 
-    safeBatch.forEach((rc, idx) => {
+    finalSafeBatch.forEach((rc, idx) => {
       const fsOk = Boolean(firestoreResults[idx]);
       const overallOk = isCloudOnly ? fsOk : serverOk || fsOk;
+      if (fsOk && rc.receiptProvisional) {
+        const finalized = { ...rc, receiptProvisional: false };
+        resolvedById.set(rc.id, finalized);
+        working = {
+          ...working,
+          receipts: working.receipts.map((item) =>
+            item.id === rc.id ? finalized : item,
+          ),
+        };
+      }
       rcStatusMap.set(rc.id, {
         synced: overallOk,
         serverSynced: isCloudOnly ? rc.serverSynced : serverOk,
@@ -3727,6 +3820,7 @@ export async function dispatchReadingToCloudBackground(params: {
   serverSynced: boolean;
   firestoreReadingSynced: boolean;
   firestoreReceiptSynced: boolean;
+  updatedReceipt?: PaymentReceipt;
 }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
@@ -3747,23 +3841,45 @@ export async function dispatchReadingToCloudBackground(params: {
     ),
   };
 
+  let canonicalReceipt = params.receipt;
   let serverSynced = false;
 
   if (!isCloudOnly) {
     try {
-      await apiRequest(
+      const syncResp = await apiRequest<{
+        ok?: boolean;
+        reassignedReceipts?: Array<{
+          id: string;
+          receiptSeq: number;
+          receiptNumber: string;
+        }>;
+      }>(
         `/api/stations/${encodeURIComponent(params.stationId)}/sync-batch`,
         {
           method: 'POST',
           body: JSON.stringify({
             subscribers: params.subscriber ? [params.subscriber] : [],
             readings: [textOnlyReading],
-            receipts: params.receipt ? [params.receipt] : [],
+            receipts: canonicalReceipt ? [canonicalReceipt] : [],
             alerts: (params.alerts ?? []).map((a) => ({ ...a, photoUrl: '' })),
           }),
         },
         params.staffToken,
       );
+      if (canonicalReceipt && Array.isArray(syncResp?.reassignedReceipts)) {
+        const match = syncResp.reassignedReceipts.find(
+          (r) => r.id === canonicalReceipt!.id,
+        );
+        if (match && match.receiptSeq >= 1) {
+          canonicalReceipt = {
+            ...canonicalReceipt,
+            receiptSeq: match.receiptSeq,
+            receiptNumber: match.receiptNumber,
+            receiptProvisional: false,
+          };
+          setLocalReceiptCounterFloor(params.stationId, match.receiptSeq);
+        }
+      }
       serverSynced = true;
     } catch {
       // Keep local pending status if offline or API unreachable
@@ -3784,10 +3900,10 @@ export async function dispatchReadingToCloudBackground(params: {
       stationId: params.stationId,
       reading: textOnlyReading,
     }),
-    params.receipt
+    canonicalReceipt
       ? saveCollectorReceiptTextToFirestore({
           stationId: params.stationId,
-          receipt: params.receipt,
+          receipt: { ...canonicalReceipt, receiptProvisional: false },
         })
       : Promise.resolve(true),
     params.subscriber && collectorCodeForSub
@@ -3812,6 +3928,21 @@ export async function dispatchReadingToCloudBackground(params: {
     ),
   ]);
 
+  if (canonicalReceipt && receiptOk) {
+    canonicalReceipt = { ...canonicalReceipt, receiptProvisional: false };
+    const st = await loadStationLocalState(params.stationId);
+    if (st) {
+      await saveStationLocalState({
+        ...st,
+        receipts: st.receipts.map((item) =>
+          item.id === canonicalReceipt!.id
+            ? { ...item, ...canonicalReceipt, firestoreSynced: true, syncStatus: 'synced' }
+            : item,
+        ),
+      });
+    }
+  }
+
   const synced = isCloudOnly
     ? readingOk && receiptOk
     : serverSynced || (readingOk && receiptOk);
@@ -3821,6 +3952,7 @@ export async function dispatchReadingToCloudBackground(params: {
     serverSynced,
     firestoreReadingSynced: readingOk,
     firestoreReceiptSynced: receiptOk,
+    ...(canonicalReceipt ? { updatedReceipt: canonicalReceipt } : {}),
   };
 }
 
@@ -3836,6 +3968,7 @@ export async function dispatchReceiptToCloudBackground(params: {
   synced: boolean;
   serverSynced: boolean;
   firestoreSynced: boolean;
+  updatedReceipt?: PaymentReceipt;
 }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { synced: false, serverSynced: false, firestoreSynced: false };
@@ -3845,7 +3978,7 @@ export async function dispatchReceiptToCloudBackground(params: {
   const fallbackCode = params.staffToken.startsWith('cloud_')
     ? normalizeActivationCode(params.staffToken.slice('cloud_'.length))
     : '';
-  const safeReceipt: PaymentReceipt =
+  let safeReceipt: PaymentReceipt =
     fallbackCode && !/^[A-Z0-9-]+$/.test(params.receipt.collectorUid || '')
       ? { ...params.receipt, collectorUid: fallbackCode }
       : params.receipt;
@@ -3858,7 +3991,14 @@ export async function dispatchReceiptToCloudBackground(params: {
   let serverSynced = false;
   if (!isCloudOnly) {
     try {
-      await apiRequest(
+      const syncResp = await apiRequest<{
+        ok?: boolean;
+        reassignedReceipts?: Array<{
+          id: string;
+          receiptSeq: number;
+          receiptNumber: string;
+        }>;
+      }>(
         `/api/stations/${encodeURIComponent(params.stationId)}/sync-batch`,
         {
           method: 'POST',
@@ -3870,6 +4010,18 @@ export async function dispatchReceiptToCloudBackground(params: {
         },
         params.staffToken,
       );
+      if (Array.isArray(syncResp?.reassignedReceipts)) {
+        const match = syncResp.reassignedReceipts.find((r) => r.id === safeReceipt.id);
+        if (match && match.receiptSeq >= 1) {
+          safeReceipt = {
+            ...safeReceipt,
+            receiptSeq: match.receiptSeq,
+            receiptNumber: match.receiptNumber,
+            receiptProvisional: false,
+          };
+          setLocalReceiptCounterFloor(params.stationId, match.receiptSeq);
+        }
+      }
       serverSynced = true;
     } catch {
       // fallback to Firestore
@@ -3879,7 +4031,7 @@ export async function dispatchReceiptToCloudBackground(params: {
   const [firestoreSynced] = await Promise.all([
     saveCollectorReceiptTextToFirestore({
       stationId: params.stationId,
-      receipt: safeReceipt,
+      receipt: { ...safeReceipt, receiptProvisional: false },
     }),
     params.subscriber && collectorCodeForSub
       ? saveStationSubscriberToFirestore({
@@ -3894,10 +4046,26 @@ export async function dispatchReceiptToCloudBackground(params: {
       : Promise.resolve(true),
   ]);
 
+  if (firestoreSynced) {
+    safeReceipt = { ...safeReceipt, receiptProvisional: false };
+    const st = await loadStationLocalState(params.stationId);
+    if (st) {
+      await saveStationLocalState({
+        ...st,
+        receipts: st.receipts.map((item) =>
+          item.id === safeReceipt.id
+            ? { ...item, ...safeReceipt, firestoreSynced: true, syncStatus: 'synced' }
+            : item,
+        ),
+      });
+    }
+  }
+
   return {
     synced: isCloudOnly ? firestoreSynced : serverSynced || firestoreSynced,
     serverSynced,
     firestoreSynced,
+    updatedReceipt: safeReceipt,
   };
 }
 
@@ -4471,7 +4639,7 @@ export function exportCollectorReadingsExcel(
   }));
 
   const receiptRows = scopedReceipts.map((rc) => ({
-    'رقم السند': rc.id,
+    'رقم السند': rc.receiptNumber || rc.id,
     'رقم العداد': rc.meterNumber,
     'اسم المشترك': rc.subscriberName,
     'المبلغ المدفوع (ر.ي)': rc.amountPaidYer,
@@ -4526,7 +4694,7 @@ export function exportStationReportExcel(state: StationLocalState): void {
   });
 
   const receiptRows = state.receipts.map((r) => ({
-    'رقم السند': r.id,
+    'رقم السند': r.receiptNumber || r.id,
     'رقم العداد': r.meterNumber,
     'اسم المشترك': r.subscriberName,
     'المبلغ المدفوع (ريال يمني)': r.amountPaidYer,

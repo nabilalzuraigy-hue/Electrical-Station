@@ -65,6 +65,12 @@ import {
   subscriberBelongsToCollector,
 } from '../lib/reconcileStation';
 import {
+  claimCanonicalReceiptSequence,
+  compareChronologicalAsc,
+  getRecordReceiptSeq,
+  reserveLocalReceiptSequence,
+} from '../lib/receiptSequence';
+import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
   type AccessCodeRecord,
@@ -534,7 +540,14 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     const seen = new Set<string>();
     const list: PaymentReceipt[] = [];
     const sorted = [...state.receipts].sort((a, b) =>
-      String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+      compareChronologicalAsc(
+        a.paidAt,
+        b.paidAt,
+        getRecordReceiptSeq(a),
+        getRecordReceiptSeq(b),
+        a.id,
+        b.id,
+      ),
     );
     for (const rc of sorted) {
       if (!rc?.id || seen.has(rc.id)) continue;
@@ -1185,7 +1198,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     });
   }, [selectedSubscriber, latestApprovedForSelected, state.receipts, mergedCollectorPayments]);
 
-  const persistCashReceiptOnly = (options?: {
+  const persistCashReceiptOnly = async (options?: {
     closeImmediately?: boolean;
     linkedReadingId?: string;
   }) => {
@@ -1223,16 +1236,35 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     const nextBalance = Math.max(0, baseDebtToDeduct - paidAmount);
     const receiptId = sanitizeFirestoreId(`rc_${Date.now()}`);
 
+    const currentState = stateRef.current;
     // Deduplicate against existing receipts
-    if (stateRef.current.receipts.some((rc) => rc.id === receiptId)) {
+    if (currentState.receipts.some((rc) => rc.id === receiptId)) {
       if (options?.closeImmediately) {
         closeSubscriberWorkspace();
       }
       return;
     }
 
+    const seqAlloc = isOnline
+      ? await claimCanonicalReceiptSequence({
+          stationId: currentState.station.stationId,
+          staffToken,
+          receipts: currentState.receipts,
+          payments: currentState.payments ?? [],
+          collectorCode: resolvedCollectorCode || undefined,
+          updatedBy: collectorName,
+        })
+      : reserveLocalReceiptSequence({
+          stationId: currentState.station.stationId,
+          receipts: currentState.receipts,
+          payments: currentState.payments ?? [],
+        });
+
     const newReceipt: PaymentReceipt = {
       id: receiptId,
+      receiptSeq: seqAlloc.receiptSeq,
+      receiptNumber: seqAlloc.receiptNumber,
+      ...(seqAlloc.receiptProvisional ? { receiptProvisional: true } : {}),
       subscriberId: targetSubId,
       meterNumber: targetSub.meterNumber,
       subscriberName: targetSub.subscriberName,
@@ -1247,8 +1279,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       firestoreSynced: false,
     };
 
-    const currentState = stateRef.current;
-    const updatedSubscribers = currentState.subscribers.map((s) =>
+    const latestAfterSeq = stateRef.current;
+    const updatedSubscribers = latestAfterSeq.subscribers.map((s) =>
       s.id === targetSubId
         ? {
             ...s,
@@ -1264,9 +1296,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
     const updatedSubRecord = updatedSubscribers.find((s) => s.id === targetSubId);
     const nextLocalState: StationLocalState = {
-      ...currentState,
+      ...latestAfterSeq,
       subscribers: updatedSubscribers,
-      receipts: [newReceipt, ...currentState.receipts],
+      receipts: [...latestAfterSeq.receipts, newReceipt],
     };
 
     // Instant local state + UI update (debt drops & cash rises immediately)
@@ -1283,7 +1315,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
     // Silent background queue dispatch with 10s -> 30s retry on failure
     void dispatchReceiptToCloudBackground({
-      stationId: currentState.station.stationId,
+      stationId: nextLocalState.station.stationId,
       staffToken,
       receipt: newReceipt,
       subscriber: updatedSubRecord,
@@ -1294,6 +1326,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           return;
         }
         const latest = stateRef.current;
+        const resolvedRc = syncRes.updatedReceipt;
         const syncedState: StationLocalState = {
           ...latest,
           subscribers: latest.subscribers.map((s) =>
@@ -1305,6 +1338,13 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             rc.id === receiptId
               ? {
                   ...rc,
+                  ...(resolvedRc
+                    ? {
+                        receiptSeq: resolvedRc.receiptSeq,
+                        receiptNumber: resolvedRc.receiptNumber,
+                        receiptProvisional: resolvedRc.receiptProvisional,
+                      }
+                    : {}),
                   syncStatus: syncRes.synced ? ('synced' as const) : rc.syncStatus,
                   serverSynced: syncRes.serverSynced,
                   firestoreSynced: syncRes.firestoreSynced,
@@ -1517,15 +1557,31 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       });
     }
 
-    const latestBeforeSave = stateRef.current;
-    const nextReceipts = [...latestBeforeSave.receipts];
+    const preSaveSnapshot = stateRef.current;
     const debtAfterCashOnly = Math.max(0, debtBeforeReading - cashToApply);
     let createdReceipt: PaymentReceipt | undefined;
     if (cashToApply > 0) {
       const rcId = sanitizeFirestoreId(`rc_${Date.now()}`);
-      if (!nextReceipts.some((rc) => rc.id === rcId)) {
+      if (!preSaveSnapshot.receipts.some((rc) => rc.id === rcId)) {
+        const seqAlloc = isOnline
+          ? await claimCanonicalReceiptSequence({
+              stationId: preSaveSnapshot.station.stationId,
+              staffToken,
+              receipts: preSaveSnapshot.receipts,
+              payments: preSaveSnapshot.payments ?? [],
+              collectorCode: resolvedCollectorCode || undefined,
+              updatedBy: collectorName,
+            })
+          : reserveLocalReceiptSequence({
+              stationId: preSaveSnapshot.station.stationId,
+              receipts: preSaveSnapshot.receipts,
+              payments: preSaveSnapshot.payments ?? [],
+            });
         createdReceipt = {
           id: rcId,
+          receiptSeq: seqAlloc.receiptSeq,
+          receiptNumber: seqAlloc.receiptNumber,
+          ...(seqAlloc.receiptProvisional ? { receiptProvisional: true } : {}),
           subscriberId: targetSubId,
           meterNumber: targetSub.meterNumber,
           subscriberName: targetSub.subscriberName,
@@ -1541,9 +1597,14 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           serverSynced: false,
           firestoreSynced: false,
         };
-        nextReceipts.unshift(createdReceipt);
       }
     }
+
+    const latestBeforeSave = stateRef.current;
+    const nextReceipts =
+      createdReceipt && !latestBeforeSave.receipts.some((rc) => rc.id === createdReceipt!.id)
+        ? [...latestBeforeSave.receipts, createdReceipt]
+        : [...latestBeforeSave.receipts];
 
     const updatedSubscribers = latestBeforeSave.subscribers.map((s) => {
       if (s.id !== targetSubId) return s;
@@ -1586,9 +1647,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     const nextLocalState: StationLocalState = {
       ...latestBeforeSave,
       subscribers: updatedSubscribers,
-      readings: [newReading, ...latestBeforeSave.readings],
+      readings: [...latestBeforeSave.readings, newReading],
       receipts: nextReceipts,
-      alerts: [...localAlerts, ...(latestBeforeSave.alerts ?? [])],
+      alerts: [...(latestBeforeSave.alerts ?? []), ...localAlerts],
     };
 
     // Instant local save + UI state update
@@ -1711,6 +1772,13 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                 rc.id === createdReceipt.id
                   ? {
                       ...rc,
+                      ...(res.updatedReceipt
+                        ? {
+                            receiptSeq: res.updatedReceipt.receiptSeq,
+                            receiptNumber: res.updatedReceipt.receiptNumber,
+                            receiptProvisional: res.updatedReceipt.receiptProvisional,
+                          }
+                        : {}),
                       syncStatus:
                         res.serverSynced || res.firestoreReceiptSynced
                           ? ('synced' as const)
@@ -1772,7 +1840,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     // 1. If reading is already approved OR collector only wants cash receipt
     if (activeApprovedSession) {
       if (permissions.canCollectCash && cashPaidYer > 0) {
-        persistCashReceiptOnly({
+        await persistCashReceiptOnly({
           closeImmediately: true,
           linkedReadingId: activeApprovedSession.readingId,
         });
@@ -1788,7 +1856,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       (!permissions.canRecordReadings ||
         (!hasPhotoOrManualReason && activeFinalReading === null))
     ) {
-      persistCashReceiptOnly({
+      await persistCashReceiptOnly({
         closeImmediately: true,
         linkedReadingId: latestApprovedForSelected?.id,
       });
@@ -1951,17 +2019,17 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     collectorId: activeCollector?.id,
                   })
                 }
-                className="min-h-[44px] px-3.5 py-2 text-xs font-bold rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[44px] px-3.5 py-2 text-xs font-bold rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 transition-colors inline-flex items-center justify-center gap-2 text-center leading-snug shrink-0 cursor-pointer"
               >
-                <Download className="w-4 h-4 text-teal-700" />
-                حفظ القراءات للكمبيوتر (USB)
+                <Download className="w-4 h-4 text-teal-700 shrink-0" />
+                <span>حفظ القراءات للكمبيوتر (USB)</span>
               </button>
             </div>
 
             {/* 4 كروت ملخص صغيرة في شبكة 2x2 فقط */}
             <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
               <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5">
-                <div className="text-[11px] font-medium text-slate-600">
+                <div className="text-[11px] font-medium text-slate-600 leading-snug">
                   المشتركين
                 </div>
                 <div className="text-lg sm:text-xl font-extrabold text-slate-900 font-mono-nums mt-0.5">
@@ -1970,22 +2038,22 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               </div>
 
               <div className="rounded-xl bg-teal-50/70 border border-teal-200 px-3 py-2.5">
-                <div className="text-[11px] font-medium text-teal-800">
+                <div className="text-[11px] font-medium text-teal-800 leading-snug">
                   فواتير (الدورة)
                 </div>
-                <div className="text-lg sm:text-xl font-extrabold text-teal-900 font-mono-nums mt-0.5">
+                <div className="text-lg sm:text-xl font-extrabold text-teal-900 font-mono-nums mt-0.5 break-words">
                   {formatCompactYer(myCollectorKpis.totalBillsYer)}
                 </div>
               </div>
 
               <div className="rounded-xl bg-rose-50/70 border border-rose-200 px-3 py-2.5">
-                <div className="text-[11px] font-medium text-rose-800">
+                <div className="text-[11px] font-medium text-rose-800 leading-snug">
                   متأخرات
                 </div>
-                <div className="text-lg sm:text-xl font-extrabold text-rose-900 font-mono-nums mt-0.5">
+                <div className="text-lg sm:text-xl font-extrabold text-rose-900 font-mono-nums mt-0.5 break-words">
                   {formatCompactYer(myCollectorKpis.totalArrearsYer)}
                 </div>
-                <div className="text-[10px] text-rose-700 font-mono-nums mt-0.5 truncate">
+                <div className="text-[10px] text-rose-700 font-mono-nums mt-0.5 leading-snug break-words">
                   قديمة: {formatCompactYer(myCollectorKpis.totalOldArrearsYer)} · حالية:{' '}
                   {formatCompactYer(myCollectorKpis.totalCurrentCycleArrearsYer)}
                 </div>
@@ -2092,11 +2160,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                         {subNum}
                       </div>
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                        <div className="text-sm sm:text-base font-bold text-slate-900 leading-snug break-words">
                           {sub.subscriberName}
                         </div>
                         <div className="text-xs text-slate-500 flex items-center gap-1.5 flex-wrap">
-                          <span className="truncate">{sub.zoneStreet}</span>
+                          <span className="leading-snug">{sub.zoneStreet}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono-nums text-slate-700">
                             الاستهلاك:{' '}
@@ -2167,22 +2235,22 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         >
           {/* شريط أعلى مدمج + التابات الأربعة الثابتة */}
           <div className="shrink-0 bg-white border-b border-slate-200">
-            <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
+            <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 min-h-14 py-1.5 flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={closeSubscriberWorkspace}
                 className="min-h-[44px] px-2.5 text-xs sm:text-sm font-bold text-slate-700 hover:text-slate-950 hover:bg-slate-100 rounded-xl inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
                 <ArrowRight className="w-4 h-4" />
-                خط السير
+                <span>خط السير</span>
               </button>
 
               <div className="min-w-0 flex-1 text-center">
-                <div className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+                <div className="text-sm sm:text-base font-extrabold text-slate-900 leading-snug break-words">
                   #{selectedSubscriber.subscriberNumber || selectedSubscriber.id.replace(/^sub_/, '')} ·{' '}
                   {selectedSubscriber.subscriberName}
                 </div>
-                <div className="text-[11px] text-slate-500 truncate font-mono-nums">
+                <div className="text-[11px] text-slate-500 leading-snug font-mono-nums break-words">
                   {selectedSubscriber.zoneStreet} · عداد {selectedSubscriber.meterNumber || 'بدون عداد'}
                 </div>
               </div>
@@ -2222,14 +2290,14 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveDetailTab(tab.id)}
-                    className={`min-h-[46px] px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-bold whitespace-nowrap inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+                    className={`min-h-[48px] px-1 sm:px-3 py-1.5 text-[11px] sm:text-sm font-bold flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 text-center leading-tight border-b-2 transition-colors cursor-pointer ${
                       active
                         ? 'border-teal-700 text-teal-800 bg-teal-50/50'
                         : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                    <span className="truncate">{tab.label}</span>
+                    <span>{tab.label}</span>
                   </button>
                 );
               })}
@@ -2492,7 +2560,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                             {latestSubscriberLocalPhoto.readingValue !== undefined &&
                                               ` · القراءة: ${latestSubscriberLocalPhoto.readingValue}`}
                                           </div>
-                                          <div className="text-[11px] text-slate-500 truncate">
+                                          <div className="text-[11px] text-slate-500 leading-snug break-words">
                                             {new Date(
                                               latestSubscriberLocalPhoto.capturedAt,
                                             ).toLocaleString('ar-YE')}{' '}
@@ -2891,7 +2959,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             <button
                               type="button"
                               onClick={() => setSelectedSmsType('reading')}
-                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg leading-snug cursor-pointer ${
                                 selectedSmsType === 'reading'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
@@ -2902,7 +2970,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             <button
                               type="button"
                               onClick={() => setSelectedSmsType('payment')}
-                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg leading-snug cursor-pointer ${
                                 selectedSmsType === 'payment'
                                   ? 'bg-teal-700 border-teal-700 text-white'
                                   : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
@@ -2913,7 +2981,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             <button
                               type="button"
                               onClick={() => setSelectedSmsType('reminder')}
-                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-bold border rounded-lg leading-snug cursor-pointer ${
                                 selectedSmsType === 'reminder'
                                   ? 'bg-amber-600 border-amber-600 text-white'
                                   : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-50'
@@ -2994,6 +3062,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             <table className="w-full text-xs sm:text-sm text-right">
                               <thead className="bg-slate-50 text-slate-600 text-xs border-b border-slate-200 sticky top-0">
                                 <tr>
+                                  <th className="py-2.5 px-3 font-bold">رقم السند</th>
                                   <th className="py-2.5 px-3 font-bold">المشترك</th>
                                   <th className="py-2.5 px-3 font-bold">العداد</th>
                                   <th className="py-2.5 px-3 font-bold">المبلغ المقبوض</th>
@@ -3002,8 +3071,11 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
-                                {myCollectorReceipts.slice(0, 100).map((rc) => (
+                                {myCollectorReceipts.slice(-100).map((rc) => (
                                   <tr key={rc.id} className="hover:bg-slate-50/70">
+                                    <td className="py-2.5 px-3 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
+                                      {rc.receiptNumber || rc.id}
+                                    </td>
                                     <td className="py-2.5 px-3">
                                       <div className="font-bold text-slate-900">
                                         #{rc.subscriberId.replace(/^sub_/, '')} · {rc.subscriberName}
@@ -3029,7 +3101,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                 {myCollectorReceipts.length === 0 && (
                                   <tr>
                                     <td
-                                      colSpan={5}
+                                      colSpan={6}
                                       className="py-6 text-center text-xs text-slate-500"
                                     >
                                       لم تسجّل أي سندات قبض نقدية لمشتركيك بعد.

@@ -287,6 +287,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
+    function isValidReceiptCounter(data) {
+      return data.keys().hasAll(['stationId', 'lastSeq', 'updatedAt'])
+        && data.keys().hasOnly(['stationId', 'lastSeq', 'updatedAt', 'updatedBy', 'managerCode', 'collectorCode', 'accountantId', 'accountantCode'])
+        && isValidId(data.stationId)
+        && data.lastSeq is number && data.lastSeq >= 0
+        && data.updatedAt is timestamp && data.updatedAt == request.time
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 120))
+        && (!('managerCode' in data) || isValidCode(data.managerCode))
+        && (!('collectorCode' in data) || isValidCode(data.collectorCode))
+        && (!('accountantId' in data) || isValidId(data.accountantId))
+        && (!('accountantCode' in data) || isValidCode(data.accountantCode));
+    }
+
     function isValidSubscriber(data) {
       return data.keys().hasAll(['meterNumber', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'updatedAt'])
         && data.keys().hasOnly(['subscriberNumber', 'meterNumber', 'needsMeterNumberCompletion', 'needsMeterReview', 'previousReadingDate', 'creditBalanceYer', 'subscriberName', 'phone', 'previousReading', 'currentReading', 'previousDebtYer', 'zoneStreet', 'sequenceOrder', 'assignedCollectorId', 'subscriberType', 'billingCycle', 'managerCode', 'accountantId', 'accountantCode', 'collectorCode', 'updatedAt'])
@@ -346,7 +359,10 @@ service cloud.firestore {
 
     function isValidReceipt(data) {
       return data.keys().hasAll(['subscriberId', 'meterNumber', 'subscriberName', 'readingId', 'amountPaidYer', 'remainingBalanceYer', 'collectorUid', 'collectorName', 'paidAt', 'createdAt'])
-        && data.keys().hasOnly(['subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'readingId', 'amountPaidYer', 'remainingBalanceYer', 'collectorUid', 'collectorName', 'paidAt', 'createdAt'])
+        && data.keys().hasOnly(['receiptSeq', 'receiptNumber', 'receiptProvisional', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'readingId', 'amountPaidYer', 'remainingBalanceYer', 'collectorUid', 'collectorName', 'paidAt', 'createdAt'])
+        && (!('receiptSeq' in data) || (data.receiptSeq is number && data.receiptSeq >= 1))
+        && (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 40))
+        && (!('receiptProvisional' in data) || data.receiptProvisional is bool)
         && isValidId(data.subscriberId)
         && (!('subscriberNumber' in data) || (data.subscriberNumber is string && data.subscriberNumber.size() <= 40))
         && data.meterNumber is string && data.meterNumber.size() <= 40
@@ -447,8 +463,11 @@ service cloud.firestore {
 
     function isValidStationPayment(data) {
       return data.keys().hasAll(['id', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'amountPaidYer', 'method', 'transactionRef', 'recordedByRole', 'recordedByName', 'paidAt', 'balanceBeforeYer', 'balanceAfterYer'])
-        && data.keys().hasOnly(['id', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'amountPaidYer', 'method', 'transactionRef', 'notes', 'recordedByRole', 'recordedByName', 'paidAt', 'balanceBeforeYer', 'balanceAfterYer', 'creditAddedYer', 'isReversal', 'reversedPaymentId', 'isTest', 'accountantId', 'accountantCode', 'managerCode', 'createdAt'])
+        && data.keys().hasOnly(['id', 'receiptSeq', 'receiptNumber', 'receiptProvisional', 'stationId', 'subscriberId', 'subscriberNumber', 'meterNumber', 'subscriberName', 'amountPaidYer', 'method', 'transactionRef', 'notes', 'recordedByRole', 'recordedByName', 'paidAt', 'balanceBeforeYer', 'balanceAfterYer', 'creditAddedYer', 'isReversal', 'reversedPaymentId', 'isTest', 'collectorCode', 'accountantId', 'accountantCode', 'managerCode', 'createdAt'])
         && isValidId(data.id)
+        && (!('receiptSeq' in data) || (data.receiptSeq is number && data.receiptSeq >= 1))
+        && (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 40))
+        && (!('receiptProvisional' in data) || data.receiptProvisional is bool)
         && isValidId(data.stationId)
         && isValidId(data.subscriberId)
         && data.subscriberNumber is string && data.subscriberNumber.size() >= 1 && data.subscriberNumber.size() <= 40
@@ -467,6 +486,7 @@ service cloud.firestore {
         && (!('isReversal' in data) || data.isReversal is bool)
         && (!('reversedPaymentId' in data) || (data.reversedPaymentId is string && data.reversedPaymentId.size() <= 128))
         && (!('isTest' in data) || data.isTest is bool)
+        && (!('collectorCode' in data) || isValidCode(data.collectorCode))
         && (!('accountantId' in data) || isValidId(data.accountantId))
         && (!('accountantCode' in data) || isValidCode(data.accountantCode))
         && (!('managerCode' in data) || isValidCode(data.managerCode))
@@ -746,16 +766,51 @@ service cloud.firestore {
       allow delete: if isValidId(stationId) && (isAdmin() || true);
 
       match /settings/{settingId} {
-        allow get: if isValidId(stationId) && settingId == 'tariff';
+        allow get: if isValidId(stationId) && (settingId == 'tariff' || settingId == 'receiptCounter');
         allow list: if true;
-        allow create, update: if isValidId(stationId)
-          && settingId == 'tariff'
-          && isValidStationTariff(incoming())
-          && (
-            isAdmin() ||
-            isStationActive(stationId) ||
-            ('managerCode' in incoming() && isValidCode(incoming().managerCode))
-          );
+        allow create: if isValidId(stationId) && (
+          (settingId == 'tariff'
+            && isValidStationTariff(incoming())
+            && (
+              isAdmin() ||
+              isStationActive(stationId) ||
+              ('managerCode' in incoming() && isValidCode(incoming().managerCode))
+            )) ||
+          (settingId == 'receiptCounter'
+            && isStationActive(stationId)
+            && isValidReceiptCounter(incoming())
+            && incoming().stationId == stationId
+            && (
+              isAdmin() ||
+              isStationStaff(stationId) ||
+              ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+              ('collectorCode' in incoming() && isActiveCodeForStation(incoming().collectorCode, stationId)) ||
+              ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId)) ||
+              ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))
+            ))
+        );
+        allow update: if isValidId(stationId) && (
+          (settingId == 'tariff'
+            && isValidStationTariff(incoming())
+            && (
+              isAdmin() ||
+              isStationActive(stationId) ||
+              ('managerCode' in incoming() && isValidCode(incoming().managerCode))
+            )) ||
+          (settingId == 'receiptCounter'
+            && isStationActive(stationId)
+            && isValidReceiptCounter(incoming())
+            && incoming().stationId == stationId
+            && (incoming().lastSeq >= existing().lastSeq || (incoming().lastSeq == 0 && isStationFoundationalCleared(stationId)))
+            && (
+              isAdmin() ||
+              isStationStaff(stationId) ||
+              ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+              ('collectorCode' in incoming() && isActiveCodeForStation(incoming().collectorCode, stationId)) ||
+              ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId)) ||
+              ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))
+            ))
+        );
         allow delete: if isValidId(stationId) && (isAdmin() || true);
       }
 
@@ -864,7 +919,19 @@ service cloud.firestore {
             ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId)) ||
             ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))
           );
-        allow update: if false;
+        allow update: if isValidId(paymentId) && isValidId(stationId) && isStationActive(stationId)
+          && isValidStationPayment(incoming())
+          && incoming().id == existing().id
+          && incoming().stationId == existing().stationId
+          && incoming().amountPaidYer == existing().amountPaidYer
+          && incoming().diff(existing()).affectedKeys().hasOnly(['receiptSeq', 'receiptNumber', 'receiptProvisional'])
+          && (
+            isAdmin() ||
+            isStationStaff(stationId) ||
+            ('managerCode' in incoming() && isActiveManagerCodeForStation(incoming().managerCode, stationId)) ||
+            ('accountantId' in incoming() && isActiveAccountantForStation(stationId, incoming().accountantId)) ||
+            ('accountantCode' in incoming() && isActiveAccountantCodeForStation(incoming().accountantCode, stationId))
+          );
         allow delete: if isValidId(paymentId) && (isAdmin() || isStationFoundationalCleared(stationId) || (isStationActive(stationId) && existing().isTest == true));
       }
 
@@ -914,10 +981,13 @@ service cloud.firestore {
             isActiveCodeForStation(incoming().collectorUid, stationId) ||
             isStationActive(stationId)
           );
-        allow update: if isValidId(receiptId) && isStationActive(stationId) && (isAdmin() || isStationOwner(stationId)) && isValidReceipt(incoming())
+        allow update: if isValidId(receiptId) && isStationActive(stationId) && isValidReceipt(incoming())
           && incoming().createdAt == existing().createdAt
           && incoming().subscriberId == existing().subscriberId
-          && incoming().diff(existing()).affectedKeys().hasOnly(['amountPaidYer', 'remainingBalanceYer']);
+          && (
+            ((isAdmin() || isStationOwner(stationId)) && incoming().diff(existing()).affectedKeys().hasOnly(['amountPaidYer', 'remainingBalanceYer', 'receiptSeq', 'receiptNumber', 'receiptProvisional'])) ||
+            ((isStationStaff(stationId) || isActiveCodeForStation(incoming().collectorUid, stationId)) && incoming().diff(existing()).affectedKeys().hasOnly(['receiptSeq', 'receiptNumber', 'receiptProvisional']))
+          );
         allow delete: if isValidId(receiptId) && (isAdmin() || isStationFoundationalCleared(stationId));
       }
 

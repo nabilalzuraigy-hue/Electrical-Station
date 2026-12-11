@@ -179,6 +179,9 @@ interface ManagerAlertRecord {
 
 interface PaymentReceiptRecord {
   id: string;
+  receiptSeq?: number;
+  receiptNumber?: string;
+  receiptProvisional?: boolean;
   subscriberId: string;
   meterNumber: string;
   subscriberName: string;
@@ -255,6 +258,9 @@ interface MeterMatchServerRecord {
 
 interface StationPaymentServerRecord {
   id: string;
+  receiptSeq?: number;
+  receiptNumber?: string;
+  receiptProvisional?: boolean;
   stationId: string;
   subscriberId: string;
   subscriberNumber: string;
@@ -311,6 +317,7 @@ interface StationDataBucket {
   ledger?: Record<string, LedgerEntryServerRecord>;
   testSubscribers?: Record<string, SubscriberRecord>;
   meterMatches?: Record<string, MeterMatchServerRecord>;
+  receiptCounter?: number;
 }
 
 interface PersistentStore {
@@ -1034,6 +1041,77 @@ function subscriberBelongsToCollectorServer(
   return effectiveZones.some((z) => subZone === z);
 }
 
+function formatServerReceiptNumber(seq: number): string {
+  const clean = Math.max(1, Math.round(Number(seq) || 1));
+  return String(clean).padStart(5, '0');
+}
+
+function parseServerReceiptSeq(seq?: unknown, num?: unknown): number {
+  if (typeof seq === 'number' && Number.isInteger(seq) && seq >= 1) {
+    return seq;
+  }
+  const raw = String(num ?? '').trim();
+  const m = raw.match(/(\d{1,10})$/);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 1 ? n : 0;
+}
+
+function collectUsedServerReceiptSeqs(
+  bucket: StationDataBucket,
+  excludeId?: string,
+): Set<number> {
+  const used = new Set<number>();
+  for (const rc of Object.values(bucket.receipts ?? {})) {
+    if (!rc || rc.id === excludeId) continue;
+    const s = parseServerReceiptSeq(rc.receiptSeq, rc.receiptNumber);
+    if (s >= 1) used.add(s);
+  }
+  for (const p of Object.values(bucket.payments ?? {})) {
+    if (!p || p.id === excludeId || p.isReversal || p.isTest) continue;
+    const s = parseServerReceiptSeq(p.receiptSeq, p.receiptNumber);
+    if (s >= 1) used.add(s);
+  }
+  return used;
+}
+
+function allocateNextServerReceiptSeq(
+  bucket: StationDataBucket,
+  minFloor = 0,
+): number {
+  const used = collectUsedServerReceiptSeqs(bucket);
+  const maxUsed = used.size > 0 ? Math.max(...used) : 0;
+  const base = Math.max(
+    Number(bucket.receiptCounter ?? 0) || 0,
+    maxUsed,
+    Math.floor(Number(minFloor) || 0),
+  );
+  const nextSeq = base + 1;
+  bucket.receiptCounter = nextSeq;
+  return nextSeq;
+}
+
+function compareServerChronoAsc(
+  aDate?: string,
+  bDate?: string,
+  aSeq?: number,
+  bSeq?: number,
+  aId?: string,
+  bId?: string,
+): number {
+  const aMs = aDate ? Date.parse(aDate) : NaN;
+  const bMs = bDate ? Date.parse(bDate) : NaN;
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return aMs - bMs;
+  }
+  const strCmp = String(aDate ?? '').localeCompare(String(bDate ?? ''));
+  if (strCmp !== 0) return strCmp;
+  const sa = typeof aSeq === 'number' && aSeq >= 1 ? aSeq : Number.MAX_SAFE_INTEGER;
+  const sb = typeof bSeq === 'number' && bSeq >= 1 ? bSeq : Number.MAX_SAFE_INTEGER;
+  if (sa !== sb) return sa - sb;
+  return String(aId ?? '').localeCompare(String(bId ?? ''));
+}
+
 function buildStationStatePayload(
   stationId: string,
   role: 'admin' | 'manager' | 'collector' | 'accountant',
@@ -1044,23 +1122,44 @@ function buildStationStatePayload(
   reconcileBucketSubscribersServer(bucket);
   const allSubscribers = Object.values(bucket.subscribers);
   const allReadings = Object.values(bucket.readings).sort((a, b) =>
-    b.recordedAt.localeCompare(a.recordedAt),
+    compareServerChronoAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
   );
   const allReceipts = Object.values(bucket.receipts).sort((a, b) =>
-    b.paidAt.localeCompare(a.paidAt),
+    compareServerChronoAsc(
+      a.paidAt,
+      b.paidAt,
+      parseServerReceiptSeq(a.receiptSeq, a.receiptNumber),
+      parseServerReceiptSeq(b.receiptSeq, b.receiptNumber),
+      a.id,
+      b.id,
+    ),
   );
   const allAlerts = Object.values(bucket.alerts ?? {}).sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt),
+    compareServerChronoAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
   );
 
   const stationCodes = Object.values(store.codes).filter(
     (c) => c.stationId === stationId,
   );
   const allPayments = Object.values(bucket.payments ?? {}).sort((a, b) =>
-    String(b.paidAt ?? '').localeCompare(String(a.paidAt ?? '')),
+    compareServerChronoAsc(
+      a.paidAt,
+      b.paidAt,
+      parseServerReceiptSeq(a.receiptSeq, a.receiptNumber),
+      parseServerReceiptSeq(b.receiptSeq, b.receiptNumber),
+      a.id,
+      b.id,
+    ),
   );
   const allLedger = Object.values(bucket.ledger ?? {}).sort((a, b) =>
-    String(b.date ?? b.createdAt ?? '').localeCompare(String(a.date ?? a.createdAt ?? '')),
+    compareServerChronoAsc(
+      a.date || a.createdAt,
+      b.date || b.createdAt,
+      undefined,
+      undefined,
+      a.id,
+      b.id,
+    ),
   );
 
   if (role === 'collector' && collectorCode) {
@@ -1095,10 +1194,10 @@ function buildStationStatePayload(
   }
 
   const allExpenses = Object.values(bucket.expenses ?? {}).sort((a, b) =>
-    (b.date || b.createdAt).localeCompare(a.date || a.createdAt),
+    compareServerChronoAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
   );
   const allLocations = Object.values(bucket.collectorLocations ?? {}).sort((a, b) =>
-    b.updatedAt.localeCompare(a.updatedAt),
+    compareServerChronoAsc(a.updatedAt, b.updatedAt, undefined, undefined, a.collectorCode, b.collectorCode),
   );
 
   return {
@@ -2808,16 +2907,23 @@ async function startServer() {
     res.json({
       station,
       readings: Object.values(bucket.readings).sort((a, b) =>
-        b.recordedAt.localeCompare(a.recordedAt),
+        compareServerChronoAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
       ),
       receipts: Object.values(bucket.receipts).sort((a, b) =>
-        b.paidAt.localeCompare(a.paidAt),
+        compareServerChronoAsc(
+          a.paidAt,
+          b.paidAt,
+          parseServerReceiptSeq(a.receiptSeq, a.receiptNumber),
+          parseServerReceiptSeq(b.receiptSeq, b.receiptNumber),
+          a.id,
+          b.id,
+        ),
       ),
       expenses: Object.values(bucket.expenses ?? {}).sort((a, b) =>
-        (b.date || b.createdAt).localeCompare(a.date || a.createdAt),
+        compareServerChronoAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
       ),
       alerts: Object.values(bucket.alerts ?? {}).sort((a, b) =>
-        b.createdAt.localeCompare(a.createdAt),
+        compareServerChronoAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
       ),
     });
   });
@@ -4125,7 +4231,7 @@ Return JSON with:
             !String(m.subscriberId || '').startsWith('test_');
         })
         .sort((a, b) =>
-          (b.matchedAt || b.capturedAt).localeCompare(a.matchedAt || a.capturedAt),
+          compareServerChronoAsc(a.matchedAt || a.capturedAt, b.matchedAt || b.capturedAt, undefined, undefined, a.id, b.id),
         );
       res.json({ matches });
     },
@@ -4772,6 +4878,12 @@ Return JSON with:
       }
     }
 
+    const reassignedReceipts: Array<{
+      id: string;
+      receiptSeq: number;
+      receiptNumber: string;
+    }> = [];
+
     if (receipts.length > 0) {
       if (!perms.canCollectCash) {
         res.status(403).json({ error: 'ليست لديك صلاحية تحصيل النقد.' });
@@ -4780,7 +4892,16 @@ Return JSON with:
       for (const rc of receipts) {
         const rcId = normalizeId(rc?.id);
         // Ignore duplicate receipt IDs to prevent double deduction
-        if (bucket.receipts[rcId]) {
+        const existingRc = bucket.receipts[rcId];
+        if (existingRc) {
+          const exSeq = parseServerReceiptSeq(existingRc.receiptSeq, existingRc.receiptNumber);
+          if (exSeq >= 1) {
+            reassignedReceipts.push({
+              id: rcId,
+              receiptSeq: exSeq,
+              receiptNumber: existingRc.receiptNumber || formatServerReceiptNumber(exSeq),
+            });
+          }
           continue;
         }
         const subId = normalizeId(rc?.subscriberId);
@@ -4803,8 +4924,29 @@ Return JSON with:
         const paidAt = String(rc?.paidAt ?? new Date().toISOString());
         const readingId = normalizeId(rc?.readingId);
 
+        const usedSeqs = collectUsedServerReceiptSeqs(bucket, rcId);
+        const incomingSeq = parseServerReceiptSeq(rc?.receiptSeq, rc?.receiptNumber);
+        let finalSeq: number;
+        if (incomingSeq >= 1 && !usedSeqs.has(incomingSeq)) {
+          finalSeq = incomingSeq;
+          bucket.receiptCounter = Math.max(bucket.receiptCounter ?? 0, finalSeq);
+        } else {
+          finalSeq = allocateNextServerReceiptSeq(bucket);
+        }
+        const finalNumber = formatServerReceiptNumber(finalSeq);
+        if (finalSeq !== incomingSeq || rc?.receiptProvisional) {
+          reassignedReceipts.push({
+            id: rcId,
+            receiptSeq: finalSeq,
+            receiptNumber: finalNumber,
+          });
+        }
+
         bucket.receipts[rcId] = {
           id: rcId,
+          receiptSeq: finalSeq,
+          receiptNumber: finalNumber,
+          receiptProvisional: false,
           subscriberId: targetSub ? targetSub.id : subId,
           meterNumber: String(rc?.meterNumber ?? targetSub?.meterNumber ?? ''),
           subscriberName: String(rc?.subscriberName ?? targetSub?.subscriberName ?? ''),
@@ -4821,7 +4963,25 @@ Return JSON with:
 
     reconcileBucketSubscribersServer(bucket);
     saveStore(store);
-    res.json({ ok: true, syncedCount });
+    res.json({
+      ok: true,
+      syncedCount,
+      ...(reassignedReceipts.length > 0 ? { reassignedReceipts } : {}),
+    });
+  });
+
+  app.post('/api/stations/:stationId/receipt-counter/next', requireStaff, (req, res) => {
+    const station = store.stations[req.params.stationId];
+    if (!station) {
+      res.status(404).json({ error: 'المحطة غير موجودة.' });
+      return;
+    }
+    const bucket = getBucket(station.stationId);
+    const minFloor = Math.max(0, Math.floor(Number(req.body?.minFloor) || 0));
+    const receiptSeq = allocateNextServerReceiptSeq(bucket, minFloor);
+    const receiptNumber = formatServerReceiptNumber(receiptSeq);
+    saveStore(store);
+    res.json({ ok: true, receiptSeq, receiptNumber });
   });
 
   // ============================================================
@@ -5270,12 +5430,32 @@ Return JSON with:
       }
     }
 
-    bucket.payments[p.id] = p;
+    const existingPay = bucket.payments[p.id];
+    let savedPayment: StationPaymentServerRecord = existingPay ?? { ...p };
+    if (!existingPay && !p.isReversal && !p.isTest) {
+      const usedSeqs = collectUsedServerReceiptSeqs(bucket, p.id);
+      const reqSeq = parseServerReceiptSeq(p.receiptSeq, p.receiptNumber);
+      let finalSeq: number;
+      if (reqSeq >= 1 && !usedSeqs.has(reqSeq)) {
+        finalSeq = reqSeq;
+        bucket.receiptCounter = Math.max(bucket.receiptCounter ?? 0, finalSeq);
+      } else {
+        finalSeq = allocateNextServerReceiptSeq(bucket);
+      }
+      savedPayment = {
+        ...p,
+        receiptSeq: finalSeq,
+        receiptNumber: formatServerReceiptNumber(finalSeq),
+        receiptProvisional: false,
+      };
+    }
+
+    bucket.payments[p.id] = savedPayment;
     if (led?.id) {
       bucket.ledger[led.id] = led;
     }
-    if (p.isTest) {
-      const targetTestSub = bucket.testSubscribers?.[p.subscriberId];
+    if (savedPayment.isTest) {
+      const targetTestSub = bucket.testSubscribers?.[savedPayment.subscriberId];
       if (targetTestSub) {
         if (typeof req.body?.updatedDebtYer === 'number') {
           targetTestSub.previousDebtYer = Math.max(0, Math.round(req.body.updatedDebtYer));
@@ -5289,7 +5469,7 @@ Return JSON with:
       reconcileBucketSubscribersServer(bucket);
     }
     saveStore(store);
-    res.json({ ok: true });
+    res.json({ ok: true, payment: savedPayment });
   });
 
   app.post('/api/stations/:stationId/ledger/reverse', requireStaff, (req, res) => {
@@ -5427,10 +5607,6 @@ Return JSON with:
       res.status(404).json({ error: 'المحطة غير موجودة.' });
       return;
     }
-    if (!station.officialModeStarted) {
-      res.status(400).json({ error: 'يجب بدء التشغيل الرسمي أولاً.' });
-      return;
-    }
     const bucket = getBucket(req.params.stationId);
     if (req.body?.replaceExisting === true) {
       bucket.subscribers = {};
@@ -5443,11 +5619,15 @@ Return JSON with:
       bucket.subscribers[sub.id] = sub;
     }
     if (req.body?.finalize === true) {
+      const nowIso = new Date().toISOString();
+      station.officialModeStarted = true;
+      station.officialModeStartedAt = station.officialModeStartedAt || nowIso;
+      station.testModeCleared = true;
       station.foundationalExcelUploaded = true;
       station.foundationalExcelUploadedAt =
-        String(req.body?.foundationalExcelUploadedAt || '') || new Date().toISOString();
+        String(req.body?.foundationalExcelUploadedAt || '') || nowIso;
       delete station.foundationalClearedAt;
-      station.updatedAt = new Date().toISOString();
+      station.updatedAt = nowIso;
     }
     saveStore(store);
     res.json({ ok: true, count: list.length, station });
@@ -5472,6 +5652,7 @@ Return JSON with:
     bucket.payments = {};
     bucket.ledger = {};
     bucket.alerts = {};
+    bucket.receiptCounter = 0;
     station.foundationalExcelUploaded = false;
     delete station.foundationalExcelUploadedAt;
     station.foundationalClearedAt = nowIso;

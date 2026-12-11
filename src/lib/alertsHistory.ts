@@ -29,7 +29,7 @@ function writeLocalStorageHistory(entries: AlertHistoryEntry[]): void {
   try {
     localStorage.setItem(
       ALERTS_HISTORY_STORAGE_KEY,
-      JSON.stringify(entries.slice(0, 500)),
+      JSON.stringify(entries.slice(-500)),
     );
   } catch {
     // Ignore storage quota errors
@@ -39,7 +39,7 @@ function writeLocalStorageHistory(entries: AlertHistoryEntry[]): void {
 export function loadAlertsHistorySync(stationId: string): AlertHistoryEntry[] {
   return readLocalStorageHistory()
     .filter((entry) => entry && entry.stationId === stationId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
 export async function loadAlertsHistory(
@@ -65,12 +65,12 @@ export async function loadAlertsHistory(
   }
 
   const allMerged = Array.from(mergedMap.values()).sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt),
+    a.createdAt.localeCompare(b.createdAt),
   );
 
   if (allMerged.length > 0) {
     writeLocalStorageHistory(allMerged);
-    void idbSet(ALERTS_HISTORY_STORAGE_KEY, allMerged.slice(0, 500)).catch(
+    void idbSet(ALERTS_HISTORY_STORAGE_KEY, allMerged.slice(-500)).catch(
       () => {},
     );
   }
@@ -121,8 +121,8 @@ export async function appendAlertsHistory(
   }
 
   const allSorted = Array.from(map.values())
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .slice(0, 500);
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .slice(-500);
 
   if (changed) {
     writeLocalStorageHistory(allSorted);

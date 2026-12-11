@@ -319,7 +319,7 @@ export const CollectorTrackingMap: React.FC<CollectorTrackingMapProps> = ({
                 <div className="min-w-0 space-y-1">
                   <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
                     <Users className="w-4 h-4 text-teal-700 shrink-0" />
-                    <span className="truncate">{col.name}</span>
+                    <span className="break-words">{col.name}</span>
                   </div>
                   <div className="text-xs text-slate-500 font-mono-nums">
                     كود: {code} ·{' '}

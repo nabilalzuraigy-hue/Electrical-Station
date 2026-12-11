@@ -22,6 +22,7 @@ import {
 } from './firebase';
 import { idbGet, idbSet } from './indexedDbCache';
 import { cloudAdminSyncStationState } from './cloudAdminStore';
+import { resetLocalReceiptCounter } from './receiptSequence';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise((resolve) => {
@@ -1458,9 +1459,6 @@ export async function uploadFoundationalSubscribersToStation(params: {
   station: StationConfig;
   subscribers: Subscriber[];
 }> {
-  if (!params.station.officialModeStarted) {
-    throw new Error('يجب مسح بيانات التجربة وتفعيل التشغيل الرسمي أولاً قبل رفع الإكسل الأساسي.');
-  }
   if (params.subscribers.length === 0) {
     throw new Error('قائمة المشتركين فارغة.');
   }
@@ -1476,6 +1474,9 @@ export async function uploadFoundationalSubscribersToStation(params: {
 
   const nextStation: StationConfig = {
     ...params.station,
+    officialModeStarted: true,
+    officialModeStartedAt: params.station.officialModeStartedAt || nowIso,
+    testModeCleared: true,
     foundationalExcelUploaded: true,
     foundationalExcelUploadedAt: nowIso,
     foundationalClearedAt: undefined,
@@ -1666,7 +1667,8 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     }
   }
 
-  // 2. Update local cloud vault, station IDB state, and accounting IDB cache immediately
+  // 2. Update local cloud vault, receipt counter, station IDB state, and accounting IDB cache immediately
+  resetLocalReceiptCounter(safeStationId);
   await withTimeout(
     cloudAdminSyncStationState({ station: nextStation, subscribers: [], clearAllActivity: true }).catch(() => {}),
     3000,
@@ -1728,6 +1730,17 @@ export async function deleteFoundationalSubscribersFromStation(params: {
             },
             throwOnError: false,
           });
+
+          await setDoc(
+            doc(db, 'stations', safeStationId, 'settings', 'receiptCounter'),
+            {
+              stationId: safeStationId,
+              lastSeq: 0,
+              ...(mgrCode ? { managerCode: mgrCode } : {}),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true },
+          ).catch(() => {});
 
           const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
           await Promise.all(

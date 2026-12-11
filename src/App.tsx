@@ -688,7 +688,7 @@ function StationWorkspace() {
     <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 safe-top bg-white border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex items-center justify-between gap-2 sm:gap-6">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-6">
           <a
             href="#top"
             onClick={(e) => {
@@ -701,12 +701,12 @@ function StationWorkspace() {
                 setActiveTab('accountant');
               else setActiveTab('activation');
             }}
-            className="inline-flex items-center gap-2 sm:gap-2.5 text-sm sm:text-xl font-extrabold tracking-tight text-slate-900 min-w-0"
+            className="inline-flex items-center gap-2 sm:gap-2.5 text-xs sm:text-xl font-extrabold tracking-tight text-slate-900 leading-snug"
           >
-            <span className="w-8 h-8 rounded-lg bg-teal-700 text-white inline-flex items-center justify-center shrink-0">
+            <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-teal-700 text-white inline-flex items-center justify-center shrink-0">
               <Zap className="w-4 h-4" />
             </span>
-            <span className="truncate">نظام إدارة الكهرباء التجارية</span>
+            <span>نظام إدارة الكهرباء التجارية</span>
           </a>
 
           {isLoggedIn && (
@@ -728,13 +728,13 @@ function StationWorkspace() {
                 ))}
               </nav>
 
-              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => setGuideOpen(true)}
-                  className="px-2.5 sm:px-3 py-2 text-xs font-bold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-bold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <BookOpen className="w-3.5 h-3.5" />
+                  <BookOpen className="w-3.5 h-3.5 shrink-0" />
                   <span className="hidden sm:inline">دليل المستخدم</span>
                   <span className="sm:hidden">الدليل</span>
                 </button>
@@ -742,10 +742,10 @@ function StationWorkspace() {
                 <button
                   type="button"
                   onClick={() => void handleLogout()}
-                  className="px-3 sm:px-4 py-2 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  خروج
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span>خروج</span>
                 </button>
               </div>
             </>
