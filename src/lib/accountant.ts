@@ -901,6 +901,15 @@ export async function createReversingPaymentEntry(params: {
   const reversalId = `rev_${params.originalPayment.id}_${Date.now()}`;
   const ledgerId = `led_rev_${params.originalPayment.id}_${Date.now()}`;
 
+  const origRefLabel = params.originalPayment.receiptNumber
+    ? `#${params.originalPayment.receiptNumber} (${params.originalPayment.id})`
+    : params.originalPayment.id;
+  const origCollectorCode =
+    params.originalPayment.collectorCode &&
+    /^[A-Z0-9-]{4,40}$/.test(normalizeCodeForHash(params.originalPayment.collectorCode))
+      ? normalizeCodeForHash(params.originalPayment.collectorCode)
+      : '';
+
   const reversalPayment: StationPaymentRecord = {
     id: reversalId,
     stationId: safeStationId,
@@ -914,6 +923,7 @@ export async function createReversingPaymentEntry(params: {
     notes: params.reason.trim() || 'قيد عكسي لتصحيح سداد',
     recordedByRole: params.recordedByRole,
     recordedByName: params.recordedByName,
+    ...(origCollectorCode ? { collectorCode: origCollectorCode } : {}),
     ...(accCode ? { accountantCode: accCode } : {}),
     paidAt: nowIso,
     balanceBeforeYer: debtBefore,
@@ -935,7 +945,7 @@ export async function createReversingPaymentEntry(params: {
     subscriberName: params.subscriber.subscriberName,
     entryType: 'reversal',
     date: nowIso,
-    description: `قيد عكسي للسند ${params.originalPayment.id}: ${params.reason.trim() || 'تصحيح حساب'}`,
+    description: `قيد عكسي للسند ${origRefLabel}: ${params.reason.trim() || 'تصحيح حساب'}`,
     debitYer: amount,
     creditYer: 0,
     balanceAfterYer: debtAfter,
@@ -1013,6 +1023,9 @@ export async function createReversingPaymentEntry(params: {
     ...(ledgerEntry.isTest ? { isTest: true } : {}),
   };
 
+  if (origCollectorCode) {
+    fsPayment.collectorCode = origCollectorCode;
+  }
   if (params.managerCode) {
     const code = normalizeCodeForHash(params.managerCode);
     fsPayment.managerCode = code;
@@ -1519,12 +1532,57 @@ export function computeDailyReconciliation(params: {
 
   const dedupedReceipts: UnifiedDailyReceiptRow[] = [];
   const seenReceiptIds = new Set<string>();
-  const recordedSignatures: Array<{
+  const recordedCollectorSignatures: Array<{
     subscriberId: string;
     meterNumber: string;
     amountYer: number;
     tsMs: number;
+    receiptSeq: number;
   }> = [];
+
+  // Map every original receipt/payment (across all dates) so reversals route to the original collector/office slot symmetrically
+  const origEventMetaById = new Map<
+    string,
+    {
+      isCollector: boolean;
+      collectorCode?: string;
+      collectorName?: string;
+      method: PaymentMethod;
+      receiptSeq?: number;
+    }
+  >();
+  if (!params.isTestMode) {
+    for (const rc of params.receipts) {
+      if (!rc?.id) continue;
+      const isOffice = isOfficeIdentity(rc.collectorName, rc.collectorUid);
+      origEventMetaById.set(rc.id, {
+        isCollector: !isOffice,
+        collectorCode: rc.collectorUid,
+        collectorName: rc.collectorName,
+        method: 'cash',
+        receiptSeq: getRecordReceiptSeq(rc),
+      });
+    }
+  }
+  for (const p of params.payments) {
+    if (!p?.id || p.isReversal) continue;
+    if (Boolean(p.isTest) !== Boolean(params.isTestMode)) continue;
+    const isOffice =
+      p.recordedByRole !== 'collector' ||
+      isOfficeIdentity(p.recordedByName, p.collectorCode);
+    origEventMetaById.set(p.id, {
+      isCollector: !isOffice,
+      collectorCode: p.collectorCode,
+      collectorName: p.recordedByName,
+      method: p.method,
+      receiptSeq: getRecordReceiptSeq(p),
+    });
+  }
+
+  const appliedSplitByEventId = new Map<
+    string,
+    { currentCycleYer: number; oldArrearsYer: number }
+  >();
 
   if (!params.isTestMode) {
     for (const rc of params.receipts) {
@@ -1533,30 +1591,22 @@ export function computeDailyReconciliation(params: {
       const amt = Math.max(0, Math.round(Number(rc.amountPaidYer) || 0));
       if (amt <= 0) continue;
 
-      const rcMs = Date.parse(String(rc.paidAt ?? ''));
-      const isDuplicateNearTime = recordedSignatures.some(
-        (sig) =>
-          (sig.subscriberId === rc.subscriberId ||
-            (sig.meterNumber && sig.meterNumber === rc.meterNumber)) &&
-          Math.abs(sig.amountYer - amt) <= 0.5 &&
-          Number.isFinite(rcMs) &&
-          Number.isFinite(sig.tsMs) &&
-          Math.abs(rcMs - sig.tsMs) < 30000,
-      );
-      if (isDuplicateNearTime) continue;
-
       seenReceiptIds.add(rc.id);
-      recordedSignatures.push({
+      const rcMs = Date.parse(String(rc.paidAt ?? ''));
+      const rcSeq = getRecordReceiptSeq(rc);
+      recordedCollectorSignatures.push({
         subscriberId: rc.subscriberId,
         meterNumber: rc.meterNumber,
         amountYer: amt,
         tsMs: rcMs,
+        receiptSeq: rcSeq,
       });
 
       const split = cycleSplits?.splitByEventKey.get(rc.id) ?? {
         currentCycleYer: amt,
         oldArrearsYer: 0,
       };
+      appliedSplitByEventId.set(rc.id, split);
 
       const isOffice = isOfficeIdentity(rc.collectorName, rc.collectorUid);
       const matchedSub = subById.get(rc.subscriberId);
@@ -1637,25 +1687,25 @@ export function computeDailyReconciliation(params: {
     if (Boolean(p.isTest) !== Boolean(params.isTestMode)) continue;
     if (!matchAllDates && !p?.paidAt?.startsWith(date)) continue;
 
-    const isOffice =
-      p.recordedByRole !== 'collector' ||
-      isOfficeIdentity(p.recordedByName, p.collectorCode);
-
     if (seenReceiptIds.has(p.id)) continue;
-    if (p.recordedByRole === 'collector' || isOffice) {
+
+    // Only dedupe legacy collector payments that mirror an already-counted PaymentReceipt;
+    // never suppress Accountant/Manager payments or reversals.
+    if (!p.isReversal && p.recordedByRole === 'collector') {
       const pAmt = Math.abs(Math.round(Number(p.amountPaidYer) || 0));
       const pMs = Date.parse(String(p.paidAt ?? ''));
-      const alreadyCounted =
-        !p.isReversal &&
-        recordedSignatures.some(
-          (sig) =>
-            (sig.subscriberId === p.subscriberId ||
-              (sig.meterNumber && sig.meterNumber === p.meterNumber)) &&
-            Math.abs(sig.amountYer - pAmt) <= 0.5 &&
-            Number.isFinite(pMs) &&
-            Number.isFinite(sig.tsMs) &&
-            Math.abs(pMs - sig.tsMs) < 180000,
+      const pSeq = getRecordReceiptSeq(p);
+      const alreadyCounted = recordedCollectorSignatures.some((sig) => {
+        if (pSeq >= 1 && sig.receiptSeq >= 1 && pSeq === sig.receiptSeq) return true;
+        return (
+          (sig.subscriberId === p.subscriberId ||
+            (sig.meterNumber && sig.meterNumber === p.meterNumber)) &&
+          Math.abs(sig.amountYer - pAmt) <= 0.5 &&
+          Number.isFinite(pMs) &&
+          Number.isFinite(sig.tsMs) &&
+          Math.abs(pMs - sig.tsMs) < 180000
         );
+      });
       if (alreadyCounted) continue;
     }
 
@@ -1663,14 +1713,23 @@ export function computeDailyReconciliation(params: {
     const amt = Math.round(Number(p.amountPaidYer) || 0);
     if (amt === 0) continue;
 
-    if (!p.isReversal && amt > 0) {
-      recordedSignatures.push({
-        subscriberId: p.subscriberId,
-        meterNumber: p.meterNumber,
-        amountYer: amt,
-        tsMs: Date.parse(String(p.paidAt ?? '')),
-      });
-    }
+    const revTargetMeta =
+      p.isReversal && p.reversedPaymentId
+        ? origEventMetaById.get(p.reversedPaymentId)
+        : undefined;
+
+    const isOffice = p.isReversal
+      ? revTargetMeta
+        ? !revTargetMeta.isCollector
+        : p.recordedByRole !== 'collector' ||
+          isOfficeIdentity(p.recordedByName, p.collectorCode)
+      : p.recordedByRole !== 'collector' ||
+        isOfficeIdentity(p.recordedByName, p.collectorCode);
+
+    const origAppliedSplit =
+      p.isReversal && p.reversedPaymentId
+        ? appliedSplitByEventId.get(p.reversedPaymentId)
+        : undefined;
 
     const split =
       amt > 0
@@ -1678,42 +1737,64 @@ export function computeDailyReconciliation(params: {
             currentCycleYer: amt,
             oldArrearsYer: 0,
           }
-        : { currentCycleYer: 0, oldArrearsYer: 0 };
+        : origAppliedSplit
+          ? {
+              currentCycleYer: -origAppliedSplit.currentCycleYer,
+              oldArrearsYer: -origAppliedSplit.oldArrearsYer,
+            }
+          : { currentCycleYer: amt, oldArrearsYer: 0 };
+
+    if (!p.isReversal && amt > 0) {
+      appliedSplitByEventId.set(p.id, split);
+    }
 
     entriesCount++;
     if (!isOffice) {
-      const slotIdx = findCollectorSlotIndex(p.collectorCode, p.recordedByName);
+      const slotCode =
+        (p.isReversal && revTargetMeta?.collectorCode) || p.collectorCode;
+      const slotName =
+        (p.isReversal && revTargetMeta?.collectorName) || p.recordedByName;
+      const slotIdx = findCollectorSlotIndex(slotCode, slotName);
       slots[slotIdx].totalYer += amt;
       slots[slotIdx].currentCycleYer += split.currentCycleYer;
       slots[slotIdx].oldArrearsYer += split.oldArrearsYer;
-      slots[slotIdx].receiptsCount += 1;
+      slots[slotIdx].receiptsCount = p.isReversal
+        ? Math.max(0, slots[slotIdx].receiptsCount - 1)
+        : slots[slotIdx].receiptsCount + 1;
 
       collectorCashTodayYer += amt;
       byMethod.cash += amt;
-    } else if (p.method === 'cash') {
+    } else if ((revTargetMeta?.method ?? p.method) === 'cash') {
       accountantCashTodayYer += amt;
-      if (amt > 0) accountantReceiptsCount += 1;
+      accountantReceiptsCount = p.isReversal
+        ? Math.max(0, accountantReceiptsCount - 1)
+        : accountantReceiptsCount + 1;
       accountantCurrentCycleYer += split.currentCycleYer;
       accountantOldArrearsYer += split.oldArrearsYer;
       byMethod.cash += amt;
     } else {
+      const targetMethod = revTargetMeta?.method ?? p.method;
       walletsTodayYer += amt;
-      if (amt > 0) accountantReceiptsCount += 1;
+      accountantReceiptsCount = p.isReversal
+        ? Math.max(0, accountantReceiptsCount - 1)
+        : accountantReceiptsCount + 1;
       accountantCurrentCycleYer += split.currentCycleYer;
       accountantOldArrearsYer += split.oldArrearsYer;
-      byMethod[p.method] = (byMethod[p.method] ?? 0) + amt;
+      byMethod[targetMethod] = (byMethod[targetMethod] ?? 0) + amt;
     }
 
-    if (amt > 0) {
-      currentCycleCollectedYer += split.currentCycleYer;
-      oldArrearsCollectedYer += split.oldArrearsYer;
-    }
+    currentCycleCollectedYer += split.currentCycleYer;
+    oldArrearsCollectedYer += split.oldArrearsYer;
 
-    const normalizedRecorderRole: 'collector' | 'accountant' | 'manager' = !isOffice
-      ? 'collector'
-      : p.recordedByRole === 'manager' && !isHamedAlRadamiName(p.recordedByName)
+    const normalizedRecorderRole: 'collector' | 'accountant' | 'manager' = p.isReversal
+      ? p.recordedByRole === 'manager' && !isHamedAlRadamiName(p.recordedByName)
         ? 'manager'
-        : 'accountant';
+        : 'accountant'
+      : !isOffice
+        ? 'collector'
+        : p.recordedByRole === 'manager' && !isHamedAlRadamiName(p.recordedByName)
+          ? 'manager'
+          : 'accountant';
 
     const displayRecorderName =
       normalizedRecorderRole === 'accountant'
@@ -1735,8 +1816,12 @@ export function computeDailyReconciliation(params: {
       amountPaidYer: amt,
       paidAt: p.paidAt,
       recorderRole: normalizedRecorderRole,
-      ...(!isOffice && p.collectorCode
-        ? { collectorCode: normalizeCollectorIdentityCode(p.collectorCode) }
+      ...(!isOffice && (revTargetMeta?.collectorCode || p.collectorCode)
+        ? {
+            collectorCode: normalizeCollectorIdentityCode(
+              revTargetMeta?.collectorCode || p.collectorCode,
+            ),
+          }
         : {}),
       recorderName: displayRecorderName,
       method: p.method,

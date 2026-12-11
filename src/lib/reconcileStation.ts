@@ -1,3 +1,4 @@
+import { getRecordReceiptSeq } from './receiptSequence.ts';
 import {
   PAYMENT_METHOD_LABELS,
   type CollectorProfile,
@@ -205,7 +206,9 @@ export function reconcileSubscribersWithActivity(
     let nextPrev = Number(sub.previousReading) || 0;
     let nextCurr = Number(sub.currentReading) || 0;
     let nextPrevDate = String(sub.previousReadingDate ?? '');
-    let nextDebt = Math.max(0, Number(sub.previousDebtYer) || 0);
+    let nextNet =
+      Math.max(0, Number(sub.previousDebtYer) || 0) -
+      Math.max(0, Number(sub.creditBalanceYer) || 0);
     let nextUpdatedAt = String(sub.updatedAt ?? '');
     let changed = false;
 
@@ -249,10 +252,10 @@ export function reconcileSubscribersWithActivity(
           if (rdTs) {
             nextPrevDate = rdTs;
           }
-          if (Math.abs(nextDebt - (Number(rd.previousDebtYer) || 0)) < 0.5) {
-            nextDebt = Math.max(0, Number(rd.totalDueYer) || 0);
+          if (nextNet >= 0 && Math.abs(nextNet - (Number(rd.previousDebtYer) || 0)) < 0.5) {
+            nextNet = Math.max(0, Number(rd.totalDueYer) || 0);
           } else {
-            nextDebt = Math.max(0, nextDebt + (Number(rd.currentBillYer) || 0));
+            nextNet = nextNet + (Number(rd.currentBillYer) || 0);
           }
           if (rdTs > nextUpdatedAt) {
             nextUpdatedAt = rdTs;
@@ -268,7 +271,7 @@ export function reconcileSubscribersWithActivity(
         const alreadyMatchesLegacy =
           !hadTracking &&
           nextUpdatedAt >= rcTs &&
-          Math.abs(nextDebt - rc.remainingBalanceYer) < 0.5;
+          Math.abs(Math.max(0, nextNet) - rc.remainingBalanceYer) < 0.5;
 
         if (alreadyMatchesLegacy) {
           appliedRc.add(rc.id);
@@ -292,7 +295,7 @@ export function reconcileSubscribersWithActivity(
 
         const paid = Math.max(0, Number(rc.amountPaidYer) || 0);
         if (paid > 0) {
-          nextDebt = Math.max(0, nextDebt - paid);
+          nextNet = nextNet - paid;
           if (rcTs > nextUpdatedAt) {
             nextUpdatedAt = rcTs;
           }
@@ -319,6 +322,8 @@ export function reconcileSubscribersWithActivity(
       }
     }
 
+    const nextDebt = Math.max(0, Math.round(nextNet));
+    const nextCredit = Math.max(0, Math.round(-nextNet));
     const nextAppliedRdArr = Array.from(appliedRd);
     const nextAppliedRcArr = Array.from(appliedRc);
     const trackingChanged =
@@ -335,6 +340,7 @@ export function reconcileSubscribersWithActivity(
       currentReading: nextCurr,
       ...(nextPrevDate ? { previousReadingDate: nextPrevDate } : {}),
       previousDebtYer: nextDebt,
+      creditBalanceYer: nextCredit,
       appliedReadingIds: nextAppliedRdArr,
       appliedReceiptIds: nextAppliedRcArr,
       updatedAt: nextUpdatedAt,
@@ -531,11 +537,17 @@ export function computeSubscriberStatement(params: {
     for (const rc of params.receipts) {
       if (!(Number(rc.amountPaidYer) > 0)) continue;
       if (paymentById.has(rc.id)) continue;
-      const alreadyCoveredByPayment = Array.from(paymentById.values()).some(
-        (p) =>
+      const rcSeq = getRecordReceiptSeq(rc);
+      const alreadyCoveredByPayment = Array.from(paymentById.values()).some((p) => {
+        if (p.isReversal) return false;
+        const pSeq = getRecordReceiptSeq(p);
+        if (rcSeq >= 1 && pSeq >= 1 && rcSeq === pSeq) return true;
+        return (
+          p.recordedByRole === 'collector' &&
           Math.abs(Number(p.amountPaidYer) - Number(rc.amountPaidYer)) <= 0.5 &&
-          Math.abs(new Date(p.paidAt).getTime() - new Date(rc.paidAt).getTime()) < 180000,
-      );
+          Math.abs(new Date(p.paidAt).getTime() - new Date(rc.paidAt).getTime()) < 180000
+        );
+      });
       if (alreadyCoveredByPayment) continue;
       const matchesSub =
         rc.subscriberId === targetSubId ||
@@ -555,7 +567,9 @@ export function computeSubscriberStatement(params: {
           subscriberName: rc.subscriberName,
           entryType: 'payment',
           date: rc.paidAt,
-          description: `سند قبض نقدي ميداني (المحصّل: ${rc.collectorName})`,
+          description: rc.receiptNumber
+            ? `سند قبض نقدي #${rc.receiptNumber} (المحصّل: ${rc.collectorName})`
+            : `سند قبض نقدي ميداني (المحصّل: ${rc.collectorName})`,
           debitYer: 0,
           creditYer: Math.max(0, Math.round(Number(rc.amountPaidYer) || 0)),
           balanceAfterYer: rc.remainingBalanceYer,
@@ -577,68 +591,63 @@ export function computeSubscriberStatement(params: {
     .filter((e) => e.entryType !== 'opening_balance')
     .sort(compareLedgerChronologicalAsc);
 
-  const initDebt = Math.max(0, Number(params.subscriber?.previousDebtYer) || 0);
-  const initCredit = Math.max(0, Number(params.subscriber?.creditBalanceYer) || 0);
+  const initDebt = Math.max(0, Math.round(Number(params.subscriber?.previousDebtYer) || 0));
+  const initCredit = Math.max(0, Math.round(Number(params.subscriber?.creditBalanceYer) || 0));
 
   let openingBalanceYer = 0;
+  let opDebit = 0;
+  let opCredit = 0;
   let openingEntry: LedgerEntry;
 
   if (explicitOpenings.length > 0) {
     openingEntry = explicitOpenings[0];
-    openingBalanceYer = Math.max(
-      0,
-      Math.round(Number(openingEntry.debitYer) || 0),
-    );
+    opDebit = Math.max(0, Math.round(Number(openingEntry.debitYer) || 0));
+    opCredit = Math.max(0, Math.round(Number(openingEntry.creditYer) || 0));
+    openingBalanceYer = opDebit;
   } else {
     if (movements.length === 0) {
       const netOpen = initDebt - initCredit;
-      openingBalanceYer = netOpen > 0 ? netOpen : 0;
+      opDebit = netOpen > 0 ? netOpen : 0;
+      opCredit = netOpen < 0 ? Math.abs(netOpen) : 0;
+      openingBalanceYer = opDebit;
     } else {
       const first = movements[0];
       const matchedPay = first.refId ? paymentById.get(first.refId) : undefined;
       const matchedRd = first.refId ? readingById.get(first.refId) : undefined;
+      let reconstructedNetOpen = 0;
       if (
         matchedPay &&
         typeof matchedPay.balanceBeforeYer === 'number' &&
         Number.isFinite(matchedPay.balanceBeforeYer)
       ) {
-        openingBalanceYer = Math.max(
-          0,
-          Math.round(Number(matchedPay.balanceBeforeYer) || 0),
-        );
+        reconstructedNetOpen = Math.round(Number(matchedPay.balanceBeforeYer) || 0);
       } else if (
         matchedRd &&
         typeof matchedRd.previousDebtYer === 'number' &&
         Number.isFinite(matchedRd.previousDebtYer)
       ) {
-        openingBalanceYer = Math.max(
-          0,
-          Math.round(Number(matchedRd.previousDebtYer) || 0),
-        );
+        reconstructedNetOpen = Math.round(Number(matchedRd.previousDebtYer) || 0);
       } else if (first.entryType === 'payment') {
         const creditAfter0 = Math.max(
           0,
           Number(first.creditBalanceAfterYer) || 0,
         );
-        openingBalanceYer = Math.max(
-          0,
-          Math.round(
-            (Number(first.balanceAfterYer) || 0) -
-              creditAfter0 +
-              (Number(first.creditYer) || 0) -
-              (Number(first.debitYer) || 0),
-          ),
+        reconstructedNetOpen = Math.round(
+          (Number(first.balanceAfterYer) || 0) -
+            creditAfter0 +
+            (Number(first.creditYer) || 0) -
+            (Number(first.debitYer) || 0),
         );
       } else {
-        openingBalanceYer = Math.max(
-          0,
-          Math.round(
-            (Number(first.balanceAfterYer) || 0) -
-              (Number(first.debitYer) || 0) +
-              (Number(first.creditYer) || 0),
-          ),
+        reconstructedNetOpen = Math.round(
+          (Number(first.balanceAfterYer) || 0) -
+            (Number(first.debitYer) || 0) +
+            (Number(first.creditYer) || 0),
         );
       }
+      opDebit = reconstructedNetOpen > 0 ? reconstructedNetOpen : 0;
+      opCredit = reconstructedNetOpen < 0 ? Math.abs(reconstructedNetOpen) : 0;
+      openingBalanceYer = opDebit;
     }
 
     let openingDateIso =
@@ -650,10 +659,6 @@ export function computeSubscriberStatement(params: {
         : movements[0].date;
     }
 
-    const netOpen = openingBalanceYer - initCredit;
-    const opDebit = netOpen > 0 ? netOpen : (openingBalanceYer > 0 ? openingBalanceYer : 0);
-    const opCredit = netOpen < 0 ? Math.abs(netOpen) : (openingBalanceYer === 0 ? initCredit : 0);
-
     openingEntry = {
       id: `opening_${targetSubId}`,
       stationId: '',
@@ -664,11 +669,14 @@ export function computeSubscriberStatement(params: {
         params.subscriber?.subscriberName || `مشترك #${targetSubNum}`,
       entryType: 'opening_balance',
       date: openingDateIso,
-      description: opCredit > 0 && opDebit === 0 ? 'الرصيد الافتتاحي (رصيد دائن سابق)' : 'الرصيد الافتتاحي',
+      description:
+        opCredit > 0 && opDebit === 0
+          ? 'الرصيد الافتتاحي (رصيد دائن سابق)'
+          : 'الرصيد الافتتاحي',
       debitYer: opDebit,
       creditYer: opCredit,
-      balanceAfterYer: 0,
-      creditBalanceAfterYer: 0,
+      balanceAfterYer: opDebit,
+      creditBalanceAfterYer: opCredit,
       createdBy: 'النظام (متأخرات سابقة)',
       createdAt: openingDateIso,
       ...(params.isTest ? { isTest: true } : {}),
@@ -695,10 +703,7 @@ export function computeSubscriberStatement(params: {
 
   const lastEntry = computedEntries[computedEntries.length - 1];
   const finalDebtYer = lastEntry ? lastEntry.balanceAfterYer : 0;
-  const finalCreditBalanceYer =
-    movements.length === 0 && openingBalanceYer === 0
-      ? Math.max(0, Math.round(Number(params.subscriber?.creditBalanceYer) || 0))
-      : lastEntry?.creditBalanceAfterYer ?? 0;
+  const finalCreditBalanceYer = lastEntry?.creditBalanceAfterYer ?? 0;
 
   return {
     entries: computedEntries,
@@ -839,42 +844,47 @@ export function reconcileSubscribersWithFullLedger(params: {
 
     const subPayments = Array.from(subPayMap.values());
     const subLedger = Array.from(subLedMap.values());
-    const stmt = computeSubscriberStatement({
-      subscriber: sub,
-      subscriberNumber: subNum,
-      subscriberId: sub.id,
-      ledgerEntries: subLedger,
-      readings: Array.from(subRdMap.values()),
-      receipts: Array.from(subRcMap.values()),
-      payments: subPayments,
-      isTest: false,
-    });
+    try {
+      const stmt = computeSubscriberStatement({
+        subscriber: sub,
+        subscriberNumber: subNum,
+        subscriberId: sub.id,
+        ledgerEntries: subLedger,
+        readings: Array.from(subRdMap.values()),
+        receipts: Array.from(subRcMap.values()),
+        payments: subPayments,
+        isTest: false,
+      });
 
-    const curDebt = Math.max(0, Math.round(Number(sub.previousDebtYer) || 0));
-    const curCredit = Math.max(0, Math.round(Number(sub.creditBalanceYer) || 0));
-    if (
-      Math.abs(stmt.finalDebtYer - curDebt) <= 0.5 &&
-      Math.abs(stmt.finalCreditBalanceYer - curCredit) <= 0.5
-    ) {
+      const curDebt = Math.max(0, Math.round(Number(sub.previousDebtYer) || 0));
+      const curCredit = Math.max(0, Math.round(Number(sub.creditBalanceYer) || 0));
+      if (
+        Math.abs(stmt.finalDebtYer - curDebt) <= 0.5 &&
+        Math.abs(stmt.finalCreditBalanceYer - curCredit) <= 0.5
+      ) {
+        return sub;
+      }
+
+      let latestTs = String(sub.updatedAt ?? '');
+      for (const p of subPayments) {
+        const ts = String(p.paidAt ?? '');
+        if (ts > latestTs) latestTs = ts;
+      }
+      for (const l of subLedger) {
+        const ts = String(l.date || l.createdAt || '');
+        if (ts > latestTs) latestTs = ts;
+      }
+
+      return {
+        ...sub,
+        previousDebtYer: stmt.finalDebtYer,
+        creditBalanceYer: stmt.finalCreditBalanceYer,
+        ...(latestTs ? { updatedAt: latestTs } : {}),
+      };
+    } catch (err) {
+      console.warn(`Isolated reconciliation error for subscriber ${sub.id}:`, err);
       return sub;
     }
-
-    let latestTs = String(sub.updatedAt ?? '');
-    for (const p of subPayments) {
-      const ts = String(p.paidAt ?? '');
-      if (ts > latestTs) latestTs = ts;
-    }
-    for (const l of subLedger) {
-      const ts = String(l.date || l.createdAt || '');
-      if (ts > latestTs) latestTs = ts;
-    }
-
-    return {
-      ...sub,
-      previousDebtYer: stmt.finalDebtYer,
-      creditBalanceYer: stmt.finalCreditBalanceYer,
-      ...(latestTs ? { updatedAt: latestTs } : {}),
-    };
   });
 }
 
@@ -1066,9 +1076,17 @@ function collectDedupedSubscriberPaymentsAndReceipts(params: {
   ).trim();
   const subMeter = String(params.meterNumber ?? '').trim();
 
+  const reversedIds = new Set<string>();
+  for (const p of params.payments ?? []) {
+    if (Boolean(p.isTest) !== Boolean(params.isTest)) continue;
+    if (p.isReversal && p.reversedPaymentId) {
+      reversedIds.add(p.reversedPaymentId);
+    }
+  }
+
   const matchingPayments = (params.payments ?? []).filter((p) => {
     if (Boolean(p.isTest) !== Boolean(params.isTest)) return false;
-    if (p.isReversal) return false;
+    if (p.isReversal || reversedIds.has(p.id)) return false;
     if (!(Number(p.amountPaidYer) > 0)) return false;
     return (
       p.subscriberId === params.subscriberId ||
@@ -1088,7 +1106,7 @@ function collectDedupedSubscriberPaymentsAndReceipts(params: {
 
   if (!params.isTest) {
     for (const rc of params.receipts) {
-      if (!rc?.id || seenIds.has(rc.id)) continue;
+      if (!rc?.id || seenIds.has(rc.id) || reversedIds.has(rc.id)) continue;
       if (!(Number(rc.amountPaidYer) > 0)) continue;
       const matchesSub =
         rc.subscriberId === params.subscriberId ||
@@ -1100,12 +1118,17 @@ function collectDedupedSubscriberPaymentsAndReceipts(params: {
 
       const rcAmt = Math.max(0, Math.round(Number(rc.amountPaidYer) || 0));
       const rcMs = Date.parse(String(rc.paidAt ?? ''));
-      const dupWithPayment = matchingPayments.some(
-        (p) =>
+      const rcSeq = getRecordReceiptSeq(rc);
+      const dupWithPayment = matchingPayments.some((p) => {
+        const pSeq = getRecordReceiptSeq(p);
+        if (rcSeq >= 1 && pSeq >= 1 && rcSeq === pSeq) return true;
+        return (
+          p.recordedByRole === 'collector' &&
           Math.abs(Math.round(Number(p.amountPaidYer) || 0) - rcAmt) <= 0.5 &&
           (!Number.isFinite(rcMs) ||
-            Math.abs(Date.parse(String(p.paidAt ?? '')) - rcMs) < 180000),
-      );
+            Math.abs(Date.parse(String(p.paidAt ?? '')) - rcMs) < 180000)
+        );
+      });
       if (dupWithPayment) continue;
 
       seenIds.add(rc.id);

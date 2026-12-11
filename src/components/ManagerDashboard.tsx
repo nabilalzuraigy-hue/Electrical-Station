@@ -438,6 +438,16 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     [state.collectors],
   );
 
+  const managerReversedPaymentIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of mergedPayments) {
+      if (p.isReversal && p.reversedPaymentId) {
+        set.add(p.reversedPaymentId);
+      }
+    }
+    return set;
+  }, [mergedPayments]);
+
   const managerAllTimeSummary = useMemo(
     () =>
       computeDailyReconciliation({
@@ -1519,34 +1529,60 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {managerAllTimeSummary.dedupedReceipts.slice(-50).map((rc) => (
-                        <tr key={rc.id}>
-                          <td className="py-2 px-3 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
-                            {rc.receiptNumber || rc.id}
-                          </td>
-                          <td className="py-2 px-3 font-mono-nums text-slate-600 whitespace-nowrap">
-                            {new Date(rc.paidAt).toLocaleString('ar-YE')}
-                          </td>
-                          <td className="py-2 px-3 font-bold text-slate-900">
-                            #{rc.subscriberNumber} · {rc.subscriberName || '—'}
-                          </td>
-                          <td className="py-2 px-3 font-mono-nums font-extrabold text-emerald-700">
-                            {formatYer(rc.amountPaidYer)}
-                          </td>
-                          <td className="py-2 px-3 font-mono-nums text-teal-800">
-                            {formatCompactYer(rc.appliedToCurrentCycleYer)}
-                          </td>
-                          <td className="py-2 px-3 font-mono-nums text-amber-800">
-                            {formatCompactYer(rc.appliedToOldArrearsYer)}
-                          </td>
-                          <td className="py-2 px-3 text-slate-700">
-                            {PAYMENT_METHOD_LABELS[rc.method]}
-                          </td>
-                          <td className="py-2 px-3 font-bold text-slate-800">
-                            {rc.recorderName}
-                          </td>
-                        </tr>
-                      ))}
+                      {managerAllTimeSummary.dedupedReceipts.slice(-50).map((rc) => {
+                        const isReversed = managerReversedPaymentIds.has(rc.id);
+                        return (
+                          <tr
+                            key={rc.id}
+                            className={rc.isReversal || isReversed ? 'bg-amber-50/50' : ''}
+                          >
+                            <td className="py-2 px-3 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
+                              {rc.receiptNumber || rc.id}
+                              {rc.isReversal && (
+                                <div className="text-[10px] font-bold text-amber-800 mt-0.5">
+                                  قيد عكسي
+                                </div>
+                              )}
+                              {!rc.isReversal && isReversed && (
+                                <div className="text-[10px] font-bold text-amber-800 mt-0.5">
+                                  معكوس
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono-nums text-slate-600 whitespace-nowrap">
+                              {new Date(rc.paidAt).toLocaleString('ar-YE')}
+                            </td>
+                            <td className="py-2 px-3 font-bold text-slate-900">
+                              #{rc.subscriberNumber} · {rc.subscriberName || '—'}
+                            </td>
+                            <td
+                              className={`py-2 px-3 font-mono-nums font-extrabold ${
+                                rc.isReversal
+                                  ? 'text-amber-700'
+                                  : isReversed
+                                    ? 'text-amber-700 line-through'
+                                    : 'text-emerald-700'
+                              }`}
+                            >
+                              {rc.amountPaidYer < 0
+                                ? `-${formatYer(Math.abs(rc.amountPaidYer))}`
+                                : formatYer(rc.amountPaidYer)}
+                            </td>
+                            <td className="py-2 px-3 font-mono-nums text-teal-800">
+                              {formatCompactYer(rc.appliedToCurrentCycleYer)}
+                            </td>
+                            <td className="py-2 px-3 font-mono-nums text-amber-800">
+                              {formatCompactYer(rc.appliedToOldArrearsYer)}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700">
+                              {PAYMENT_METHOD_LABELS[rc.method]}
+                            </td>
+                            <td className="py-2 px-3 font-bold text-slate-800">
+                              {rc.recorderName}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}

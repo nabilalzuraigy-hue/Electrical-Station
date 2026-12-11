@@ -260,6 +260,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const onTriggerSilentSyncRef = useRef(onTriggerSilentSync);
   onTriggerSilentSyncRef.current = onTriggerSilentSync;
 
+  const submittingActionRef = useRef(false);
+  const recentSubmitGuardRef = useRef<{ sig: string; atMs: number } | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+
   // Lower-than-previous modal state
   const [lowerModalOpen, setLowerModalOpen] = useState(false);
   const [lowerModalSubmitMode, setLowerModalSubmitMode] = useState<
@@ -565,6 +569,16 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     return list;
   }, [state.receipts, isManagerPreview, collectorOwnershipContext, mySubscriberIds]);
 
+  const reversedPaymentIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of mergedCollectorPayments) {
+      if (p.isReversal && p.reversedPaymentId) {
+        set.add(p.reversedPaymentId);
+      }
+    }
+    return set;
+  }, [mergedCollectorPayments]);
+
   const myCollectorKpis = useMemo(() => {
     let totalBillsYer = 0;
     let totalOldArrearsYer = 0;
@@ -585,7 +599,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       totalCurrentCycleArrearsYer += breakdown.remainingCurrentCycleArrearsYer;
     }
 
-    const totalReceiptsYer = myCollectorReceipts.reduce(
+    const activeReceipts = myCollectorReceipts.filter(
+      (rc) => !reversedPaymentIds.has(rc.id),
+    );
+    const totalReceiptsYer = activeReceipts.reduce(
       (sum, rc) => sum + Math.max(0, Math.round(Number(rc.amountPaidYer) || 0)),
       0,
     );
@@ -596,7 +613,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       totalOldArrearsYer,
       totalCurrentCycleArrearsYer,
       totalArrearsYer: totalOldArrearsYer + totalCurrentCycleArrearsYer,
-      receiptsCount: myCollectorReceipts.length,
+      receiptsCount: activeReceipts.length,
       totalReceiptsYer,
     };
   }, [
@@ -605,6 +622,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     state.receipts,
     mergedCollectorPayments,
     myCollectorReceipts,
+    reversedPaymentIds,
   ]);
 
   const paidSinceLatestReadingBySub = useMemo(() => {
@@ -622,6 +640,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       let paid = 0;
 
       for (const rc of state.receipts) {
+        if (reversedPaymentIds.has(rc.id)) continue;
         const matches =
           rc.subscriberId === sub.id ||
           (Boolean(sub.meterNumber) && rc.meterNumber === sub.meterNumber);
@@ -633,7 +652,9 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       }
 
       for (const p of mergedCollectorPayments) {
-        if (p.isReversal || p.isTest || seenIds.has(p.id)) continue;
+        if (p.isReversal || p.isTest || seenIds.has(p.id) || reversedPaymentIds.has(p.id)) {
+          continue;
+        }
         const matches =
           p.subscriberId === sub.id ||
           (Boolean(subNum) && p.subscriberNumber === subNum);
@@ -647,7 +668,13 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       map.set(sub.id, Math.round(paid));
     }
     return map;
-  }, [mySubscribers, latestReadingBySub, state.receipts, mergedCollectorPayments]);
+  }, [
+    mySubscribers,
+    latestReadingBySub,
+    state.receipts,
+    mergedCollectorPayments,
+    reversedPaymentIds,
+  ]);
 
   const pendingCount = useMemo(() => {
     const r = state.readings.filter(
@@ -1132,11 +1159,15 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const previousDebtYer = activeApprovedSession
     ? activeApprovedSession.debtBeforeReadingYer
     : selectedSubscriber?.previousDebtYer ?? 0;
-  const totalBeforeCashYer = currentBillYer + previousDebtYer;
+  const previousCreditYer = !activeApprovedSession
+    ? Math.max(0, Number(selectedSubscriber?.creditBalanceYer) || 0)
+    : 0;
+  const totalNetBeforeCashYer = currentBillYer + previousDebtYer - previousCreditYer;
+  const totalBeforeCashYer = Math.max(0, totalNetBeforeCashYer);
   const cashPaidYer = permissions.canCollectCash
     ? Math.max(0, Number(cashPaidInput) || 0)
     : 0;
-  const netTotalDueYer = Math.max(0, totalBeforeCashYer - cashPaidYer);
+  const netTotalDueYer = Math.max(0, totalNetBeforeCashYer - cashPaidYer);
 
   const isViewingLatestSavedReading =
     !activeApprovedSession &&
@@ -1221,8 +1252,37 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
     const targetSub = selectedSubscriber;
     const targetSubId = targetSub.id;
-    const paidAmount = cashPaidYer;
-    const now = new Date().toISOString();
+    const paidAmount = Math.round(cashPaidYer);
+    const guardSig = `cash:${targetSubId}:${paidAmount}`;
+    const nowMs = Date.now();
+    if (
+      recentSubmitGuardRef.current &&
+      recentSubmitGuardRef.current.sig === guardSig &&
+      nowMs - recentSubmitGuardRef.current.atMs < 4000
+    ) {
+      if (options?.closeImmediately) {
+        closeSubscriberWorkspace();
+      }
+      return;
+    }
+
+    const currentState = stateRef.current;
+    const hasRecentSameReceipt = currentState.receipts.some(
+      (rc) =>
+        rc.subscriberId === targetSubId &&
+        Math.abs(Math.round(Number(rc.amountPaidYer) || 0) - paidAmount) <= 0.5 &&
+        Math.abs(nowMs - Date.parse(String(rc.paidAt ?? ''))) < 4000,
+    );
+    if (hasRecentSameReceipt) {
+      if (options?.closeImmediately) {
+        closeSubscriberWorkspace();
+      }
+      return;
+    }
+
+    recentSubmitGuardRef.current = { sig: guardSig, atMs: nowMs };
+
+    const now = new Date(nowMs).toISOString();
     const collectorName = resolvedCollectorName;
     const collectorUid =
       (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
@@ -1231,12 +1291,15 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       activeCollector?.id ||
       state.station.ownerUid;
 
-    // Note: if reading was just approved, targetSub.previousDebtYer ALREADY includes currentBillYer
-    const baseDebtToDeduct = targetSub.previousDebtYer ?? 0;
-    const nextBalance = Math.max(0, baseDebtToDeduct - paidAmount);
-    const receiptId = sanitizeFirestoreId(`rc_${Date.now()}`);
+    // Account for any credit balance before computing remaining debt & new credit
+    const baseNet =
+      Math.max(0, Number(targetSub.previousDebtYer) || 0) -
+      Math.max(0, Number(targetSub.creditBalanceYer) || 0);
+    const nextNet = baseNet - paidAmount;
+    const nextBalance = Math.max(0, Math.round(nextNet));
+    const nextCreditBalance = Math.max(0, Math.round(-nextNet));
+    const receiptId = sanitizeFirestoreId(`rc_${nowMs}`);
 
-    const currentState = stateRef.current;
     // Deduplicate against existing receipts
     if (currentState.receipts.some((rc) => rc.id === receiptId)) {
       if (options?.closeImmediately) {
@@ -1268,7 +1331,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       subscriberId: targetSubId,
       meterNumber: targetSub.meterNumber,
       subscriberName: targetSub.subscriberName,
-      readingId: options?.linkedReadingId || activeApprovedSession?.readingId || `cash_${Date.now()}`,
+      readingId: options?.linkedReadingId || activeApprovedSession?.readingId || `cash_${nowMs}`,
       amountPaidYer: paidAmount,
       remainingBalanceYer: nextBalance,
       collectorUid,
@@ -1285,6 +1348,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         ? {
             ...s,
             previousDebtYer: nextBalance,
+            creditBalanceYer: nextCreditBalance,
             appliedReceiptIds: Array.from(
               new Set([...(s.appliedReceiptIds ?? []), receiptId]),
             ),
@@ -1304,7 +1368,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     // Instant local state + UI update (debt drops & cash rises immediately)
     stateRef.current = nextLocalState;
     onUpdateStateRef.current(nextLocalState);
-    void saveStationLocalState(nextLocalState);
 
     if (options?.closeImmediately) {
       closeSubscriberWorkspace();
@@ -1313,13 +1376,16 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       setValidationError(null);
     }
 
-    // Silent background queue dispatch with 10s -> 30s retry on failure
-    void dispatchReceiptToCloudBackground({
-      stationId: nextLocalState.station.stationId,
-      staffToken,
-      receipt: newReceipt,
-      subscriber: updatedSubRecord,
-    })
+    // Persist locally first, then dispatch in background to prevent IndexedDB race
+    void saveStationLocalState(nextLocalState)
+      .then(() =>
+        dispatchReceiptToCloudBackground({
+          stationId: nextLocalState.station.stationId,
+          staffToken,
+          receipt: newReceipt,
+          subscriber: updatedSubRecord,
+        }),
+      )
       .then(async (syncRes) => {
         if (!syncRes.synced && !syncRes.serverSynced && !syncRes.firestoreSynced) {
           onTriggerSilentSyncRef.current?.();
@@ -1399,14 +1465,33 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       computedConsumption > 0
         ? Math.max(rawBill, stateRef.current.station.minimumFeeYer)
         : 0;
-    const debtBeforeReading = targetSub.previousDebtYer ?? 0;
+    const debtBeforeReading = Math.max(0, Number(targetSub.previousDebtYer) || 0);
+    const creditBeforeReading = Math.max(0, Number(targetSub.creditBalanceYer) || 0);
     const computedTotalDue = computedBill + debtBeforeReading;
+    const netBeforeCash = debtBeforeReading - creditBeforeReading + computedBill;
     const includeCashNow = !options?.keepOpen && cashPaidYer > 0 && permissions.canCollectCash;
-    const cashToApply = includeCashNow ? cashPaidYer : 0;
-    const effectiveRemainingAfterSave = Math.max(0, computedTotalDue - cashToApply);
+    const cashToApply = includeCashNow ? Math.round(cashPaidYer) : 0;
+    const netAfterSave = netBeforeCash - cashToApply;
+    const effectiveRemainingAfterSave = Math.max(0, Math.round(netAfterSave));
+    const effectiveCreditAfterSave = Math.max(0, Math.round(-netAfterSave));
 
-    const now = new Date().toISOString();
-    const readingId = sanitizeFirestoreId(`rd_${Date.now()}`);
+    const nowMs = Date.now();
+    const enteredReadingVal = activeFinalReading;
+    const readingGuardSig = `rd:${targetSubId}:${enteredReadingVal}:${cashToApply}`;
+    if (
+      recentSubmitGuardRef.current &&
+      recentSubmitGuardRef.current.sig === readingGuardSig &&
+      nowMs - recentSubmitGuardRef.current.atMs < 4000
+    ) {
+      if (!options?.keepOpen) {
+        closeSubscriberWorkspace();
+      }
+      return;
+    }
+    recentSubmitGuardRef.current = { sig: readingGuardSig, atMs: nowMs };
+
+    const now = new Date(nowMs).toISOString();
+    const readingId = sanitizeFirestoreId(`rd_${nowMs}`);
     const collectorName = resolvedCollectorName;
     const collectorUid =
       (collectorAccess?.code || activeCollector?.code || resolvedCollectorCode || '')
@@ -1422,7 +1507,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       : options?.overridePhotoUrl || proofPhotoUrl;
     const effectiveKb = isManualNoPhoto ? 0 : options?.overridePhotoKb || proofSizeKb;
     const photoEntryIdToUpdate = isManualNoPhoto ? null : currentPhotoEntryId;
-    const enteredReadingVal = activeFinalReading;
 
     // Silent background match only (never shown or blocking on Collector)
     const aiVerificationStatus: MeterReading['aiVerificationStatus'] =
@@ -1558,11 +1642,19 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     }
 
     const preSaveSnapshot = stateRef.current;
-    const debtAfterCashOnly = Math.max(0, debtBeforeReading - cashToApply);
+    const netAfterCashOnly = debtBeforeReading - creditBeforeReading - cashToApply;
+    const debtAfterCashOnly = Math.max(0, Math.round(netAfterCashOnly));
+    const creditAfterCashOnly = Math.max(0, Math.round(-netAfterCashOnly));
     let createdReceipt: PaymentReceipt | undefined;
     if (cashToApply > 0) {
       const rcId = sanitizeFirestoreId(`rc_${Date.now()}`);
-      if (!preSaveSnapshot.receipts.some((rc) => rc.id === rcId)) {
+      const hasRecentDupRc = preSaveSnapshot.receipts.some(
+        (rc) =>
+          rc.subscriberId === targetSubId &&
+          Math.abs(Math.round(Number(rc.amountPaidYer) || 0) - cashToApply) <= 0.5 &&
+          Math.abs(Date.now() - Date.parse(String(rc.paidAt ?? ''))) < 4000,
+      );
+      if (!preSaveSnapshot.receipts.some((rc) => rc.id === rcId) && !hasRecentDupRc) {
         const seqAlloc = isOnline
           ? await claimCanonicalReceiptSequence({
               stationId: preSaveSnapshot.station.stationId,
@@ -1613,6 +1705,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           return {
             ...s,
             previousDebtYer: debtAfterCashOnly,
+            creditBalanceYer: creditAfterCashOnly,
             appliedReceiptIds: Array.from(
               new Set([...(s.appliedReceiptIds ?? []), createdReceipt.id]),
             ),
@@ -1634,6 +1727,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         currentReading: enteredReadingVal,
         previousReadingDate: now,
         previousDebtYer: effectiveRemainingAfterSave,
+        creditBalanceYer: effectiveCreditAfterSave,
         appliedReadingIds: nextAppliedRd,
         ...(nextAppliedRc ? { appliedReceiptIds: nextAppliedRc } : {}),
         syncStatus: 'pending' as const,
@@ -1655,7 +1749,6 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     // Instant local save + UI state update
     stateRef.current = nextLocalState;
     onUpdateStateRef.current(nextLocalState);
-    void saveStationLocalState(nextLocalState);
     clearCollectorDraftPhoto(nextLocalState.station.stationId, targetSubId);
 
     if (photoEntryIdToUpdate) {
@@ -1727,15 +1820,18 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       });
     }
 
-    // Immediate non-blocking background dispatch (text-only) + 10s -> 30s silent retry if queued
-    void dispatchReadingToCloudBackground({
-      stationId: nextLocalState.station.stationId,
-      staffToken,
-      reading: newReading,
-      subscriber: updatedSubRecord,
-      receipt: createdReceipt,
-      alerts: localAlerts,
-    })
+    // Persist locally first, then dispatch in background (text-only) + 10s -> 30s silent retry
+    void saveStationLocalState(nextLocalState)
+      .then(() =>
+        dispatchReadingToCloudBackground({
+          stationId: nextLocalState.station.stationId,
+          staffToken,
+          reading: newReading,
+          subscriber: updatedSubRecord,
+          receipt: createdReceipt,
+          alerts: localAlerts,
+        }),
+      )
       .then(async (res) => {
         if (
           !res.synced &&
@@ -1803,6 +1899,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   };
 
   const handleApproveReadingOnly = async () => {
+    if (submittingActionRef.current) return;
     if (!selectedSubscriber || !permissions.canRecordReadings) return;
     if (!proofPhotoUrl && !manualNoPhotoMode) {
       setValidationError('يرجى التقاط صورة العداد أولاً أو اختيار الاعتماد اليدوي بدون صورة.');
@@ -1826,24 +1923,39 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       return;
     }
 
-    await persistAndDispatchReading({
-      keepOpen: true,
-      manualNoPhoto: isManualNoPhotoApproved,
-      noPhotoReason: isManualNoPhotoApproved ? trimmedNoPhotoReason : undefined,
-    });
+    submittingActionRef.current = true;
+    setIsSubmittingAction(true);
+    try {
+      await persistAndDispatchReading({
+        keepOpen: true,
+        manualNoPhoto: isManualNoPhotoApproved,
+        noPhotoReason: isManualNoPhotoApproved ? trimmedNoPhotoReason : undefined,
+      });
+    } finally {
+      submittingActionRef.current = false;
+      setIsSubmittingAction(false);
+    }
   };
 
   const handleSaveReceiptAndClose = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingActionRef.current) return;
     if (!selectedSubscriber) return;
 
     // 1. If reading is already approved OR collector only wants cash receipt
     if (activeApprovedSession) {
       if (permissions.canCollectCash && cashPaidYer > 0) {
-        await persistCashReceiptOnly({
-          closeImmediately: true,
-          linkedReadingId: activeApprovedSession.readingId,
-        });
+        submittingActionRef.current = true;
+        setIsSubmittingAction(true);
+        try {
+          await persistCashReceiptOnly({
+            closeImmediately: true,
+            linkedReadingId: activeApprovedSession.readingId,
+          });
+        } finally {
+          submittingActionRef.current = false;
+          setIsSubmittingAction(false);
+        }
       } else {
         closeSubscriberWorkspace();
       }
@@ -1856,10 +1968,17 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       (!permissions.canRecordReadings ||
         (!hasPhotoOrManualReason && activeFinalReading === null))
     ) {
-      await persistCashReceiptOnly({
-        closeImmediately: true,
-        linkedReadingId: latestApprovedForSelected?.id,
-      });
+      submittingActionRef.current = true;
+      setIsSubmittingAction(true);
+      try {
+        await persistCashReceiptOnly({
+          closeImmediately: true,
+          linkedReadingId: latestApprovedForSelected?.id,
+        });
+      } finally {
+        submittingActionRef.current = false;
+        setIsSubmittingAction(false);
+      }
       return;
     }
 
@@ -1892,15 +2011,23 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       return;
     }
 
-    await persistAndDispatchReading({
-      keepOpen: false,
-      manualNoPhoto: isManualNoPhotoApproved,
-      noPhotoReason: isManualNoPhotoApproved ? trimmedNoPhotoReason : undefined,
-    });
+    submittingActionRef.current = true;
+    setIsSubmittingAction(true);
+    try {
+      await persistAndDispatchReading({
+        keepOpen: false,
+        manualNoPhoto: isManualNoPhotoApproved,
+        noPhotoReason: isManualNoPhotoApproved ? trimmedNoPhotoReason : undefined,
+      });
+    } finally {
+      submittingActionRef.current = false;
+      setIsSubmittingAction(false);
+    }
   };
 
   const handleConfirmLowerReadingModal = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingActionRef.current) return;
     const keepOpen = lowerModalSubmitMode === 'approve_only';
     if (lowerReason === 'meter_replaced') {
       if (!newMeterNumberInput.trim()) {
@@ -1918,25 +2045,39 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       }
       setLowerModalError(null);
       setLowerModalOpen(false);
-      await persistAndDispatchReading({
-        lowerReason,
-        newMeterNumber: newMeterNumberInput.trim(),
-        openingReading: openVal,
-        overridePhotoUrl: newMeterPhotoUrl,
-        overridePhotoKb: newMeterPhotoKb,
-        keepOpen,
-      });
+      submittingActionRef.current = true;
+      setIsSubmittingAction(true);
+      try {
+        await persistAndDispatchReading({
+          lowerReason,
+          newMeterNumber: newMeterNumberInput.trim(),
+          openingReading: openVal,
+          overridePhotoUrl: newMeterPhotoUrl,
+          overridePhotoKb: newMeterPhotoKb,
+          keepOpen,
+        });
+      } finally {
+        submittingActionRef.current = false;
+        setIsSubmittingAction(false);
+      }
       return;
     }
 
     setLowerModalError(null);
     setLowerModalOpen(false);
-    await persistAndDispatchReading({
-      lowerReason,
-      keepOpen,
-      manualNoPhoto: isManualNoPhotoApproved,
-      noPhotoReason: isManualNoPhotoApproved ? trimmedNoPhotoReason : undefined,
-    });
+    submittingActionRef.current = true;
+    setIsSubmittingAction(true);
+    try {
+      await persistAndDispatchReading({
+        lowerReason,
+        keepOpen,
+        manualNoPhoto: isManualNoPhotoApproved,
+        noPhotoReason: isManualNoPhotoApproved ? trimmedNoPhotoReason : undefined,
+      });
+    } finally {
+      submittingActionRef.current = false;
+      setIsSubmittingAction(false);
+    }
   };
 
   const copyInvoice = async () => {
@@ -2764,13 +2905,14 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                               type="button"
                               onClick={() => void handleApproveReadingOnly()}
                               disabled={
+                                isSubmittingAction ||
                                 !hasPhotoOrManualReason ||
                                 activeFinalReading === null ||
                                 Boolean(activeApprovedSession)
                               }
                               className="min-h-[48px] py-3 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-bold rounded-xl transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
                             >
-                              اعتماد القراءة
+                              {isSubmittingAction ? 'جاري الاعتماد...' : 'اعتماد القراءة'}
                             </button>
                           </div>
                         </>
@@ -3071,33 +3213,52 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
-                                {myCollectorReceipts.slice(-100).map((rc) => (
-                                  <tr key={rc.id} className="hover:bg-slate-50/70">
-                                    <td className="py-2.5 px-3 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
-                                      {rc.receiptNumber || rc.id}
-                                    </td>
-                                    <td className="py-2.5 px-3">
-                                      <div className="font-bold text-slate-900">
-                                        #{rc.subscriberId.replace(/^sub_/, '')} · {rc.subscriberName}
-                                      </div>
-                                      <div className="text-[11px] font-mono-nums text-slate-500">
-                                        {new Date(rc.paidAt).toLocaleString('ar-YE')}
-                                      </div>
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono-nums text-slate-700">
-                                      {rc.meterNumber || '—'}
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono-nums font-extrabold text-emerald-700">
-                                      {formatYer(rc.amountPaidYer)}
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono-nums text-slate-700">
-                                      {formatYer(rc.remainingBalanceYer)}
-                                    </td>
-                                    <td className="py-2.5 px-3 text-xs font-semibold text-teal-800">
-                                      {rc.collectorName || resolvedCollectorName}
-                                    </td>
-                                  </tr>
-                                ))}
+                                {myCollectorReceipts.slice(-100).map((rc) => {
+                                  const isReversed = reversedPaymentIds.has(rc.id);
+                                  return (
+                                    <tr
+                                      key={rc.id}
+                                      className={`hover:bg-slate-50/70 ${
+                                        isReversed ? 'bg-amber-50/50 opacity-85' : ''
+                                      }`}
+                                    >
+                                      <td className="py-2.5 px-3 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
+                                        {rc.receiptNumber || rc.id}
+                                        {isReversed && (
+                                          <div className="text-[10px] font-bold text-amber-800 mt-0.5">
+                                            معكوس بقيد عكسي
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="py-2.5 px-3">
+                                        <div className="font-bold text-slate-900">
+                                          #{rc.subscriberId.replace(/^sub_/, '')} · {rc.subscriberName}
+                                        </div>
+                                        <div className="text-[11px] font-mono-nums text-slate-500">
+                                          {new Date(rc.paidAt).toLocaleString('ar-YE')}
+                                        </div>
+                                      </td>
+                                      <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                                        {rc.meterNumber || '—'}
+                                      </td>
+                                      <td
+                                        className={`py-2.5 px-3 font-mono-nums font-extrabold ${
+                                          isReversed
+                                            ? 'text-amber-700 line-through'
+                                            : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        {formatYer(rc.amountPaidYer)}
+                                      </td>
+                                      <td className="py-2.5 px-3 font-mono-nums text-slate-700">
+                                        {formatYer(rc.remainingBalanceYer)}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-xs font-semibold text-teal-800">
+                                        {rc.collectorName || resolvedCollectorName}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
                                 {myCollectorReceipts.length === 0 && (
                                   <tr>
                                     <td
@@ -3131,9 +3292,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               {(permissions.canRecordReadings || permissions.canCollectCash) && (
                 <button
                   type="submit"
-                  className="w-full min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 text-white text-sm sm:text-base font-extrabold rounded-xl transition-colors cursor-pointer"
+                  disabled={isSubmittingAction}
+                  className="w-full min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-teal-700/70 disabled:cursor-wait text-white text-sm sm:text-base font-extrabold rounded-xl transition-colors cursor-pointer"
                 >
-                  حفظ السند وإغلاق
+                  {isSubmittingAction ? 'جاري حفظ السند...' : 'حفظ السند وإغلاق'}
                 </button>
               )}
             </div>
@@ -3282,9 +3444,10 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                  disabled={isSubmittingAction}
+                  className="px-5 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:bg-teal-700/70 rounded-lg cursor-pointer"
                 >
-                  إرسال للمدير وانتظار الموافقة
+                  {isSubmittingAction ? 'جاري الإرسال...' : 'إرسال للمدير وانتظار الموافقة'}
                 </button>
               </div>
             </form>

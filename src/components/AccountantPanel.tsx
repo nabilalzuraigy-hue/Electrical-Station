@@ -65,6 +65,7 @@ import {
   type StationPaymentRecord,
   type Subscriber,
   type TestSubscriberRecord,
+  type UnifiedDailyReceiptRow,
 } from '../types/station';
 import type { StationLocalState } from '../lib/offlineDb';
 
@@ -85,6 +86,45 @@ const ALL_PAYMENT_METHODS: PaymentMethod[] = [
   'one_cash',
   'hawala',
 ];
+
+function buildReversiblePaymentFromReceiptRow(
+  rc: UnifiedDailyReceiptRow,
+  sub: Subscriber | TestSubscriberRecord | undefined,
+  stationId: string,
+  isTest: boolean,
+): StationPaymentRecord {
+  const rawCode = String(rc.collectorCode ?? '').trim().toUpperCase();
+  const validCollectorCode = /^[A-Z0-9-]{4,40}$/.test(rawCode) ? rawCode : undefined;
+  const subNumber =
+    String(rc.subscriberNumber ?? '').trim() ||
+    (sub ? getSubscriberNumber(sub) : '') ||
+    rc.subscriberId.replace(/^sub_/, '');
+  return {
+    id: rc.id,
+    ...(typeof rc.receiptSeq === 'number' && rc.receiptSeq >= 1
+      ? { receiptSeq: rc.receiptSeq }
+      : {}),
+    ...(rc.receiptNumber ? { receiptNumber: rc.receiptNumber } : {}),
+    stationId,
+    subscriberId: rc.subscriberId,
+    subscriberNumber: subNumber,
+    meterNumber: String(rc.meterNumber || sub?.meterNumber || '').trim(),
+    subscriberName: String(rc.subscriberName || sub?.subscriberName || '').trim(),
+    amountPaidYer: Math.round(Number(rc.amountPaidYer) || 0),
+    method: rc.method || 'cash',
+    transactionRef: rc.receiptNumber ? `سند-${rc.receiptNumber}` : '',
+    notes: '',
+    ...(validCollectorCode ? { collectorCode: validCollectorCode } : {}),
+    recordedByRole: rc.recorderRole || 'collector',
+    recordedByName: rc.recorderName || 'المحصّل',
+    paidAt: rc.paidAt,
+    balanceBeforeYer: 0,
+    balanceAfterYer: 0,
+    isReversal: Boolean(rc.isReversal),
+    isTest,
+    syncStatus: 'synced',
+  };
+}
 
 interface AccountantPanelProps {
   state: StationLocalState;
@@ -357,23 +397,32 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         subPayments.some((p) => Boolean(p.isReversal)) ||
         subLedger.some((e) => e.entryType === 'reversal');
 
-      const stmt = computeSubscriberStatement({
-        subscriber: sub,
-        subscriberNumber: subNum,
-        subscriberId: sub.id,
-        ledgerEntries: subLedger,
-        readings: isTest ? [] : (readingsBySubId.get(sub.id) ?? []),
-        receipts: isTest ? [] : (receiptsBySubId.get(sub.id) ?? []),
-        payments: subPayments,
-        isTest,
-      });
+      try {
+        const stmt = computeSubscriberStatement({
+          subscriber: sub,
+          subscriberNumber: subNum,
+          subscriberId: sub.id,
+          ledgerEntries: subLedger,
+          readings: isTest ? [] : (readingsBySubId.get(sub.id) ?? []),
+          receipts: isTest ? [] : (receiptsBySubId.get(sub.id) ?? []),
+          payments: subPayments,
+          isTest,
+        });
 
-      map.set(sub.id, {
-        debtYer: stmt.finalDebtYer,
-        creditYer: stmt.finalCreditBalanceYer,
-        hasMovements: stmt.hasMovements,
-        hasReversal,
-      });
+        map.set(sub.id, {
+          debtYer: stmt.finalDebtYer,
+          creditYer: stmt.finalCreditBalanceYer,
+          hasMovements: stmt.hasMovements,
+          hasReversal,
+        });
+      } catch {
+        map.set(sub.id, {
+          debtYer: Math.max(0, Math.round(Number(sub.previousDebtYer) || 0)),
+          creditYer: Math.max(0, Math.round(Number(sub.creditBalanceYer) || 0)),
+          hasMovements: false,
+          hasReversal,
+        });
+      }
     }
     return map;
   }, [
@@ -641,23 +690,74 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     if (!selectedManualSub) return [];
     const subNum = getSubscriberNumber(selectedManualSub);
     const isTest = Boolean(useTestLedger && !officialStarted);
-    return payments
-      .filter(
-        (p) =>
-          Boolean(p.isTest) === isTest &&
-          (p.subscriberId === selectedManualSub.id || p.subscriberNumber === subNum),
-      )
-      .sort((a, b) =>
-        compareChronologicalAsc(
-          a.paidAt,
-          b.paidAt,
-          getRecordReceiptSeq(a),
-          getRecordReceiptSeq(b),
-          a.id,
-          b.id,
-        ),
-      );
-  }, [selectedManualSub, payments, useTestLedger, officialStarted]);
+    const matchedPayments = payments.filter(
+      (p) =>
+        Boolean(p.isTest) === isTest &&
+        (p.subscriberId === selectedManualSub.id || p.subscriberNumber === subNum),
+    );
+    const combined: StationPaymentRecord[] = [...matchedPayments];
+    if (!isTest) {
+      const seenIds = new Set(matchedPayments.map((p) => p.id));
+      const seenSeqs = new Set<number>();
+      for (const p of matchedPayments) {
+        if (!p.isReversal && typeof p.receiptSeq === 'number' && p.receiptSeq >= 1) {
+          seenSeqs.add(p.receiptSeq);
+        }
+      }
+      for (const rc of state.receipts) {
+        if (!rc?.id || seenIds.has(rc.id)) continue;
+        const rcSubNum = rc.subscriberId.replace(/^sub_/, '');
+        if (rc.subscriberId !== selectedManualSub.id && rcSubNum !== subNum) {
+          continue;
+        }
+        if (typeof rc.receiptSeq === 'number' && rc.receiptSeq >= 1 && seenSeqs.has(rc.receiptSeq)) {
+          continue;
+        }
+        seenIds.add(rc.id);
+        combined.push(
+          buildReversiblePaymentFromReceiptRow(
+            {
+              id: rc.id,
+              receiptSeq: rc.receiptSeq,
+              receiptNumber: rc.receiptNumber,
+              subscriberId: rc.subscriberId,
+              subscriberNumber: rcSubNum || subNum,
+              meterNumber: rc.meterNumber,
+              subscriberName: rc.subscriberName,
+              amountPaidYer: rc.amountPaidYer,
+              paidAt: rc.paidAt,
+              recorderRole: 'collector',
+              collectorCode: rc.collectorUid,
+              recorderName: rc.collectorName,
+              method: 'cash',
+              appliedToCurrentCycleYer: 0,
+              appliedToOldArrearsYer: 0,
+            },
+            selectedManualSub,
+            state.station.stationId,
+            false,
+          ),
+        );
+      }
+    }
+    return combined.sort((a, b) =>
+      compareChronologicalAsc(
+        a.paidAt,
+        b.paidAt,
+        getRecordReceiptSeq(a),
+        getRecordReceiptSeq(b),
+        a.id,
+        b.id,
+      ),
+    );
+  }, [
+    selectedManualSub,
+    payments,
+    state.receipts,
+    state.station.stationId,
+    useTestLedger,
+    officialStarted,
+  ]);
 
   const paymentsById = useMemo(() => {
     const map = new Map<string, StationPaymentRecord>();
@@ -874,6 +974,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 ...s,
                 previousDebtYer: res.updatedDebtYer,
                 creditBalanceYer: res.updatedCreditBalanceYer,
+                updatedAt: res.reversalPayment.paidAt,
               }
             : s,
         );
@@ -890,6 +991,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                 ...s,
                 previousDebtYer: res.updatedDebtYer,
                 creditBalanceYer: res.updatedCreditBalanceYer,
+                updatedAt: res.reversalPayment.paidAt,
               }
             : s,
         );
@@ -903,11 +1005,14 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           onTriggerSilentSync?.();
         }
       }
+      const origLabel = reversingPayment.receiptNumber
+        ? `سند #${reversingPayment.receiptNumber}`
+        : reversingPayment.id;
       setReversingPayment(null);
       setReversalReason('');
       setFeedback({
         kind: 'ok',
-        text: `تم إنشاء قيد عكسي للسند ${reversingPayment.id} باسم ${accOfficeFullTitle} دون حذف السجل المحاسبي.`,
+        text: `تم إنشاء قيد عكسي وتسوية للـ ${origLabel} باسم ${accOfficeFullTitle} وتحديث الرصيد دون حذف السجل المحاسبي.`,
       });
     } catch (err) {
       setFeedback({
@@ -2242,7 +2347,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                               <div className="space-y-2">
                                 <div className="flex items-center justify-between">
                                   <h3 className="text-xs font-extrabold text-slate-900">
-                                    المدفوعات اليدوية للمشترك ({selectedSubscriberPayments.length})
+                                    سندات ومدفوعات المشترك ({selectedSubscriberPayments.length})
                                   </h3>
                                   <span className="text-[11px] text-slate-500">
                                     ممنوع الحذف — التصحيح بالقيد العكسي فقط
@@ -2251,7 +2356,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
 
                                 {selectedSubscriberPayments.length === 0 ? (
                                   <div className="py-6 text-center text-xs text-slate-500 border border-slate-200 rounded-xl">
-                                    لا توجد مدفوعات يدوية مسجلة لهذا المشترك بعد.
+                                    لا توجد سندات أو مدفوعات مسجلة لهذا المشترك بعد.
                                   </div>
                                 ) : (
                                   <div className="space-y-2">
@@ -2639,12 +2744,8 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {receiptsLogRows.map((rc) => {
                       const paymentMatch = paymentsById.get(rc.id);
-                      const canReverse =
-                        Boolean(paymentMatch) &&
-                        !rc.isReversal &&
-                        !reversedPaymentIds.has(rc.id) &&
-                        rc.recorderRole === 'accountant';
                       const alreadyReversed = reversedPaymentIds.has(rc.id);
+                      const canReverse = !rc.isReversal && !alreadyReversed;
                       const collectorDisplay =
                         rc.recorderRole === 'accountant'
                           ? accOfficeFullTitle
@@ -2654,7 +2755,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                         <tr
                           key={rc.id}
                           className={`hover:bg-slate-50/80 ${
-                            rc.isReversal ? 'bg-amber-50/50' : ''
+                            rc.isReversal || alreadyReversed ? 'bg-amber-50/50' : ''
                           }`}
                         >
                           <td className="py-2.5 px-4 font-mono-nums font-extrabold text-teal-800 whitespace-nowrap">
@@ -2672,7 +2773,11 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                           <td className="py-2.5 px-4 font-mono-nums">
                             <div
                               className={`font-extrabold ${
-                                rc.isReversal ? 'text-amber-700' : 'text-emerald-700'
+                                rc.isReversal
+                                  ? 'text-amber-700'
+                                  : alreadyReversed
+                                    ? 'text-amber-700 line-through'
+                                    : 'text-emerald-700'
                               }`}
                             >
                               {rc.amountPaidYer < 0
@@ -2698,20 +2803,33 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
                                 قيد عكسي
                               </span>
                             ) : alreadyReversed ? (
-                              <span className="text-[11px] font-bold text-slate-500">
+                              <span className="text-[11px] font-bold text-amber-800">
                                 معكوس
                               </span>
-                            ) : canReverse && paymentMatch ? (
+                            ) : canReverse ? (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setReversingPayment(paymentMatch);
+                                  const targetSub = activeSubscribersSource.find(
+                                    (s) =>
+                                      s.id === rc.subscriberId ||
+                                      getSubscriberNumber(s) === rc.subscriberNumber,
+                                  );
+                                  const reversibleTarget =
+                                    paymentMatch ??
+                                    buildReversiblePaymentFromReceiptRow(
+                                      rc,
+                                      targetSub,
+                                      state.station.stationId,
+                                      Boolean(useTestLedger && !officialStarted),
+                                    );
+                                  setReversingPayment(reversibleTarget);
                                   setReversalReason('');
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 rounded-lg cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 rounded-lg cursor-pointer whitespace-nowrap"
                               >
                                 <RotateCcw className="w-3 h-3" />
-                                قيد عكسي
+                                قيد عكسي / تسوية
                               </button>
                             ) : (
                               <span className="text-xs text-slate-400">—</span>
@@ -2796,11 +2914,16 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-base font-extrabold text-slate-900">
-              إنشاء قيد عكسي للسند ({formatYer(reversingPayment.amountPaidYer)})
+              إنشاء قيد عكسي وتسوية{' '}
+              {reversingPayment.receiptNumber
+                ? `(سند #${reversingPayment.receiptNumber})`
+                : ''}{' '}
+              ({formatYer(reversingPayment.amountPaidYer)})
             </h3>
             <p className="text-xs text-slate-600">
-              للمشترك #{reversingPayment.subscriberNumber} ({reversingPayment.subscriberName}).
-              يتم عكس المبلغ بقيد محاسبي معاكس دون حذف السند الأصلي.
+              للمشترك #{reversingPayment.subscriberNumber} ({reversingPayment.subscriberName}) ·
+              المسجّل: <strong>{reversingPayment.recordedByName}</strong>. يتم عكس المبلغ وتعديل
+              رصيد المشترك وصندوق المسجّل بقيد محاسبي معاكس دون حذف السند الأصلي.
             </p>
             <form onSubmit={handleConfirmReversal} className="space-y-3">
               <input

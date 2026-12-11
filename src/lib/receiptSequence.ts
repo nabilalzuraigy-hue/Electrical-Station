@@ -240,7 +240,7 @@ export async function claimCanonicalReceiptSequence(params: {
         const n = Number(data?.receiptSeq ?? 0);
         return Number.isInteger(n) && n >= 1 ? n : 0;
       })(),
-      3500,
+      2000,
       0,
     );
   }
@@ -277,7 +277,7 @@ export async function claimCanonicalReceiptSequence(params: {
       tx.set(counterRef, payload, { merge: true });
       return nextSeq;
     }),
-    3800,
+    2500,
     0,
   );
 
