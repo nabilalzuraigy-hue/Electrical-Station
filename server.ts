@@ -756,12 +756,27 @@ const FIREBASE_CERTS_URL =
 
 let cachedFirebaseCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
+async function fetchWithAbortTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 2500,
+): Promise<globalThis.Response> {
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  return fetch(url, {
+    ...init,
+    ...(signal && !init.signal ? { signal } : {}),
+  });
+}
+
 async function getFirebasePublicCerts(): Promise<Record<string, string>> {
   const now = Date.now();
   if (cachedFirebaseCerts && now < cachedFirebaseCerts.expiresAt) {
     return cachedFirebaseCerts.certs;
   }
-  const resp = await fetch(FIREBASE_CERTS_URL);
+  const resp = await fetchWithAbortTimeout(FIREBASE_CERTS_URL, {}, 3000);
   if (!resp.ok) {
     throw new Error('Failed to fetch Firebase public certificates');
   }
@@ -1448,7 +1463,7 @@ function readRestTs(v?: FirestoreRestValue): string {
 
 async function fetchFirestoreSubcollectionDocs(
   stationId: string,
-  subcollection: 'readings' | 'receipts' | 'alerts' | 'payments' | 'ledger',
+  subcollection: 'readings' | 'receipts' | 'alerts' | 'payments' | 'ledger' | 'subscribers' | 'collectors',
 ): Promise<Array<{ id: string; fields: Record<string, FirestoreRestValue> }>> {
   const results: Array<{ id: string; fields: Record<string, FirestoreRestValue> }> = [];
   let pageToken = '';
@@ -1456,7 +1471,7 @@ async function fetchFirestoreSubcollectionDocs(
     const url =
       `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(stationId)}/${subcollection}?pageSize=500` +
       (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
-    const resp = await fetch(url);
+    const resp = await fetchWithAbortTimeout(url, {}, 2500);
     if (!resp.ok) break;
     const json = (await resp.json()) as {
       documents?: Array<{
@@ -1532,8 +1547,15 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
       const f = d.fields;
       const paid = readRestNum(f.amountPaidYer);
       if (!(paid > 0)) continue;
+      const rcSeq = readRestNum(f.receiptSeq);
+      const rcNum = readRestStr(f.receiptNumber);
       receipts[d.id] = {
         id: d.id,
+        ...(rcSeq >= 1 ? { receiptSeq: Math.round(rcSeq) } : {}),
+        ...(rcNum ? { receiptNumber: rcNum } : {}),
+        ...(typeof f.receiptProvisional?.booleanValue === 'boolean'
+          ? { receiptProvisional: f.receiptProvisional.booleanValue }
+          : {}),
         subscriberId: readRestStr(f.subscriberId),
         meterNumber: readRestStr(f.meterNumber),
         subscriberName: readRestStr(f.subscriberName),
@@ -1581,8 +1603,15 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
       const f = d.fields;
       const methodRaw = readRestStr(f.method);
       const roleRaw = readRestStr(f.recordedByRole);
+      const paySeq = readRestNum(f.receiptSeq);
+      const payNum = readRestStr(f.receiptNumber);
       payments[d.id] = {
         id: d.id,
+        ...(paySeq >= 1 ? { receiptSeq: Math.round(paySeq) } : {}),
+        ...(payNum ? { receiptNumber: payNum } : {}),
+        ...(typeof f.receiptProvisional?.booleanValue === 'boolean'
+          ? { receiptProvisional: f.receiptProvisional.booleanValue }
+          : {}),
         stationId: readRestStr(f.stationId) || stationId,
         subscriberId: readRestStr(f.subscriberId),
         subscriberNumber: readRestStr(f.subscriberNumber),
@@ -1684,7 +1713,7 @@ async function tryHydrateStaffCodeFromFirestore(
   try {
     const accessHash = sha256Hex(`staff:${normalized}`);
     const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/staffVault/${accessHash}`;
-    const resp = await fetch(url);
+    const resp = await fetchWithAbortTimeout(url, {}, 2500);
     if (!resp.ok) return false;
     const docData = (await resp.json()) as {
       fields?: Record<string, FirestoreRestValue>;
@@ -1724,7 +1753,7 @@ async function tryHydrateStaffCodeFromFirestore(
     }
     try {
       const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(station.stationId)}/settings/tariff`;
-      const tariffResp = await fetch(tariffUrl);
+      const tariffResp = await fetchWithAbortTimeout(tariffUrl, {}, 2200);
       if (tariffResp.ok) {
         const tariffDoc = (await tariffResp.json()) as {
           fields?: Record<string, FirestoreRestValue>;
@@ -1760,7 +1789,7 @@ async function tryHydrateStaffCodeFromFirestore(
     // Check top-level `codes/{normalized}` document for freshest `active` and `pinResetAt`
     try {
       const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/codes/${encodeURIComponent(normalized)}`;
-      const codeResp = await fetch(codeUrl);
+      const codeResp = await fetchWithAbortTimeout(codeUrl, {}, 2200);
       if (codeResp.ok) {
         const codeDoc = (await codeResp.json()) as {
           fields?: Record<string, FirestoreRestValue>;
@@ -1814,7 +1843,7 @@ async function tryHydrateStaffCodeFromFirestore(
 
   try {
     const codeUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/codes/${encodeURIComponent(normalized)}`;
-    const codeResp = await fetch(codeUrl);
+    const codeResp = await fetchWithAbortTimeout(codeUrl, {}, 2500);
     if (!codeResp.ok) return false;
     const codeDoc = (await codeResp.json()) as {
       fields?: Record<string, FirestoreRestValue>;
@@ -1835,8 +1864,8 @@ async function tryHydrateStaffCodeFromFirestore(
       const stUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(stationId)}`;
       const tariffUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/stations/${encodeURIComponent(stationId)}/settings/tariff`;
       const [stResp, tariffResp] = await Promise.all([
-        fetch(stUrl),
-        fetch(tariffUrl).catch(() => null),
+        fetchWithAbortTimeout(stUrl, {}, 2500),
+        fetchWithAbortTimeout(tariffUrl, {}, 2200).catch(() => null),
       ]);
       if (stResp.ok) {
         const stDoc = (await stResp.json()) as {
@@ -1975,7 +2004,80 @@ async function tryHydrateStaffCodeFromFirestore(
       }
     }
 
-    await hydrateStationActivityFromFirestore(stationId);
+    await Promise.all([
+      hydrateStationActivityFromFirestore(stationId),
+      (async () => {
+        try {
+          const [subDocs, colDocs] = await Promise.all([
+            fetchFirestoreSubcollectionDocs(stationId, 'subscribers').catch(() => []),
+            fetchFirestoreSubcollectionDocs(stationId, 'collectors').catch(() => []),
+          ]);
+          if (subDocs.length > 0) {
+            const subscribers: Record<string, SubscriberRecord> = {};
+            for (const d of subDocs) {
+              const f = d.fields;
+              const name = readRestStr(f.subscriberName);
+              if (!name.trim()) continue;
+              const num = readRestStr(f.subscriberNumber) || d.id.replace(/^sub_/, '');
+              subscribers[d.id] = {
+                id: d.id,
+                subscriberNumber: num,
+                meterNumber: readRestStr(f.meterNumber),
+                needsMeterNumberCompletion: Boolean(f.needsMeterNumberCompletion?.booleanValue),
+                needsMeterReview: Boolean(f.needsMeterReview?.booleanValue),
+                ...(readRestStr(f.previousReadingDate)
+                  ? { previousReadingDate: readRestStr(f.previousReadingDate) }
+                  : {}),
+                subscriberName: name,
+                phone: readRestStr(f.phone),
+                previousReading: Math.max(0, readRestNum(f.previousReading)),
+                currentReading: Math.max(0, readRestNum(f.currentReading)),
+                previousDebtYer: Math.max(0, readRestNum(f.previousDebtYer)),
+                creditBalanceYer: Math.max(0, readRestNum(f.creditBalanceYer)),
+                zoneStreet: readRestStr(f.zoneStreet) || 'شارع عام',
+                sequenceOrder: Math.max(1, Math.round(readRestNum(f.sequenceOrder) || 1)),
+                ...(readRestStr(f.assignedCollectorId)
+                  ? { assignedCollectorId: readRestStr(f.assignedCollectorId) }
+                  : {}),
+                ...(readRestStr(f.collectorCode)
+                  ? { collectorCode: readRestStr(f.collectorCode) }
+                  : {}),
+                updatedAt: readRestTs(f.updatedAt),
+              };
+            }
+            if (Object.keys(subscribers).length > 0) {
+              mergeBucketDataIntoStore(stationId, { subscribers });
+            }
+          }
+          for (const d of colDocs) {
+            const f = d.fields;
+            const cKey = normalizeCode(readRestStr(f.code) || d.id);
+            if (!cKey || store.codes[cKey]) continue;
+            store.codes[cKey] = {
+              code: cKey,
+              role: 'collector',
+              name: readRestStr(f.name) || 'المحصّل',
+              phone: readRestStr(f.phone),
+              stationId,
+              stationName: store.stations[stationId]?.stationName || record.stationName,
+              assignedZones: [],
+              permissions: {
+                canRecordReadings: true,
+                canCollectCash: true,
+                canSendInvoices: true,
+                canViewDebts: true,
+              },
+              active: f.active?.booleanValue !== false,
+              createdBy: 'manager',
+              createdAt: readRestTs(f.createdAt),
+              updatedAt: readRestTs(f.updatedAt ?? f.createdAt),
+            };
+          }
+        } catch {
+          // Non-blocking fallback hydration
+        }
+      })(),
+    ]);
     saveStore(store);
     return true;
   } catch {

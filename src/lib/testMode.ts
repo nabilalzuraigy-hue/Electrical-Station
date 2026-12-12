@@ -576,25 +576,33 @@ export async function clearAllTestModeData(params: {
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       const [subSnap, paySnap, ledSnap] = await Promise.all([
-        getDocs(collection(db, 'stations', safeStationId, 'test_subscribers')),
-        getDocs(
-          query(
-            collection(db, 'stations', safeStationId, 'payments'),
-            where('isTest', '==', true),
+        withTimeout(getDocs(collection(db, 'stations', safeStationId, 'test_subscribers')), 3500, null),
+        withTimeout(
+          getDocs(
+            query(
+              collection(db, 'stations', safeStationId, 'payments'),
+              where('isTest', '==', true),
+            ),
           ),
+          3500,
+          null,
         ),
-        getDocs(
-          query(
-            collection(db, 'stations', safeStationId, 'ledger'),
-            where('isTest', '==', true),
+        withTimeout(
+          getDocs(
+            query(
+              collection(db, 'stations', safeStationId, 'ledger'),
+              where('isTest', '==', true),
+            ),
           ),
+          3500,
+          null,
         ),
       ]);
-      const deletes: Promise<void>[] = [];
-      subSnap.forEach((d) => deletes.push(deleteDoc(d.ref)));
-      paySnap.forEach((d) => deletes.push(deleteDoc(d.ref)));
-      ledSnap.forEach((d) => deletes.push(deleteDoc(d.ref)));
-      await Promise.all(deletes);
+      const deletes: Promise<unknown>[] = [];
+      subSnap?.forEach((d) => deletes.push(deleteDoc(d.ref).catch(() => {})));
+      paySnap?.forEach((d) => deletes.push(deleteDoc(d.ref).catch(() => {})));
+      ledSnap?.forEach((d) => deletes.push(deleteDoc(d.ref).catch(() => {})));
+      await withTimeout(Promise.all(deletes), 4000, null);
     } catch {
       // Non-blocking Firestore test cleanup
     }
@@ -915,10 +923,12 @@ export async function activateOfficialProductionMode(params: {
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
-      const snap = await getDocs(
-        collection(db, 'stations', safeStationId, 'test_subscribers'),
+      const snap = await withTimeout(
+        getDocs(collection(db, 'stations', safeStationId, 'test_subscribers')),
+        3500,
+        null,
       );
-      if (!snap.empty) {
+      if (snap && !snap.empty) {
         throw new Error('ما زالت هناك بيانات تجربة محفوظة. اضغط "مسح بيانات التجربة" أولاً.');
       }
     } catch (err) {

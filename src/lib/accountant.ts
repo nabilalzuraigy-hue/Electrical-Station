@@ -3,8 +3,11 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromCache,
   getDocFromServer,
   getDocs,
+  getDocsFromCache,
+  getDocsFromServer,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -114,7 +117,7 @@ async function fetchWithTimeout(
 
 async function getDocServerWithFallback(
   ref: ReturnType<typeof doc>,
-  timeoutMs = 4500,
+  timeoutMs = 3500,
 ) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -125,7 +128,11 @@ async function getDocServerWithFallback(
       }),
     ]);
   } catch {
-    return getDoc(ref).catch(() => null);
+    return withTimeout(
+      getDocFromCache(ref).catch(() => null),
+      1000,
+      null,
+    );
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -2150,7 +2157,10 @@ export async function toggleAccountantActiveStatus(params: {
     ];
     if (cleanPhone.length >= 7) {
       const phoneHash = await computeAccountantPhoneHash(cleanPhone);
-      const loginSnap = await getDoc(doc(db, 'accountantLogins', phoneHash)).catch(() => null);
+      const loginSnap = await getDocServerWithFallback(
+        doc(db, 'accountantLogins', phoneHash),
+        3000,
+      ).catch(() => null);
       if (loginSnap?.exists()) {
         const existingIdx = loginSnap.data() as Record<string, unknown>;
         writes.push(
@@ -2172,7 +2182,10 @@ export async function toggleAccountantActiveStatus(params: {
     if (updated.activationCode) {
       const codeUpper = updated.activationCode.trim().toUpperCase();
       const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
-      const codeSnap = await getDoc(doc(db, 'codes', codeUpper)).catch(() => null);
+      const codeSnap = await getDocServerWithFallback(
+        doc(db, 'codes', codeUpper),
+        3000,
+      ).catch(() => null);
       if (codeSnap?.exists()) {
         writes.push(
           setDoc(
@@ -2573,8 +2586,11 @@ export async function loginAccountantByPhoneAndPassword(params: {
 
   // Firestore lookup fallback (static hosting)
   const phoneHash = await computeAccountantPhoneHash(cleanPhone);
-  const idxSnap = await getDoc(doc(db, 'accountantLogins', phoneHash));
-  if (!idxSnap.exists()) {
+  const idxSnap = await getDocServerWithFallback(
+    doc(db, 'accountantLogins', phoneHash),
+    4000,
+  );
+  if (!idxSnap || !idxSnap.exists()) {
     throw new Error('رقم الهاتف غير مسجل كمحاسب لدى أي محطة.');
   }
   const idxData = idxSnap.data() as Record<string, unknown>;
@@ -2591,9 +2607,10 @@ export async function loginAccountantByPhoneAndPassword(params: {
   const stationId = String(idxData.stationId ?? '');
   const accountantId = String(idxData.accountantId ?? `acc_${cleanPhone}`);
   // Check live accountant doc active status
-  const accSnap = await getDoc(doc(db, 'stations', stationId, 'accountants', accountantId)).catch(
-    () => null,
-  );
+  const accSnap = await getDocServerWithFallback(
+    doc(db, 'stations', stationId, 'accountants', accountantId),
+    3000,
+  ).catch(() => null);
   if (accSnap?.exists() && accSnap.data().active === false) {
     throw new Error('تم إيقاف حسابك من قبل المدير، راجع مدير المحطة');
   }
@@ -3226,10 +3243,21 @@ export async function fetchStationAccountingInitial(
             .catch(() => null)
         : Promise.resolve(null);
 
+    const fetchAccountingCol = async (subName: string) => {
+      const colRef = collection(db, 'stations', safeId, subName);
+      const serverSnap = await withTimeout(
+        getDocsFromServer(colRef).catch(() => null),
+        4000,
+        null,
+      );
+      if (serverSnap) return serverSnap;
+      return withTimeout(getDocsFromCache(colRef).catch(() => null), 1000, null);
+    };
+
     const [pSnap, lSnap, aSnap, serverData] = await Promise.all([
-      withTimeout(getDocs(collection(db, 'stations', safeId, 'payments')), 6000, null),
-      withTimeout(getDocs(collection(db, 'stations', safeId, 'ledger')), 6000, null),
-      withTimeout(getDocs(collection(db, 'stations', safeId, 'accountants')), 6000, null),
+      fetchAccountingCol('payments'),
+      fetchAccountingCol('ledger'),
+      fetchAccountingCol('accountants'),
       serverFetchPromise as Promise<{
         payments?: StationPaymentRecord[];
         ledger?: LedgerEntry[];

@@ -1,4 +1,4 @@
-import { getRecordReceiptSeq } from './receiptSequence.ts';
+import { getRecordReceiptSeq } from './receiptSeqCore.ts';
 import {
   PAYMENT_METHOD_LABELS,
   type CollectorProfile,

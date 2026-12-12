@@ -5,8 +5,10 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromCache,
   getDocFromServer,
   getDocs,
+  getDocsFromCache,
   getDocsFromServer,
   onSnapshot,
   serverTimestamp,
@@ -224,33 +226,45 @@ function isOfflineFirestoreError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
   return (
     code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
     msg.includes('unavailable') ||
     msg.includes('offline') ||
     msg.includes('could not reach') ||
-    msg.includes('server_timeout')
+    msg.includes('server_timeout') ||
+    msg.includes('cache_timeout')
   );
+}
+
+async function runWithHardTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function withServerTimeout<T>(
   serverPromise: Promise<T>,
   cacheFallback: () => Promise<T>,
-  timeoutMs = 5000,
+  timeoutMs = 3500,
 ): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('server_timeout')), timeoutMs);
-    });
-    return await Promise.race([serverPromise, timeoutPromise]);
+    return await runWithHardTimeout(serverPromise, timeoutMs, 'server_timeout');
   } catch (err) {
     if (isOfflineFirestoreError(err)) {
-      return cacheFallback();
+      return runWithHardTimeout(cacheFallback(), 1200, 'cache_timeout');
     }
-    return cacheFallback().catch(() => {
+    try {
+      return await runWithHardTimeout(cacheFallback(), 1200, 'cache_timeout');
+    } catch {
       throw err;
-    });
-  } finally {
-    if (timer) clearTimeout(timer);
+    }
   }
 }
 
@@ -570,8 +584,8 @@ export async function loadAccessCodeFromFirestore(
   try {
     const ref = doc(db, 'codes', code);
     const snap = preferServer
-      ? await withServerTimeout(getDocFromServer(ref), () => getDoc(ref))
-      : await getDoc(ref);
+      ? await withServerTimeout(getDocFromServer(ref), () => getDocFromCache(ref), 3500)
+      : await withServerTimeout(getDocFromCache(ref), () => getDocFromServer(ref), 2000);
     if (!snap.exists()) return null;
     return mapDocToAccessCodeRecord(
       snap.id,
@@ -590,8 +604,8 @@ export async function listAccessCodesFromFirestore(
   let snap;
   try {
     snap = preferServer
-      ? await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 6000)
-      : await getDocs(colRef);
+      ? await withServerTimeout(getDocsFromServer(colRef), () => getDocsFromCache(colRef), 4500)
+      : await withServerTimeout(getDocsFromCache(colRef), () => getDocsFromServer(colRef), 2500);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'codes');
   }
@@ -618,9 +632,11 @@ export async function deleteAccessCodeFromFirestore(
 
   let resolvedMeta: Partial<AccessCodeRecord> | null = codeMeta ?? null;
   const codeRef = doc(db, 'codes', code);
-  const existingCodeSnap = await getDocFromServer(codeRef)
-    .catch(() => getDoc(codeRef))
-    .catch(() => null);
+  const existingCodeSnap = await withServerTimeout(
+    getDocFromServer(codeRef),
+    () => getDocFromCache(codeRef),
+    3500,
+  ).catch(() => null);
 
   if (existingCodeSnap?.exists()) {
     const mapped = mapDocToAccessCodeRecord(
@@ -705,11 +721,10 @@ export async function syncStaffCachesToFirestore(
     );
     const stRef = doc(db, 'stations', safeStationId);
     try {
+      const tariffRef = doc(db, 'stations', safeStationId, 'settings', 'tariff');
       const [stSnap, tariffSnap] = await Promise.all([
-        getDoc(stRef).catch(() => null),
-        getDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff')).catch(
-          () => null,
-        ),
+        withServerTimeout(getDocFromServer(stRef), () => getDocFromCache(stRef), 3500).catch(() => null),
+        withServerTimeout(getDocFromServer(tariffRef), () => getDocFromCache(tariffRef), 3000).catch(() => null),
       ]);
       const tariffData =
         tariffSnap && tariffSnap.exists()
@@ -801,9 +816,11 @@ export async function syncStaffCachesToFirestore(
     // Sync subscribers from backup to `stations/{stationId}/subscribers` if missing or partial
     // (Skip if station foundational sheet was cleared more recently than uploaded, either locally or in Firestore)
     try {
-      const liveStSnap = await getDocFromServer(stRef)
-        .catch(() => getDoc(stRef))
-        .catch(() => null);
+      const liveStSnap = await withServerTimeout(
+        getDocFromServer(stRef),
+        () => getDocFromCache(stRef),
+        3500,
+      ).catch(() => null);
       const liveData =
         liveStSnap && liveStSnap.exists()
           ? (liveStSnap.data() as Record<string, unknown>)
@@ -843,8 +860,11 @@ export async function syncStaffCachesToFirestore(
       const rawBucket = stationData[stationId] as RawStationBucket | undefined;
       const bucketSubs = Object.values(rawBucket?.subscribers ?? {});
       if (bucketSubs.length > 0 && !clearedMoreRecently && !managerUploadedNewerInFirestore) {
-        const existingSubsSnap = await getDocs(
-          collection(db, 'stations', safeStationId, 'subscribers'),
+        const subsCol = collection(db, 'stations', safeStationId, 'subscribers');
+        const existingSubsSnap = await withServerTimeout(
+          getDocsFromServer(subsCol),
+          () => getDocsFromCache(subsCol),
+          4500,
         ).catch(() => null);
         const existingMap = new Map<string, Record<string, unknown>>();
         existingSubsSnap?.forEach((d) => {
@@ -975,10 +995,13 @@ export async function saveAdminStoreToFirestore(
   // Guard: NEVER wipe a non-empty cloud vault with an empty local/restarted store
   if (stationCount === 0 && codeCount === 0 && !options?.allowEmptyOverwrite) {
     try {
-      const existingSnap = await getDocFromServer(doc(db, 'adminVault', 'meta')).catch(() =>
-        getDoc(doc(db, 'adminVault', 'meta')),
-      );
-      if (existingSnap.exists()) {
+      const metaRef = doc(db, 'adminVault', 'meta');
+      const existingSnap = await withServerTimeout(
+        getDocFromServer(metaRef),
+        () => getDocFromCache(metaRef),
+        3500,
+      ).catch(() => null);
+      if (existingSnap?.exists()) {
         const meta = existingSnap.data() as {
           stationCount?: number;
           codeCount?: number;
@@ -1081,8 +1104,8 @@ export async function loadAdminStoreFromFirestore(
   let metaSnap;
   try {
     metaSnap = preferServer
-      ? await withServerTimeout(getDocFromServer(metaRef), () => getDoc(metaRef), 6000)
-      : await getDoc(metaRef);
+      ? await withServerTimeout(getDocFromServer(metaRef), () => getDocFromCache(metaRef), 4500)
+      : await withServerTimeout(getDocFromCache(metaRef), () => getDocFromServer(metaRef), 2500);
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, 'adminVault/meta');
   }
@@ -1176,8 +1199,8 @@ export async function loadAdminStoreFromFirestore(
     let snap;
     try {
       snap = preferServer
-        ? await withServerTimeout(getDocFromServer(partRef), () => getDoc(partRef), 6000)
-        : await getDoc(partRef);
+        ? await withServerTimeout(getDocFromServer(partRef), () => getDocFromCache(partRef), 4500)
+        : await withServerTimeout(getDocFromCache(partRef), () => getDocFromServer(partRef), 2500);
     } catch (err) {
       handleFirestoreError(err, OperationType.GET, path);
     }
@@ -1230,23 +1253,49 @@ export async function loadAdminStoreFromFirestore(
 
 export async function loadStaffVaultFromFirestore(
   code: string,
+  preloadedCodeDoc?: AccessCodeRecord | null,
 ): Promise<StaffVaultPayload | null> {
   try {
     const normalized = normalizeCodeForHash(code);
     const accessHash = await computeStaffAccessHash(normalized);
     const staffRef = doc(db, 'staffVault', accessHash);
     const [vaultSnap, codeDoc] = await Promise.all([
-      withServerTimeout(getDocFromServer(staffRef), () => getDoc(staffRef), 5000),
-      loadAccessCodeFromFirestore(normalized, true),
+      withServerTimeout(getDocFromServer(staffRef), () => getDocFromCache(staffRef), 3500).catch(
+        () => null,
+      ),
+      preloadedCodeDoc !== undefined
+        ? Promise.resolve(preloadedCodeDoc)
+        : loadAccessCodeFromFirestore(normalized, true),
     ]);
 
-    if (!vaultSnap.exists()) {
-      // Fallback: if code exists in `codes` collection without staffVault yet (e.g. Manager-issued collector)
+    if (!vaultSnap || !vaultSnap.exists()) {
+      // Fallback: if code exists in `codes` collection without staffVault yet (e.g. Manager-issued collector or accountant)
       if (!codeDoc) return null;
-      const [stationDoc, fsSubs] = await Promise.all([
+      const [stationDoc, fsSubs, fsCollectors] = await Promise.all([
         loadStationDocFromFirestore(codeDoc.stationId).catch(() => null),
         loadStationSubscribersFromFirestore(codeDoc.stationId).catch(() => []),
+        codeDoc.role === 'manager' || codeDoc.role === 'accountant'
+          ? loadStationCollectorsFromFirestore(codeDoc.stationId).catch(() => [])
+          : Promise.resolve([]),
       ]);
+      const collectorsOut: AccessCodeRecord[] =
+        codeDoc.role === 'collector'
+          ? [codeDoc]
+          : fsCollectors.map((c) => ({
+              code: c.code || c.id,
+              role: 'collector' as const,
+              name: c.name,
+              phone: c.phone || '',
+              stationId: codeDoc.stationId,
+              stationName: stationDoc?.stationName || codeDoc.stationName || 'المحطة',
+              assignedZones: c.assignedZones ?? [],
+              permissions: c.permissions,
+              ...(c.permissionMode ? { permissionMode: c.permissionMode } : {}),
+              active: c.active,
+              createdBy: 'manager',
+              createdAt: c.createdAt,
+              updatedAt: c.updatedAt || c.createdAt,
+            }));
       return {
         access: codeDoc,
         station: stationDoc ?? {
@@ -1263,7 +1312,7 @@ export async function loadStaffVaultFromFirestore(
           aiPhotoVerificationEnabled: true,
           updatedAt: codeDoc.updatedAt,
         },
-        collectors: codeDoc.role === 'collector' ? [codeDoc] : [],
+        collectors: collectorsOut,
         subscribers: fsSubs,
         readings: [],
         receipts: [],
@@ -1395,8 +1444,11 @@ async function doesStationSubDocExistInServer(
   docId: string,
 ): Promise<boolean> {
   try {
-    const snap = await getDocsFromServer(
-      collection(db, 'stations', sanitizeVaultDocId(stationId), subName),
+    const colRef = collection(db, 'stations', sanitizeVaultDocId(stationId), subName);
+    const snap = await withServerTimeout(
+      getDocsFromServer(colRef),
+      () => getDocsFromCache(colRef),
+      3500,
     );
     return snap.docs.some((d) => d.id === docId);
   } catch {
@@ -1686,7 +1738,7 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
   const fetchCol = async (subName: string) => {
     const colRef = collection(db, 'stations', safeId, subName);
     try {
-      return await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 5000);
+      return await withServerTimeout(getDocsFromServer(colRef), () => getDocsFromCache(colRef), 3500);
     } catch {
       return null;
     }
@@ -1885,13 +1937,14 @@ export async function mergeCloudActivityIntoAdminBackup(
     stationIds.map(async (stationId) => {
       try {
         const safeId = sanitizeVaultDocId(stationId);
+        const subsCol = collection(db, 'stations', safeId, 'subscribers');
         const [activity, fsStation, fsSubsSnap] = await Promise.all([
           loadStationCloudActivityFromFirestore(stationId),
           loadStationDocFromFirestore(stationId).catch(() => null),
           withServerTimeout(
-            getDocsFromServer(collection(db, 'stations', safeId, 'subscribers')),
-            () => getDocs(collection(db, 'stations', safeId, 'subscribers')),
-            5000,
+            getDocsFromServer(subsCol),
+            () => getDocsFromCache(subsCol),
+            4000,
           ).catch(() => null),
         ]);
         const fsSubscribers: Subscriber[] | null = fsSubsSnap
@@ -2317,7 +2370,11 @@ export async function saveStationTariffSettingsToFirestore(params: {
     }
 
     const stationRef = doc(db, 'stations', safeStationId);
-    const stationSnap = await getDoc(stationRef).catch(() => null);
+    const stationSnap = await withServerTimeout(
+      getDocFromServer(stationRef),
+      () => getDocFromCache(stationRef),
+      3500,
+    ).catch(() => null);
     if (stationSnap && stationSnap.exists()) {
       const legacyStationPatch: Record<string, unknown> = {
         stationName: legacyPayload.stationName,
@@ -2384,7 +2441,12 @@ export async function loadStationTariffSettingsFromFirestore(
 ): Promise<StationTariffSettings | null> {
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
-    const snap = await getDoc(doc(db, 'stations', safeStationId, 'settings', 'tariff'));
+    const ref = doc(db, 'stations', safeStationId, 'settings', 'tariff');
+    const snap = await withServerTimeout(
+      getDocFromServer(ref),
+      () => getDocFromCache(ref),
+      3000,
+    );
     if (!snap.exists()) return null;
     return mapSnapshotTariffSettings(snap.data() as Record<string, unknown>);
   } catch {
@@ -2481,8 +2543,8 @@ export async function saveStationSubscriberToFirestore(params: {
   try {
     const snap = await withServerTimeout(
       getDocFromServer(subRef),
-      () => getDoc(subRef),
-      5000,
+      () => getDocFromCache(subRef),
+      3500,
     ).catch(() => null);
     const existingData =
       snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
@@ -2611,8 +2673,8 @@ export async function assignSubscriberCollectorInFirestore(params: {
   try {
     const snap = await withServerTimeout(
       getDocFromServer(subRef),
-      () => getDoc(subRef),
-      5000,
+      () => getDocFromCache(subRef),
+      3500,
     ).catch(() => null);
     const existingData =
       snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
@@ -2654,7 +2716,11 @@ export async function deleteStationSubscriberFromFirestore(params: {
     if (params.totalRemaining === 0) {
       const nowIso = new Date().toISOString();
       const stRef = doc(db, 'stations', safeStationId);
-      const stSnap = await getDoc(stRef).catch(() => null);
+      const stSnap = await withServerTimeout(
+        getDocFromServer(stRef),
+        () => getDocFromCache(stRef),
+        3000,
+      ).catch(() => null);
       if (stSnap && stSnap.exists()) {
         const existingData = (stSnap.data() ?? {}) as Record<string, unknown>;
         await updateDoc(stRef, {
@@ -2686,8 +2752,11 @@ export async function syncStationSubscribersBatchToFirestore(params: {
   const nowIso = new Date().toISOString();
   try {
     if (params.replaceAll) {
-      const existingSnap = await getDocs(
-        collection(db, 'stations', safeStationId, 'subscribers'),
+      const subsCol = collection(db, 'stations', safeStationId, 'subscribers');
+      const existingSnap = await withServerTimeout(
+        getDocsFromServer(subsCol),
+        () => getDocsFromCache(subsCol),
+        4500,
       ).catch(() => null);
       if (existingSnap && !existingSnap.empty) {
         const newIds = new Set(params.subscribers.map((s) => sanitizeVaultDocId(s.id)));
@@ -2715,7 +2784,11 @@ export async function syncStationSubscribersBatchToFirestore(params: {
     }
 
     const stRef = doc(db, 'stations', safeStationId);
-    const stSnap = await getDoc(stRef).catch(() => null);
+    const stSnap = await withServerTimeout(
+      getDocFromServer(stRef),
+      () => getDocFromCache(stRef),
+      3500,
+    ).catch(() => null);
     if (stSnap && stSnap.exists()) {
       const existingData = (stSnap.data() ?? {}) as Record<string, unknown>;
       await updateDoc(stRef, {
@@ -2844,7 +2917,7 @@ export async function loadStationCollectorsFromFirestore(
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
     const colRef = collection(db, 'stations', safeStationId, 'collectors');
-    const snap = await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 5000);
+    const snap = await withServerTimeout(getDocsFromServer(colRef), () => getDocsFromCache(colRef), 3500);
     const list: CollectorProfile[] = [];
     snap.forEach((d) => {
       list.push(
@@ -2863,7 +2936,7 @@ export async function loadStationDocFromFirestore(
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
     const ref = doc(db, 'stations', safeStationId);
-    const snap = await withServerTimeout(getDocFromServer(ref), () => getDoc(ref), 5000);
+    const snap = await withServerTimeout(getDocFromServer(ref), () => getDocFromCache(ref), 3500);
     if (!snap.exists()) return null;
     return mapSnapshotStationDoc(safeStationId, snap.data() as Record<string, unknown>);
   } catch {
@@ -2877,7 +2950,7 @@ export async function loadStationSubscribersFromFirestore(
   try {
     const safeStationId = sanitizeVaultDocId(stationId);
     const colRef = collection(db, 'stations', safeStationId, 'subscribers');
-    const snap = await withServerTimeout(getDocsFromServer(colRef), () => getDocs(colRef), 6000);
+    const snap = await withServerTimeout(getDocsFromServer(colRef), () => getDocsFromCache(colRef), 4500);
     const list: Subscriber[] = [];
     snap.forEach((d) => {
       const mapped = mapSnapshotSubscriberDoc(d.id, d.data() as Record<string, unknown>);

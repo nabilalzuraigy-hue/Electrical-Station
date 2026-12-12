@@ -151,6 +151,7 @@ async function apiRequest<T>(
   url: string,
   options: RequestInit = {},
   bearerToken?: string | null,
+  timeoutMs = 10000,
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -160,7 +161,7 @@ async function apiRequest<T>(
     headers.Authorization = `Bearer ${bearerToken}`;
   }
   const controller = typeof AbortController !== 'undefined' && !options.signal ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   let res: Response;
   try {
     res = await fetch(url, {
@@ -1918,10 +1919,15 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         payments?: StationPaymentRecord[];
         ledger?: LedgerEntry[];
       };
-    }>('/api/auth/code', {
-      method: 'POST',
-      body: JSON.stringify({ code }),
-    });
+    }>(
+      '/api/auth/code',
+      {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      },
+      undefined,
+      5500,
+    );
 
     const mergedAccess: AccessCodeRecord = cloudCodeDoc
       ? {
@@ -1939,16 +1945,37 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       );
     }
 
-    let cloudState = mapServerState(res.state);
-    const localAcc = await loadStationAccountingLocal(cloudState.station.stationId).catch(() => ({
+    const stationId = res.state.station.stationId;
+    const localAcc = await loadStationAccountingLocal(stationId).catch(() => ({
       payments: [],
       ledger: [],
     }));
+    let cloudState = mapServerState(res.state);
     if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      const [activity, tariffDoc] = await Promise.all([
-        loadStationCloudActivityFromFirestore(cloudState.station.stationId).catch(() => null),
-        loadStationTariffSettingsFromFirestore(cloudState.station.stationId).catch(() => null),
+      const [activity, tariffDoc, fsStation, fsSubs, fsCollectors] = await Promise.all([
+        loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+        loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
+        loadStationDocFromFirestore(stationId).catch(() => null),
+        loadStationSubscribersFromFirestore(stationId).catch(() => []),
+        loadStationCollectorsFromFirestore(stationId).catch(() => []),
       ]);
+      const mergedStationCfg = fsStation
+        ? mergeStationConfigSafely(cloudState.station, fsStation)
+        : cloudState.station;
+      const allowEmptyFsSubs =
+        mergedStationCfg.foundationalExcelUploaded === false &&
+        Boolean(mergedStationCfg.foundationalClearedAt);
+      const authoritativeSubs =
+        fsSubs.length > 0 || allowEmptyFsSubs ? fsSubs : cloudState.subscribers;
+      cloudState = {
+        ...cloudState,
+        station: mergedStationCfg,
+        subscribers: authoritativeSubs,
+        ...(fsCollectors.length > 0 &&
+        (mergedAccess.role === 'manager' || mergedAccess.role === 'accountant')
+          ? { collectors: fsCollectors }
+          : {}),
+      };
       if (tariffDoc) {
         cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
       }
@@ -1987,7 +2014,7 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       state: merged,
     };
   } catch (err) {
-    const staffVault = await loadStaffVaultFromFirestore(code);
+    const staffVault = await loadStaffVaultFromFirestore(code, cloudCodeDoc);
     if (staffVault) {
       const effectiveActive = cloudCodeDoc ? cloudCodeDoc.active : staffVault.access.active;
       if (!effectiveActive) {
@@ -2188,7 +2215,20 @@ export async function checkBoundCodeStatus(
       }
     }
 
-    const res = await loginWithAccessCode(code);
+    const hasCachedLocal = cloudCodeDoc?.stationId
+      ? Boolean(await loadStationLocalState(cloudCodeDoc.stationId).catch(() => null))
+      : false;
+
+    const loginPromise = loginWithAccessCode(code);
+    const res = hasCachedLocal
+      ? await Promise.race([
+          loginPromise,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('unlock_timeout')), 3500),
+          ),
+        ])
+      : await loginPromise;
+
     if (!res.access.active) {
       return { status: 'deactivated' };
     }
@@ -2345,7 +2385,7 @@ export async function refreshStationState(
   }
 
   try {
-    const [res, activity, tariffDoc, fsStation, fsSubs] = await Promise.all([
+    const [res, activity, tariffDoc, fsStation, fsSubs, fsCollectors] = await Promise.all([
       apiRequest<{
         station: StationConfig;
         collectors?: AccessCodeRecord[];
@@ -2357,11 +2397,12 @@ export async function refreshStationState(
         collectorLocations?: CollectorLocationRecord[];
         payments?: StationPaymentRecord[];
         ledger?: LedgerEntry[];
-      }>(`/api/stations/${encodeURIComponent(stationId)}/state`, {}, staffToken),
+      }>(`/api/stations/${encodeURIComponent(stationId)}/state`, {}, staffToken, 6000),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
       loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
       loadStationDocFromFirestore(stationId).catch(() => null),
       loadStationSubscribersFromFirestore(stationId).catch(() => []),
+      loadStationCollectorsFromFirestore(stationId).catch(() => []),
     ]);
 
     const mergedStationCfg = fsStation
@@ -2378,6 +2419,12 @@ export async function refreshStationState(
       station: mergedStationCfg,
       subscribers: authoritativeSubs,
     });
+    if (fsCollectors.length > 0 && !staffToken.startsWith('cloud_')) {
+      const colMap = new Map<string, CollectorProfile>();
+      cloudState.collectors.forEach((c) => colMap.set(c.code || c.id, c));
+      fsCollectors.forEach((c) => colMap.set(c.code || c.id, c));
+      cloudState = { ...cloudState, collectors: Array.from(colMap.values()) };
+    }
     if (tariffDoc) {
       cloudState = applyTariffSettingsToState(cloudState, tariffDoc);
     }
