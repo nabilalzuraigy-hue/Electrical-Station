@@ -117,7 +117,7 @@ async function fetchWithTimeout(
 
 async function getDocServerWithFallback(
   ref: ReturnType<typeof doc>,
-  timeoutMs = 3500,
+  timeoutMs = 2000,
 ) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -345,11 +345,7 @@ function isPendingAccountingItem(item: {
   serverSynced?: boolean;
   firestoreSynced?: boolean;
 }): boolean {
-  return (
-    item.syncStatus === 'pending' ||
-    item.serverSynced === false ||
-    item.firestoreSynced === false
-  );
+  return item.syncStatus === 'pending' || item.firestoreSynced === false;
 }
 
 export function mergePaymentLists(
@@ -816,7 +812,7 @@ export async function recordManualPayment(params: {
 
   const overallSynced = isCloudOnly
     ? firestoreSaved
-    : serverSaved && firestoreSaved;
+    : serverSaved || firestoreSaved;
 
   payment.serverSynced = isCloudOnly ? undefined : serverSaved;
   payment.firestoreSynced = firestoreSaved;
@@ -1096,7 +1092,7 @@ export async function createReversingPaymentEntry(params: {
 
   const overallSynced = isCloudOnly
     ? firestoreSaved
-    : serverSaved && firestoreSaved;
+    : serverSaved || firestoreSaved;
 
   reversalPayment.serverSynced = isCloudOnly ? undefined : serverSaved;
   reversalPayment.firestoreSynced = firestoreSaved;
@@ -1201,7 +1197,7 @@ export async function updateSubscriberMeterOnly(params: {
 
   const overallSynced = isCloudOnly
     ? firestoreSaved
-    : serverSaved && firestoreSaved;
+    : serverSaved || firestoreSaved;
 
   target = {
     ...target,
@@ -1376,7 +1372,7 @@ export async function createRealSubscriberAsStaff(params: {
 
   const overallSynced = isCloudOnly
     ? firestoreSaved
-    : serverSaved && firestoreSaved;
+    : serverSaved || firestoreSaved;
 
   created = {
     ...created,
@@ -2754,16 +2750,13 @@ export async function syncPendingAccountantQueue(params: {
   local.ledger.forEach((l) => updatedLedgerMap.set(l.id, l));
 
   let syncedCount = 0;
+  let skipServerThisPass = false;
 
-  for (const rawPayment of local.payments) {
-    if (!isPendingAccountingItem(rawPayment)) continue;
+  const pendingPaymentsList = local.payments.filter(isPendingAccountingItem);
+  // Step 1: Sequentially finalize any missing/provisional receipt numbers cleanly
+  const preparedPayments: StationPaymentRecord[] = [];
+  for (const rawPayment of pendingPaymentsList) {
     let payment = rawPayment;
-    const pairedLedger = local.ledger.find((l) => l.refId === payment.id);
-    const localSub = subById.get(payment.subscriberId);
-    const accCode = payment.accountantCode
-      ? normalizeCodeForHash(payment.accountantCode)
-      : defaultAccCode;
-
     if (!payment.isReversal && !payment.isTest && (!payment.receiptSeq || payment.receiptProvisional)) {
       const resolvedSeq = await resolveReceiptSequenceForSync({
         stationId: safeId,
@@ -2775,7 +2768,9 @@ export async function syncPendingAccountantQueue(params: {
         staffToken: params.staffToken,
         managerCode: mgrCode,
         accountantId: params.accountantId,
-        accountantCode: accCode,
+        accountantCode: payment.accountantCode
+          ? normalizeCodeForHash(payment.accountantCode)
+          : defaultAccCode,
         updatedBy: payment.recordedByName,
       });
       payment = {
@@ -2784,207 +2779,227 @@ export async function syncPendingAccountantQueue(params: {
         receiptNumber: resolvedSeq.receiptNumber,
         receiptProvisional: resolvedSeq.receiptProvisional,
       };
+      updatedPaymentsMap.set(payment.id, payment);
     }
+    preparedPayments.push(payment);
+  }
 
-    let serverSaved = isCloudOnly ? true : Boolean(payment.serverSynced);
-    if (!isCloudOnly && !serverSaved && params.staffToken) {
-      try {
-        const endpoint = payment.isReversal
-          ? `/api/stations/${encodeURIComponent(safeId)}/ledger/reverse`
-          : `/api/stations/${encodeURIComponent(safeId)}/payments`;
-        const payload = payment.isReversal
-          ? {
-              reversalPayment: payment,
-              ledgerEntry: pairedLedger,
-              updatedDebtYer: localSub?.previousDebtYer ?? payment.balanceAfterYer,
-              updatedCreditBalanceYer:
-                localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
+  // Step 2: Upload prepared payments + ledger + subscriber balance in concurrent chunks of 5
+  const syncChunkSize = 5;
+  for (let i = 0; i < preparedPayments.length; i += syncChunkSize) {
+    const chunk = preparedPayments.slice(i, i + syncChunkSize);
+    await Promise.all(
+      chunk.map(async (initialPayment) => {
+        let payment = initialPayment;
+        const pairedLedger = local.ledger.find((l) => l.refId === payment.id);
+        const localSub = subById.get(payment.subscriberId);
+        const accCode = payment.accountantCode
+          ? normalizeCodeForHash(payment.accountantCode)
+          : defaultAccCode;
+
+        let serverSaved = isCloudOnly ? true : Boolean(payment.serverSynced);
+        if (!isCloudOnly && !serverSaved && !skipServerThisPass && params.staffToken) {
+          try {
+            const endpoint = payment.isReversal
+              ? `/api/stations/${encodeURIComponent(safeId)}/ledger/reverse`
+              : `/api/stations/${encodeURIComponent(safeId)}/payments`;
+            const payload = payment.isReversal
+              ? {
+                  reversalPayment: payment,
+                  ledgerEntry: pairedLedger,
+                  updatedDebtYer: localSub?.previousDebtYer ?? payment.balanceAfterYer,
+                  updatedCreditBalanceYer:
+                    localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
+                }
+              : {
+                  payment,
+                  ledgerEntry: pairedLedger,
+                  updatedDebtYer: localSub?.previousDebtYer ?? payment.balanceAfterYer,
+                  updatedCreditBalanceYer:
+                    localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
+                };
+            const resp = await fetchWithTimeout(
+              endpoint,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${params.staffToken}`,
+                },
+                body: JSON.stringify(payload),
+              },
+              3500,
+            );
+            if (resp.ok || resp.status === 409) {
+              serverSaved = true;
+              if (resp.ok && !payment.isReversal && !payment.isTest) {
+                const respJson = (await resp.json().catch(() => null)) as {
+                  payment?: { receiptSeq?: number; receiptNumber?: string };
+                } | null;
+                if (
+                  typeof respJson?.payment?.receiptSeq === 'number' &&
+                  respJson.payment.receiptSeq >= 1
+                ) {
+                  payment = {
+                    ...payment,
+                    receiptSeq: respJson.payment.receiptSeq,
+                    receiptNumber:
+                      respJson.payment.receiptNumber || payment.receiptNumber,
+                    receiptProvisional: false,
+                  };
+                  setLocalReceiptCounterFloor(safeId, respJson.payment.receiptSeq);
+                }
+              }
+            } else if (resp.status === 401 || resp.status === 404 || resp.status >= 500) {
+              skipServerThisPass = true;
             }
-          : {
-              payment,
-              ledgerEntry: pairedLedger,
-              updatedDebtYer: localSub?.previousDebtYer ?? payment.balanceAfterYer,
-              updatedCreditBalanceYer:
-                localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
-            };
-        const resp = await fetchWithTimeout(
-          endpoint,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${params.staffToken}`,
-            },
-            body: JSON.stringify(payload),
-          },
-          7500,
-        );
-        if (resp.ok || resp.status === 409) {
-          serverSaved = true;
-          if (resp.ok && !payment.isReversal && !payment.isTest) {
-            const respJson = (await resp.json().catch(() => null)) as {
-              payment?: { receiptSeq?: number; receiptNumber?: string };
-            } | null;
-            if (
-              typeof respJson?.payment?.receiptSeq === 'number' &&
-              respJson.payment.receiptSeq >= 1
-            ) {
-              payment = {
-                ...payment,
-                receiptSeq: respJson.payment.receiptSeq,
-                receiptNumber:
-                  respJson.payment.receiptNumber || payment.receiptNumber,
-                receiptProvisional: false,
-              };
-              setLocalReceiptCounterFloor(safeId, respJson.payment.receiptSeq);
-            }
+          } catch {
+            skipServerThisPass = true;
           }
         }
-      } catch {
-        // Keep pending for next retry
-      }
-    }
 
-    let firestoreSaved = Boolean(payment.firestoreSynced);
-    if (!firestoreSaved) {
-      const fsSubName =
-        String(payment.subscriberName ?? '').trim().slice(0, 120) ||
-        `مشترك #${payment.subscriberNumber}`;
-      const fsPayment: Record<string, unknown> = {
-        id: payment.id,
-        stationId: safeId,
-        subscriberId: payment.subscriberId,
-        subscriberNumber: payment.subscriberNumber,
-        meterNumber: payment.meterNumber,
-        subscriberName: fsSubName,
-        amountPaidYer: payment.amountPaidYer,
-        method: payment.method,
-        transactionRef: payment.transactionRef,
-        ...(payment.notes ? { notes: payment.notes } : {}),
-        recordedByRole: payment.recordedByRole,
-        recordedByName: payment.recordedByName || 'المحاسب',
-        ...(typeof payment.receiptSeq === 'number' && payment.receiptSeq >= 1
-          ? { receiptSeq: payment.receiptSeq }
-          : {}),
-        ...(payment.receiptNumber ? { receiptNumber: payment.receiptNumber } : {}),
-        ...(!payment.isReversal && !payment.isTest
-          ? { receiptProvisional: false }
-          : {}),
-        paidAt: payment.paidAt,
-        balanceBeforeYer: payment.balanceBeforeYer,
-        balanceAfterYer: payment.balanceAfterYer,
-        ...(payment.creditAddedYer ? { creditAddedYer: payment.creditAddedYer } : {}),
-        ...(payment.isReversal ? { isReversal: true } : {}),
-        ...(payment.reversedPaymentId
-          ? { reversedPaymentId: payment.reversedPaymentId }
-          : {}),
-        ...(payment.isTest ? { isTest: true } : {}),
-        createdAt: payment.paidAt,
-        ...(mgrCode ? { managerCode: mgrCode } : {}),
-        ...(params.accountantId ? { accountantId: params.accountantId } : {}),
-        ...(accCode ? { accountantCode: accCode } : {}),
-      };
+        let firestoreSaved = Boolean(payment.firestoreSynced);
+        if (!firestoreSaved) {
+          const fsSubName =
+            String(payment.subscriberName ?? '').trim().slice(0, 120) ||
+            `مشترك #${payment.subscriberNumber}`;
+          const fsPayment: Record<string, unknown> = {
+            id: payment.id,
+            stationId: safeId,
+            subscriberId: payment.subscriberId,
+            subscriberNumber: payment.subscriberNumber,
+            meterNumber: payment.meterNumber,
+            subscriberName: fsSubName,
+            amountPaidYer: payment.amountPaidYer,
+            method: payment.method,
+            transactionRef: payment.transactionRef,
+            ...(payment.notes ? { notes: payment.notes } : {}),
+            recordedByRole: payment.recordedByRole,
+            recordedByName: payment.recordedByName || 'المحاسب',
+            ...(typeof payment.receiptSeq === 'number' && payment.receiptSeq >= 1
+              ? { receiptSeq: payment.receiptSeq }
+              : {}),
+            ...(payment.receiptNumber ? { receiptNumber: payment.receiptNumber } : {}),
+            ...(!payment.isReversal && !payment.isTest
+              ? { receiptProvisional: false }
+              : {}),
+            paidAt: payment.paidAt,
+            balanceBeforeYer: payment.balanceBeforeYer,
+            balanceAfterYer: payment.balanceAfterYer,
+            ...(payment.creditAddedYer ? { creditAddedYer: payment.creditAddedYer } : {}),
+            ...(payment.isReversal ? { isReversal: true } : {}),
+            ...(payment.reversedPaymentId
+              ? { reversedPaymentId: payment.reversedPaymentId }
+              : {}),
+            ...(payment.isTest ? { isTest: true } : {}),
+            createdAt: payment.paidAt,
+            ...(mgrCode ? { managerCode: mgrCode } : {}),
+            ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+            ...(accCode ? { accountantCode: accCode } : {}),
+          };
 
-      const fsWrites: Promise<unknown>[] = [
-        setDoc(doc(db, 'stations', safeId, 'payments', payment.id), fsPayment),
-      ];
-      if (pairedLedger) {
-        const fsLedger: Record<string, unknown> = {
-          id: pairedLedger.id,
-          stationId: safeId,
-          subscriberId: pairedLedger.subscriberId,
-          subscriberNumber: pairedLedger.subscriberNumber,
-          meterNumber: pairedLedger.meterNumber,
-          subscriberName: fsSubName,
-          entryType: pairedLedger.entryType,
-          date: pairedLedger.date,
-          description: pairedLedger.description,
-          debitYer: pairedLedger.debitYer,
-          creditYer: pairedLedger.creditYer,
-          balanceAfterYer: pairedLedger.balanceAfterYer,
-          creditBalanceAfterYer: pairedLedger.creditBalanceAfterYer ?? 0,
-          refId: pairedLedger.refId,
-          method: pairedLedger.method,
-          ...(pairedLedger.transactionRef
-            ? { transactionRef: pairedLedger.transactionRef }
+          const fsWrites: Promise<unknown>[] = [
+            setDoc(doc(db, 'stations', safeId, 'payments', payment.id), fsPayment),
+          ];
+          if (pairedLedger) {
+            const fsLedger: Record<string, unknown> = {
+              id: pairedLedger.id,
+              stationId: safeId,
+              subscriberId: pairedLedger.subscriberId,
+              subscriberNumber: pairedLedger.subscriberNumber,
+              meterNumber: pairedLedger.meterNumber,
+              subscriberName: fsSubName,
+              entryType: pairedLedger.entryType,
+              date: pairedLedger.date,
+              description: pairedLedger.description,
+              debitYer: pairedLedger.debitYer,
+              creditYer: pairedLedger.creditYer,
+              balanceAfterYer: pairedLedger.balanceAfterYer,
+              creditBalanceAfterYer: pairedLedger.creditBalanceAfterYer ?? 0,
+              refId: pairedLedger.refId,
+              method: pairedLedger.method,
+              ...(pairedLedger.transactionRef
+                ? { transactionRef: pairedLedger.transactionRef }
+                : {}),
+              createdBy: pairedLedger.createdBy || 'المحاسب',
+              createdAt: pairedLedger.createdAt,
+              ...(pairedLedger.isTest ? { isTest: true } : {}),
+              ...(mgrCode ? { managerCode: mgrCode } : {}),
+              ...(params.accountantId ? { accountantId: params.accountantId } : {}),
+              ...(accCode ? { accountantCode: accCode } : {}),
+            };
+            fsWrites.push(
+              setDoc(doc(db, 'stations', safeId, 'ledger', pairedLedger.id), fsLedger),
+            );
+          }
+
+          const targetSubForSync: Subscriber = localSub ?? {
+            id: payment.subscriberId,
+            subscriberNumber: payment.subscriberNumber,
+            meterNumber: payment.meterNumber,
+            subscriberName: fsSubName,
+            phone: '',
+            previousReading: 0,
+            currentReading: 0,
+            previousDebtYer: payment.balanceAfterYer,
+            creditBalanceYer: pairedLedger?.creditBalanceAfterYer ?? 0,
+            zoneStreet: 'شارع عام',
+            sequenceOrder: 1,
+            updatedAt: payment.paidAt,
+            syncStatus: 'synced',
+          };
+          fsWrites.push(
+            syncSubscriberAccountingDocToFirestore({
+              stationId: safeId,
+              subscriber: targetSubForSync,
+              isTest: Boolean(payment.isTest),
+              updateFields: {
+                previousDebtYer: localSub?.previousDebtYer ?? payment.balanceAfterYer,
+                creditBalanceYer:
+                  localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
+              },
+              managerCode: mgrCode,
+              accountantId: params.accountantId,
+              accountantCode: accCode,
+            }),
+          );
+
+          try {
+            await Promise.all(fsWrites);
+            firestoreSaved = true;
+          } catch {
+            // Keep pending for next retry
+          }
+        }
+
+        const overallSynced = isCloudOnly
+          ? firestoreSaved
+          : serverSaved || firestoreSaved;
+
+        const updatedPayment: StationPaymentRecord = {
+          ...payment,
+          ...(firestoreSaved && !payment.isReversal && !payment.isTest
+            ? { receiptProvisional: false }
             : {}),
-          createdBy: pairedLedger.createdBy || 'المحاسب',
-          createdAt: pairedLedger.createdAt,
-          ...(pairedLedger.isTest ? { isTest: true } : {}),
-          ...(mgrCode ? { managerCode: mgrCode } : {}),
-          ...(params.accountantId ? { accountantId: params.accountantId } : {}),
-          ...(accCode ? { accountantCode: accCode } : {}),
+          ...(isCloudOnly ? {} : { serverSynced: serverSaved }),
+          firestoreSynced: firestoreSaved,
+          syncStatus: overallSynced ? 'synced' : 'pending',
         };
-        fsWrites.push(
-          setDoc(doc(db, 'stations', safeId, 'ledger', pairedLedger.id), fsLedger),
-        );
-      }
+        updatedPaymentsMap.set(payment.id, updatedPayment);
 
-      const targetSubForSync: Subscriber = localSub ?? {
-        id: payment.subscriberId,
-        subscriberNumber: payment.subscriberNumber,
-        meterNumber: payment.meterNumber,
-        subscriberName: fsSubName,
-        phone: '',
-        previousReading: 0,
-        currentReading: 0,
-        previousDebtYer: payment.balanceAfterYer,
-        creditBalanceYer: pairedLedger?.creditBalanceAfterYer ?? 0,
-        zoneStreet: 'شارع عام',
-        sequenceOrder: 1,
-        updatedAt: payment.paidAt,
-        syncStatus: 'synced',
-      };
-      fsWrites.push(
-        syncSubscriberAccountingDocToFirestore({
-          stationId: safeId,
-          subscriber: targetSubForSync,
-          isTest: Boolean(payment.isTest),
-          updateFields: {
-            previousDebtYer: localSub?.previousDebtYer ?? payment.balanceAfterYer,
-            creditBalanceYer:
-              localSub?.creditBalanceYer ?? pairedLedger?.creditBalanceAfterYer ?? 0,
-          },
-          managerCode: mgrCode,
-          accountantId: params.accountantId,
-          accountantCode: accCode,
-        }),
-      );
-
-      try {
-        await Promise.all(fsWrites);
-        firestoreSaved = true;
-      } catch {
-        // Keep pending for next retry
-      }
-    }
-
-    const overallSynced = isCloudOnly
-      ? firestoreSaved
-      : serverSaved && firestoreSaved;
-
-    const updatedPayment: StationPaymentRecord = {
-      ...payment,
-      ...(firestoreSaved && !payment.isReversal && !payment.isTest
-        ? { receiptProvisional: false }
-        : {}),
-      ...(isCloudOnly ? {} : { serverSynced: serverSaved }),
-      firestoreSynced: firestoreSaved,
-      syncStatus: overallSynced ? 'synced' : 'pending',
-    };
-    updatedPaymentsMap.set(payment.id, updatedPayment);
-
-    if (pairedLedger) {
-      updatedLedgerMap.set(pairedLedger.id, {
-        ...pairedLedger,
-        ...(isCloudOnly ? {} : { serverSynced: serverSaved }),
-        firestoreSynced: firestoreSaved,
-        syncStatus: overallSynced ? 'synced' : 'pending',
-      });
-    }
-    if (overallSynced) {
-      syncedCount++;
-    }
+        if (pairedLedger) {
+          updatedLedgerMap.set(pairedLedger.id, {
+            ...pairedLedger,
+            ...(isCloudOnly ? {} : { serverSynced: serverSaved }),
+            firestoreSynced: firestoreSaved,
+            syncStatus: overallSynced ? 'synced' : 'pending',
+          });
+        }
+        if (overallSynced) {
+          syncedCount++;
+        }
+      }),
+    );
   }
 
   const updatedPayments = Array.from(updatedPaymentsMap.values()).sort((a, b) =>

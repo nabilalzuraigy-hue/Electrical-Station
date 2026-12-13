@@ -220,6 +220,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
   const [newSubPrevDebt, setNewSubPrevDebt] = useState('0');
   const [savingNewSub, setSavingNewSub] = useState(false);
   const [addSubError, setAddSubError] = useState<string | null>(null);
+  const [manualSyncing, setManualSyncing] = useState(false);
 
   useEffect(() => {
     setAccProfile(accountant);
@@ -366,17 +367,31 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     stripOfficeRoleSuffix(accProfile.name) || 'حامد الردمي';
   const accOfficeFullTitle = formatOfficeAccountantDisplayName(accShortName);
 
-  const isCloudOnly = staffToken.startsWith('cloud_');
   const pendingQueueCount = useMemo(() => {
     const subPending = state.subscribers.filter((s) => s.syncStatus === 'pending').length;
     const payPending = payments.filter(
-      (p) =>
-        p.syncStatus === 'pending' ||
-        (!isCloudOnly && p.serverSynced === false) ||
-        p.firestoreSynced === false,
+      (p) => p.syncStatus === 'pending' || p.firestoreSynced === false,
     ).length;
     return subPending + payPending;
-  }, [state.subscribers, payments, isCloudOnly]);
+  }, [state.subscribers, payments]);
+
+  useEffect(() => {
+    if (pendingQueueCount === 0) {
+      setManualSyncing(false);
+    }
+  }, [pendingQueueCount, cloudSyncTick]);
+
+  useEffect(() => {
+    if (!manualSyncing) return;
+    const t = setTimeout(() => setManualSyncing(false), 3000);
+    return () => clearTimeout(t);
+  }, [manualSyncing]);
+
+  const handleManualSyncClick = () => {
+    if (!isOnline || manualSyncing) return;
+    setManualSyncing(true);
+    onTriggerSilentSync?.();
+  };
 
   const computedSubscribers = useMemo(
     () => sortSubscribersByRule0(withComputedMeterFlags(state.subscribers)),
@@ -1409,13 +1424,13 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
               {pendingQueueCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => {
-                    if (isOnline) onTriggerSilentSync?.();
-                    setMobileDrawerOpen(false);
-                  }}
-                  className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-amber-400/20 border border-amber-300/40 text-amber-200 text-xs font-bold flex items-center justify-center cursor-pointer"
+                  disabled={!isOnline || manualSyncing}
+                  onClick={handleManualSyncClick}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-amber-400/20 border border-amber-300/40 text-amber-200 text-xs font-bold flex items-center justify-center cursor-pointer disabled:opacity-70"
                 >
-                  بانتظار المزامنة ({pendingQueueCount})
+                  {manualSyncing
+                    ? 'جاري المزامنة...'
+                    : `بانتظار المزامنة (${pendingQueueCount})`}
                 </button>
               )}
               {!officialStarted && (
@@ -1505,12 +1520,13 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
           {pendingQueueCount > 0 && (
             <button
               type="button"
-              onClick={() => {
-                if (isOnline) onTriggerSilentSync?.();
-              }}
-              className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold whitespace-nowrap cursor-pointer"
+              disabled={!isOnline || manualSyncing}
+              onClick={handleManualSyncClick}
+              className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-70"
             >
-              بانتظار المزامنة ({pendingQueueCount})
+              {manualSyncing
+                ? 'جاري المزامنة...'
+                : `بانتظار المزامنة (${pendingQueueCount})`}
             </button>
           )}
           {!officialStarted && (

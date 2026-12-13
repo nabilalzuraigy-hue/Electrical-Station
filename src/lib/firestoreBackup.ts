@@ -2540,12 +2540,18 @@ export async function saveStationSubscriberToFirestore(params: {
     : '';
 
   const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
+  const needsPartialMergeCheck =
+    params.subscriber.pendingAction === 'meter' ||
+    params.subscriber.pendingAction === 'balance' ||
+    params.subscriber.pendingAction === 'reading';
   try {
-    const snap = await withServerTimeout(
-      getDocFromServer(subRef),
-      () => getDocFromCache(subRef),
-      3500,
-    ).catch(() => null);
+    const snap = needsPartialMergeCheck
+      ? await withServerTimeout(
+          getDocFromServer(subRef),
+          () => getDocFromCache(subRef),
+          1800,
+        ).catch(() => null)
+      : null;
     const existingData =
       snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
     const hasValidExisting = Boolean(

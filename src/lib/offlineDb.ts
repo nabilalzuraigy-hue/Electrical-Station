@@ -3479,6 +3479,7 @@ export async function syncStationPendingBatches(params: {
               body: JSON.stringify({ subscribers: serverPayload, readings: [], receipts: [] }),
             },
             params.staffToken,
+            4500,
           );
           serverOk = true;
         } catch (err) {
@@ -3491,22 +3492,28 @@ export async function syncStationPendingBatches(params: {
       }
     }
 
-    const fsResults = await Promise.all(
-      batch.map((sub) =>
-        sub.firestoreSynced === true
-          ? Promise.resolve(true)
-          : saveStationSubscriberToFirestore({
-              stationId,
-              subscriber: sub,
-              managerCode: params.managerCode || working.station.licenseCode,
-              accountantId: params.accountantId,
-              accountantCode: params.accountantCode,
-              ...(params.role === 'collector' && params.staffToken.startsWith('cloud_')
-                ? { collectorCode: normalizeActivationCode(params.staffToken.slice('cloud_'.length)) }
-                : {}),
-            }),
-      ),
-    );
+    const fsResults: boolean[] = [];
+    const fsChunkSize = 15;
+    for (let j = 0; j < batch.length; j += fsChunkSize) {
+      const slice = batch.slice(j, j + fsChunkSize);
+      const sliceResults = await Promise.all(
+        slice.map((sub) =>
+          sub.firestoreSynced === true
+            ? Promise.resolve(true)
+            : saveStationSubscriberToFirestore({
+                stationId,
+                subscriber: sub,
+                managerCode: params.managerCode || working.station.licenseCode,
+                accountantId: params.accountantId,
+                accountantCode: params.accountantCode,
+                ...(params.role === 'collector' && params.staffToken.startsWith('cloud_')
+                  ? { collectorCode: normalizeActivationCode(params.staffToken.slice('cloud_'.length)) }
+                  : {}),
+              }),
+        ),
+      );
+      fsResults.push(...sliceResults);
+    }
 
     const subStatusMap = new Map<
       string,
@@ -3568,12 +3575,11 @@ export async function syncStationPendingBatches(params: {
               }),
             },
             params.staffToken,
+            4500,
           );
           serverOk = true;
         } catch (err) {
-          if (!(err instanceof StaticHostingNoBackendError)) {
-            throw err;
-          }
+          serverOk = err instanceof StaticHostingNoBackendError;
         }
       }
     }
@@ -3696,6 +3702,7 @@ export async function syncStationPendingBatches(params: {
               }),
             },
             params.staffToken,
+            4500,
           );
           if (Array.isArray(batchResp?.reassignedReceipts)) {
             for (const item of batchResp.reassignedReceipts) {
@@ -3718,9 +3725,7 @@ export async function syncStationPendingBatches(params: {
           }
           serverOk = true;
         } catch (err) {
-          if (!(err instanceof StaticHostingNoBackendError)) {
-            throw err;
-          }
+          serverOk = err instanceof StaticHostingNoBackendError;
         }
       }
     }
@@ -3799,12 +3804,11 @@ export async function syncStationPendingBatches(params: {
               }),
             },
             params.staffToken,
+            4500,
           );
           serverOk = true;
         } catch (err) {
-          if (!(err instanceof StaticHostingNoBackendError)) {
-            throw err;
-          }
+          serverOk = err instanceof StaticHostingNoBackendError;
         }
       }
     }
@@ -4175,7 +4179,14 @@ export async function runSilentQueueSync(params: {
   managerCode?: string;
   onStateSynced?: (updatedState: StationLocalState) => void;
 }): Promise<void> {
-  if (_queueSyncing || getRealtimeSyncActiveLock()) return;
+  if (_queueSyncing) {
+    scheduleSilentQueueRetry(params, 800);
+    return;
+  }
+  if (getRealtimeSyncActiveLock()) {
+    scheduleSilentQueueRetry(params, 450);
+    return;
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     scheduleSilentQueueRetry(params);
     return;
@@ -4258,20 +4269,35 @@ export async function runSilentQueueSync(params: {
   }
 }
 
-export function scheduleSilentQueueRetry(params: {
-  stationId: string;
-  staffToken: string;
-  role: 'manager' | 'collector' | 'accountant';
-  updatedBy?: string;
-  accountantId?: string;
-  accountantCode?: string;
-  managerCode?: string;
-  onStateSynced?: (updatedState: StationLocalState) => void;
-}): void {
-  if (_retryTimer) return;
-  // First retry after 10 seconds, subsequent retries after 30 seconds
-  const delayMs = _retryAttempt === 0 ? 10000 : 30000;
-  _retryAttempt = Math.min(_retryAttempt + 1, 2);
+export function scheduleSilentQueueRetry(
+  params: {
+    stationId: string;
+    staffToken: string;
+    role: 'manager' | 'collector' | 'accountant';
+    updatedBy?: string;
+    accountantId?: string;
+    accountantCode?: string;
+    managerCode?: string;
+    onStateSynced?: (updatedState: StationLocalState) => void;
+  },
+  overrideDelayMs?: number,
+): void {
+  if (_retryTimer) {
+    if (typeof overrideDelayMs !== 'number') return;
+    clearTimeout(_retryTimer);
+    _retryTimer = null;
+  }
+  const delayMs =
+    typeof overrideDelayMs === 'number'
+      ? overrideDelayMs
+      : _retryAttempt === 0
+        ? 3000
+        : _retryAttempt === 1
+          ? 10000
+          : 25000;
+  if (typeof overrideDelayMs !== 'number') {
+    _retryAttempt = Math.min(_retryAttempt + 1, 2);
+  }
   _retryTimer = setTimeout(() => {
     _retryTimer = null;
     void runSilentQueueSync(params);

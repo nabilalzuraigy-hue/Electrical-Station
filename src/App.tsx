@@ -43,11 +43,15 @@ import {
   SUSPENDED_STAFF_MESSAGE,
   subscribeGlobalAppFreeze,
 } from './lib/appFreeze';
-import { saveStationAccountingLocal } from './lib/accountant';
+import {
+  countPendingAccountingLocal,
+  saveStationAccountingLocal,
+} from './lib/accountant';
 import { processPendingMatchQueue } from './lib/silentMatchQueue';
 import {
   applyTariffSettingsToState,
   clearSilentSyncRetryTimer,
+  countPendingQueueItems,
   fetchCloudAutoBackup,
   hasLiveExpressBackend,
   loadStationLocalState,
@@ -314,10 +318,10 @@ function StationWorkspace() {
       accountantCode: resolvedAccountantCode,
       managerCode: st.station.licenseCode,
       onStateSynced: (updated) => {
+        setCloudSyncTick((t) => t + 1);
         if (mutationEpochRef.current !== syncEpoch) return;
         stationStateRef.current = updated;
         setStationState(updated);
-        setCloudSyncTick((t) => t + 1);
       },
     });
     if (!globalFreeze.appFrozen) {
@@ -328,16 +332,41 @@ function StationWorkspace() {
     }
   }, [globalFreeze.appFrozen, accountantProfile?.id, accountantProfile?.activationCode]);
 
-  // Re-run silent queue sync automatically when connection returns or app regains focus
+  // Re-run silent queue sync automatically when connection returns, app regains focus/visibility, or pending items exist
   useEffect(() => {
-    if (!isOnline || !staffToken || !accessRecord || !stationState?.station?.stationId) {
+    const activeStationId = stationState?.station?.stationId;
+    if (!isOnline || !staffToken || !accessRecord || !activeStationId) {
       return;
     }
     triggerSilentQueueSync();
     const onFocus = () => triggerSilentQueueSync();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSilentQueueSync();
+      }
+    };
+    const pendingInterval = setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (countPendingQueueItems(stationStateRef.current) > 0) {
+        triggerSilentQueueSync();
+        return;
+      }
+      if (accessRecord.role === 'accountant' || accessRecord.role === 'manager') {
+        void countPendingAccountingLocal(activeStationId).then((cnt) => {
+          if (cnt > 0) {
+            triggerSilentQueueSync();
+          }
+        });
+      }
+    }, 12000);
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [isOnline, staffToken, accessRecord?.code, stationState?.station?.stationId, triggerSilentQueueSync]);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(pendingInterval);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isOnline, staffToken, accessRecord?.code, accessRecord?.role, stationState?.station?.stationId, triggerSilentQueueSync]);
 
   // Single unified onSnapshot listener per active role
   useEffect(() => {
