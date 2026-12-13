@@ -772,7 +772,7 @@ function StationWorkspace() {
   }
 
   return (
-    <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900 overscroll-y-contain">
+    <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 safe-top bg-white border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-6">

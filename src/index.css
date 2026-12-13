@@ -2,10 +2,8 @@
 
 @layer base {
   html,
-  body,
-  #root {
-    overflow-x: hidden;
-    overscroll-behavior: none;
+  body {
+    overflow-x: clip;
     overscroll-behavior-y: contain;
     -webkit-text-size-adjust: 100%;
     font-family: 'IBM Plex Sans Arabic', system-ui, -apple-system, sans-serif;

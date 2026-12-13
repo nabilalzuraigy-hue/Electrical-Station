@@ -1268,7 +1268,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      className="min-h-[100dvh] md:h-[100dvh] w-full flex flex-col overflow-x-hidden md:overflow-hidden overscroll-y-contain bg-slate-50 text-slate-900"
+      className="min-h-[100dvh] md:h-[100dvh] w-full flex flex-col overflow-x-clip md:overflow-hidden bg-slate-50 text-slate-900"
     >
       {/* Mobile Compact Fixed Top Bar (< 768px) */}
       <header className="sticky top-0 min-h-14 py-1.5 shrink-0 bg-white border-b border-slate-200 px-3 flex md:hidden items-center justify-between gap-2 z-30 safe-top print:hidden">
@@ -1638,7 +1638,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
         </aside>
 
         {/* Main Wide Content Area (Full Width Single-Col on Mobile, Non-Scrolling 2-Col on Desktop) */}
-        <main className="flex-1 min-w-0 md:min-h-0 flex flex-col md:overflow-hidden overscroll-y-contain p-3 sm:p-4 xl:p-5">
+        <main className="flex-1 min-w-0 md:min-h-0 flex flex-col md:overflow-hidden p-3 sm:p-4 xl:p-5">
           {feedback && (
             <div
               className={`shrink-0 mb-3 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-bold ${

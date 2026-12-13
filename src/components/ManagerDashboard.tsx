@@ -1490,7 +1490,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const lossTabBadgeCount = criticalLossZonesCount + criticalGenAlertsCount;
 
   return (
-    <div className="space-y-4 pb-24 overscroll-y-contain">
+    <div className="space-y-4 pb-24">
       {/* ================================================================== */}
       {/* SCREEN 1: الرئيسية (Home) — Header + 2x2 Summary + Closed Receipts */}
       {/* ================================================================== */}

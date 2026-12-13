@@ -2311,7 +2311,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               </div>
             </div>
 
-            <div className="divide-y divide-slate-100 max-h-[58dvh] overflow-y-auto overscroll-y-contain">
+            <div className="divide-y divide-slate-100 max-h-[58dvh] overflow-y-auto">
               {visibleRouteSubscribers.map((sub) => {
                 const latestRd =
                   latestReadingBySub.get(sub.id) ??
@@ -2420,7 +2420,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       {selectedSubscriber && (
         <form
           onSubmit={handleSaveReceiptAndClose}
-          className="fixed inset-0 h-[100dvh] z-40 bg-slate-50 flex flex-col overscroll-none"
+          className="fixed inset-0 h-[100dvh] z-40 bg-slate-50 flex flex-col"
         >
           {/* شريط أعلى مدمج + التابات الأربعة الثابتة */}
           <div className="shrink-0 bg-white border-b border-slate-200">
@@ -2494,7 +2494,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           </div>
 
           {/* محتوى التاب النشط */}
-          <div className="flex-1 overflow-y-auto overscroll-y-contain">
+          <div className="flex-1 min-h-0 overflow-y-auto">
             <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 py-4 space-y-4">
               {!permissions.canRecordReadings && !permissions.canCollectCash ? (
                 <div className="space-y-4">
