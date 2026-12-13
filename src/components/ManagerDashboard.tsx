@@ -72,6 +72,10 @@ import {
   ManagerTestAndFoundationalCard,
 } from './ManagerSetupExtension';
 import { compareChronologicalAsc } from '../lib/receiptSequence';
+import {
+  pushBackGuardSentinel,
+  registerAppBackHandler,
+} from '../lib/backNavigation';
 import { formatCompactYer, formatKwh, formatYer } from '../lib/formatters';
 import {
   PAYMENT_METHOD_LABELS,
@@ -507,12 +511,50 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     [state.station.generators],
   );
 
-  const computedMainGenKwh = useMemo(() => {
-    if (configuredGenerators.length > 0) {
-      return computeTotalMonthlyGenerationFromGenerators(configuredGenerators);
+  const computedMainGenKwh = useMemo(
+    () => computeTotalMonthlyGenerationFromGenerators(configuredGenerators),
+    [configuredGenerators],
+  );
+
+  // One-time heal if legacy/seeded mainGeneratorKwh (e.g., 5000) exists without any manual generator entry
+  const healedLegacyGenStationRef = useRef<string>('');
+  useEffect(() => {
+    const sid = state.station.stationId;
+    if (!sid || healedLegacyGenStationRef.current === sid) return;
+    if (configuredGenerators.length === 0 && (state.station.mainGeneratorKwh ?? 0) > 0) {
+      healedLegacyGenStationRef.current = sid;
+      const nextStation = {
+        ...state.station,
+        mainGeneratorKwh: 0,
+        tariffVersion: Math.max(1, (state.station.tariffVersion ?? 0) + 1),
+        tariffUpdatedBy: managerName,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextState: StationLocalState = {
+        ...state,
+        station: nextStation,
+      };
+      onUpdateState(nextState);
+      void saveStationLocalState(nextState);
+      if (isOnline && staffToken) {
+        void saveStationTariffInCloud(
+          staffToken,
+          nextStation,
+          'manager',
+          managerName,
+          managerCode,
+        ).catch(() => {});
+      }
     }
-    return state.station.mainGeneratorKwh;
-  }, [configuredGenerators, state.station.mainGeneratorKwh]);
+  }, [
+    state,
+    configuredGenerators.length,
+    isOnline,
+    staffToken,
+    managerName,
+    managerCode,
+    onUpdateState,
+  ]);
 
   const generatorLossSummaries = useMemo(
     () =>
@@ -1356,6 +1398,91 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     setSettingsAlertsOpen(true);
   };
 
+  const navHistoryRef = useRef<
+    Array<{
+      screen: ManagerScreen;
+      lossTab: LossGenTariffTab;
+      subView: SubscribersCollectorsView;
+    }>
+  >([]);
+  const prevNavRef = useRef<{
+    screen: ManagerScreen;
+    lossTab: LossGenTariffTab;
+    subView: SubscribersCollectorsView;
+  }>({
+    screen: 'home',
+    lossTab: 'generation',
+    subView: 'subscribers',
+  });
+  const restoringNavRef = useRef(false);
+
+  useEffect(() => {
+    const curr = {
+      screen: activeScreen,
+      lossTab: lossGenTariffTab,
+      subView: subColView,
+    };
+    const prev = prevNavRef.current;
+    if (restoringNavRef.current) {
+      restoringNavRef.current = false;
+      prevNavRef.current = curr;
+      return;
+    }
+    if (
+      curr.screen !== prev.screen ||
+      curr.lossTab !== prev.lossTab ||
+      curr.subView !== prev.subView
+    ) {
+      navHistoryRef.current = [...navHistoryRef.current.slice(-14), prev];
+      prevNavRef.current = curr;
+      pushBackGuardSentinel(true);
+    }
+  }, [activeScreen, lossGenTariffTab, subColView]);
+
+  const managerBackHandlerRef = useRef<() => boolean>(() => false);
+  managerBackHandlerRef.current = () => {
+    if (previewAlertPhoto) {
+      setPreviewAlertPhoto(null);
+      return true;
+    }
+    if (activeScreen === 'home' && homeReceiptsOpen) {
+      setHomeReceiptsOpen(false);
+      return true;
+    }
+    if (
+      activeScreen === 'loss_gen_tariff' &&
+      lossGenTariffTab === 'tariff_generator' &&
+      tariffAiAccordionOpen
+    ) {
+      setTariffAiAccordionOpen(false);
+      return true;
+    }
+    if (activeScreen === 'settings' && (settingsAlertsOpen || settingsGeneralOpen)) {
+      setSettingsAlertsOpen(false);
+      setSettingsGeneralOpen(false);
+      return true;
+    }
+    const prev = navHistoryRef.current.pop();
+    if (prev) {
+      restoringNavRef.current = true;
+      setActiveScreen(prev.screen);
+      setLossGenTariffTab(prev.lossTab);
+      setSubColView(prev.subView);
+      return true;
+    }
+    if (activeScreen !== 'home') {
+      restoringNavRef.current = true;
+      setActiveScreen('home');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    registerAppBackHandler(() => managerBackHandlerRef.current());
+    return () => registerAppBackHandler(null);
+  }, []);
+
   const aiEnabled = state.station.aiPhotoVerificationEnabled !== false;
   const criticalGenAlertsCount = managerGenNotifications.filter(
     (n) => n.level === 'critical',
@@ -1363,7 +1490,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const lossTabBadgeCount = criticalLossZonesCount + criticalGenAlertsCount;
 
   return (
-    <div className="space-y-4 pb-24">
+    <div className="space-y-4 pb-24 overscroll-y-contain">
       {/* ================================================================== */}
       {/* SCREEN 1: الرئيسية (Home) — Header + 2x2 Summary + Closed Receipts */}
       {/* ================================================================== */}

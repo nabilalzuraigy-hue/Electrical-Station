@@ -71,6 +71,10 @@ import {
   reserveLocalReceiptSequence,
 } from '../lib/receiptSequence';
 import {
+  pushBackGuardSentinel,
+  registerAppBackHandler,
+} from '../lib/backNavigation';
+import {
   applyCollectorPermissionMode,
   resolveCollectorPermissionMode,
   type AccessCodeRecord,
@@ -276,6 +280,14 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [newMeterPhotoUrl, setNewMeterPhotoUrl] = useState('');
   const [newMeterPhotoKb, setNewMeterPhotoKb] = useState(0);
   const [lowerModalError, setLowerModalError] = useState<string | null>(null);
+
+  const closeWorkspaceRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    if (selectedSubscriberId) {
+      pushBackGuardSentinel(true);
+    }
+  }, [selectedSubscriberId]);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -810,6 +822,42 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     setSelectedSubscriberId('');
     resetReadingWorkspace();
   };
+  closeWorkspaceRef.current = closeSubscriberWorkspace;
+
+  const collectorBackHandlerRef = useRef<() => boolean>(() => false);
+  collectorBackHandlerRef.current = () => {
+    if (lowerModalOpen) {
+      setLowerModalOpen(false);
+      return true;
+    }
+    if (photoOptionsOpen) {
+      setPhotoOptionsOpen(false);
+      return true;
+    }
+    if (selectedSubscriber) {
+      if (activeDetailTab !== 'reading') {
+        setActiveDetailTab('reading');
+        return true;
+      }
+      closeWorkspaceRef.current();
+      return true;
+    }
+    if (receiptsAccordionOpen) {
+      setReceiptsAccordionOpen(false);
+      return true;
+    }
+    if (searchTerm.trim() !== '' || selectedZone !== 'all') {
+      setSearchTerm('');
+      setSelectedZone('all');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    registerAppBackHandler(() => collectorBackHandlerRef.current());
+    return () => registerAppBackHandler(null);
+  }, []);
 
   const handleRecapture = () => {
     if (selectedSubscriber) {
@@ -2263,7 +2311,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               </div>
             </div>
 
-            <div className="divide-y divide-slate-100 max-h-[58dvh] overflow-y-auto">
+            <div className="divide-y divide-slate-100 max-h-[58dvh] overflow-y-auto overscroll-y-contain">
               {visibleRouteSubscribers.map((sub) => {
                 const latestRd =
                   latestReadingBySub.get(sub.id) ??
@@ -2372,7 +2420,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       {selectedSubscriber && (
         <form
           onSubmit={handleSaveReceiptAndClose}
-          className="fixed inset-0 h-[100dvh] z-40 bg-slate-50 flex flex-col"
+          className="fixed inset-0 h-[100dvh] z-40 bg-slate-50 flex flex-col overscroll-none"
         >
           {/* شريط أعلى مدمج + التابات الأربعة الثابتة */}
           <div className="shrink-0 bg-white border-b border-slate-200">
@@ -2446,7 +2494,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
           </div>
 
           {/* محتوى التاب النشط */}
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 overflow-y-auto overscroll-y-contain">
             <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 py-4 space-y-4">
               {!permissions.canRecordReadings && !permissions.canCollectCash ? (
                 <div className="space-y-4">
@@ -2891,6 +2939,12 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             </div>
                           )}
 
+                          {validationError && (
+                            <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                              {validationError}
+                            </p>
+                          )}
+
                           {/* زر: إعادة التقاط + زر: اعتماد القراءة */}
                           <div className="grid grid-cols-2 gap-3">
                             <button
@@ -3281,25 +3335,27 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
             </div>
           </div>
 
-          {/* الشريط السفلي الثابت دائماً — زر واحد فقط: حفظ السند وإغلاق */}
-          <div className="shrink-0 bg-white border-t border-slate-200 px-3 sm:px-6 py-2.5 safe-bottom">
-            <div className="max-w-4xl w-full mx-auto space-y-2">
-              {validationError && (
-                <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-                  {validationError}
-                </p>
-              )}
-              {(permissions.canRecordReadings || permissions.canCollectCash) && (
-                <button
-                  type="submit"
-                  disabled={isSubmittingAction}
-                  className="w-full min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-teal-700/70 disabled:cursor-wait text-white text-sm sm:text-base font-extrabold rounded-xl transition-colors cursor-pointer"
-                >
-                  {isSubmittingAction ? 'جاري حفظ السند...' : 'حفظ السند وإغلاق'}
-                </button>
-              )}
+          {/* الشريط السفلي الثابت (يُخفى في تبويب القراءة ويظهر في الفاتورة والسداد والرسائل) */}
+          {activeDetailTab !== 'reading' && (
+            <div className="shrink-0 bg-white border-t border-slate-200 px-3 sm:px-6 py-2.5 safe-bottom">
+              <div className="max-w-4xl w-full mx-auto space-y-2">
+                {validationError && (
+                  <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                    {validationError}
+                  </p>
+                )}
+                {(permissions.canRecordReadings || permissions.canCollectCash) && (
+                  <button
+                    type="submit"
+                    disabled={isSubmittingAction}
+                    className="w-full min-h-[48px] py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:bg-teal-700/70 disabled:cursor-wait text-white text-sm sm:text-base font-extrabold rounded-xl transition-colors cursor-pointer"
+                  >
+                    {isSubmittingAction ? 'جاري حفظ السند...' : 'حفظ السند وإغلاق'}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </form>
       )}
 

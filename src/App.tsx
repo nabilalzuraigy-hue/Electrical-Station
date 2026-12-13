@@ -16,10 +16,17 @@ import {
 } from './lib/firebase';
 import { cloudAdminFetchBackup, isCloudAdminToken } from './lib/cloudAdminStore';
 import {
+  clearActiveTabStaffSession,
   clearDeveloperSession,
   clearDeviceBinding,
+  loadActiveTabStaffSession,
   loadDeveloperSession,
+  saveActiveTabStaffSession,
 } from './lib/devicePinAuth';
+import {
+  invokeRegisteredBackHandler,
+  pushBackGuardSentinel,
+} from './lib/backNavigation';
 import {
   deleteAccessCodeFromFirestore,
   filterCodesByTombstones,
@@ -43,6 +50,7 @@ import {
   clearSilentSyncRetryTimer,
   fetchCloudAutoBackup,
   hasLiveExpressBackend,
+  loadStationLocalState,
   mergeRealtimeActivityIntoState,
   refreshStationState,
   restoreCloudAutoBackup,
@@ -238,6 +246,31 @@ function StationWorkspace() {
           } else {
             setAdminToken(savedDev.token);
             setActiveTab((prev) => (prev === 'activation' ? 'admin' : prev));
+            return;
+          }
+        }
+
+        const tabStaff = loadActiveTabStaffSession();
+        if (tabStaff) {
+          const cachedLocal = await loadStationLocalState(tabStaff.access.stationId).catch(
+            () => null,
+          );
+          if (!active) return;
+          if (cachedLocal) {
+            setStaffToken(tabStaff.token);
+            setAccessRecord(tabStaff.access);
+            setAccountantProfile(tabStaff.accountant ?? null);
+            stationStateRef.current = cachedLocal;
+            setStationState(cachedLocal);
+            setActiveTab(
+              tabStaff.access.role === 'collector'
+                ? 'collector'
+                : tabStaff.access.role === 'accountant'
+                  ? 'accountant'
+                  : 'manager',
+            );
+          } else {
+            clearActiveTabStaffSession();
           }
         }
       } catch {
@@ -484,6 +517,49 @@ function StationWorkspace() {
     adminToken || (staffToken && accessRecord),
   );
 
+  const guideOpenRef = useRef(guideOpen);
+  guideOpenRef.current = guideOpen;
+  const isLoggedInRef = useRef(isLoggedIn);
+  isLoggedInRef.current = isLoggedIn;
+
+  // Guard hardware/browser Back button so users return to previous/home view inside the app and never accidentally exit to re-login
+  useEffect(() => {
+    if (!isLoggedIn && !guideOpen) return;
+    pushBackGuardSentinel(false);
+
+    const ensureSentinelOnInteraction = () => {
+      if (isLoggedInRef.current || guideOpenRef.current) {
+        pushBackGuardSentinel(false);
+      }
+    };
+
+    const handlePopState = () => {
+      if (!isLoggedInRef.current && !guideOpenRef.current) return;
+      // Immediately keep an internal guard entry so repeated Back presses stay inside the app
+      pushBackGuardSentinel(true);
+
+      if (guideOpenRef.current) {
+        setGuideOpen(false);
+        return;
+      }
+
+      invokeRegisteredBackHandler();
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('pointerdown', ensureSentinelOnInteraction, {
+      passive: true,
+    });
+    window.addEventListener('keydown', ensureSentinelOnInteraction, {
+      passive: true,
+    });
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('pointerdown', ensureSentinelOnInteraction);
+      window.removeEventListener('keydown', ensureSentinelOnInteraction);
+    };
+  }, [isLoggedIn, guideOpen]);
+
   const handleUpdateState = useCallback((next: StationLocalState) => {
     mutationEpochRef.current += 1;
     stationStateRef.current = next;
@@ -494,11 +570,17 @@ function StationWorkspace() {
   const handleUnifiedAuth = (result: UnifiedLoginResult) => {
     setSuspensionNotice(null);
     if (result.kind === 'admin') {
+      clearActiveTabStaffSession();
       setAdminToken(result.token);
       setActiveTab('admin');
       return;
     }
     if (result.kind === 'accountant') {
+      saveActiveTabStaffSession({
+        token: result.token,
+        access: result.access,
+        accountant: result.accountant,
+      });
       setStaffToken(result.token);
       setAccessRecord(result.access);
       setAccountantProfile(result.accountant);
@@ -508,6 +590,10 @@ function StationWorkspace() {
       return;
     }
     if (result.kind === 'staff') {
+      saveActiveTabStaffSession({
+        token: result.token,
+        access: result.access,
+      });
       setStaffToken(result.token);
       setAccessRecord(result.access);
       setAccountantProfile(null);
@@ -526,6 +612,7 @@ function StationWorkspace() {
 
   const handleLogout = async () => {
     clearSilentSyncRetryTimer();
+    clearActiveTabStaffSession();
     if (adminToken) {
       await clearDeveloperSession();
       void signOutUser().catch(() => {});
@@ -685,7 +772,7 @@ function StationWorkspace() {
   }
 
   return (
-    <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900">
+    <div className="min-h-[100dvh] flex flex-col bg-slate-50 text-slate-900 overscroll-y-contain">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 safe-top bg-white border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-6">

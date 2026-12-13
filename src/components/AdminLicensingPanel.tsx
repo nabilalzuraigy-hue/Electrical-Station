@@ -59,6 +59,10 @@ import {
   subscribeGlobalAppFreeze,
 } from '../lib/appFreeze';
 import { StationOwnerBrochureModal } from './StationOwnerBrochureModal';
+import {
+  pushBackGuardSentinel,
+  registerAppBackHandler,
+} from '../lib/backNavigation';
 import type {
   AccessCodeRecord,
   DieselExpenseEntry,
@@ -110,6 +114,38 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
   const [togglingFreeze, setTogglingFreeze] = useState(false);
 
   const autoRestoredRef = useRef(false);
+
+  useEffect(() => {
+    if (brochureOpen) {
+      pushBackGuardSentinel(true);
+    }
+  }, [brochureOpen]);
+
+  const adminBackHandlerRef = useRef<() => boolean>(() => false);
+  adminBackHandlerRef.current = () => {
+    if (brochureOpen) {
+      setBrochureOpen(false);
+      return true;
+    }
+    if (confirmDeleteCode) {
+      setConfirmDeleteCode(null);
+      return true;
+    }
+    if (confirmDeleteStationId) {
+      setConfirmDeleteStationId(null);
+      return true;
+    }
+    if (confirmFreezeToggle) {
+      setConfirmFreezeToggle(false);
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    registerAppBackHandler(() => adminBackHandlerRef.current());
+    return () => registerAppBackHandler(null);
+  }, []);
 
   // Manual code generation state
   const [personName, setPersonName] = useState('');

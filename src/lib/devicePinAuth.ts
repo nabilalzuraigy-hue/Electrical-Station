@@ -1,5 +1,5 @@
 import { idbDel, idbGet, idbSet } from './indexedDbCache';
-import type { AccessCodeRecord } from '../types/station';
+import type { AccessCodeRecord, AccountantProfile } from '../types/station';
 
 // SHA-256 digest of the developer passcode (never stored in plaintext)
 const DEVELOPER_PASSCODE_SHA256 =
@@ -212,7 +212,63 @@ export async function clearDevicePinForReset(): Promise<DeviceCodeBinding | null
   return next;
 }
 
+const ACTIVE_TAB_STAFF_SESSION_KEY = 'elec_active_tab_staff_v1';
+
+export interface ActiveTabStaffSession {
+  token: string;
+  access: AccessCodeRecord;
+  accountant?: AccountantProfile;
+  savedAt: string;
+}
+
+export function saveActiveTabStaffSession(session: {
+  token: string;
+  access: AccessCodeRecord;
+  accountant?: AccountantProfile;
+}): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    const payload: ActiveTabStaffSession = {
+      token: session.token,
+      access: session.access,
+      ...(session.accountant ? { accountant: session.accountant } : {}),
+      savedAt: new Date().toISOString(),
+    };
+    window.sessionStorage.setItem(
+      ACTIVE_TAB_STAFF_SESSION_KEY,
+      JSON.stringify(payload),
+    );
+  } catch {
+    // Ignore sessionStorage restrictions
+  }
+}
+
+export function loadActiveTabStaffSession(): ActiveTabStaffSession | null {
+  if (typeof window === 'undefined' || !window.sessionStorage) return null;
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_TAB_STAFF_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveTabStaffSession;
+    if (parsed?.token && parsed?.access?.code && parsed?.access?.stationId) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearActiveTabStaffSession(): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    window.sessionStorage.removeItem(ACTIVE_TAB_STAFF_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
 export async function clearDeviceBinding(): Promise<void> {
+  clearActiveTabStaffSession();
   try {
     localStorage.removeItem(DEVICE_BINDING_LS_KEY);
   } catch {

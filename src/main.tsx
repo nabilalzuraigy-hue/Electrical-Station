@@ -18,10 +18,10 @@ console.error = (...args: unknown[]) => {
   }
 };
 
-const updateSW = registerSW({
+registerSW({
   immediate: true,
   onNeedRefresh() {
-    void updateSW(true);
+    // Wait silently until next cold app launch rather than force-reloading mid-session
   },
   onRegisteredSW(_swUrl, registration) {
     if (registration && typeof navigator !== 'undefined' && navigator.onLine !== false) {
@@ -29,21 +29,6 @@ const updateSW = registerSW({
     }
   },
 });
-
-if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-  let refreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (refreshing) return;
-    try {
-      if (window.sessionStorage.getItem('sw_reloaded_once') === '1') return;
-      window.sessionStorage.setItem('sw_reloaded_once', '1');
-    } catch {
-      // ignore sessionStorage restrictions
-    }
-    refreshing = true;
-    window.location.reload();
-  });
-}
 
 createRoot(document.getElementById('root')!).render(<App />);
 
