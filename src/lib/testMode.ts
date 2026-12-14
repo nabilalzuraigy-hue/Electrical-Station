@@ -1140,8 +1140,12 @@ const FOUNDATIONAL_HEADER_ALIASES = {
   ],
   subscriberType: [
     'subscribertype',
+    'readingschedule',
     'نوعالمشترك',
     'نوعالدوره',
+    'نظامالقراءه',
+    'نوعالقراءه',
+    'فترهالقراءه',
   ],
   billingCycle: [
     'billingcycle',
@@ -1276,9 +1280,17 @@ export async function parseFoundationalSubscribersExcelFile(
     const rawTypeCell =
       idxSubType >= 0 ? String(row[idxSubType] ?? '').trim().toLowerCase() : '';
     const subscriberType: 'monthly' | 'semi_monthly' | undefined =
-      rawTypeCell.includes('نصف') || rawTypeCell.includes('semi')
+      rawTypeCell.includes('مرتين') ||
+      rawTypeCell.includes('نصف') ||
+      rawTypeCell.includes('semi') ||
+      rawTypeCell.includes('2')
         ? 'semi_monthly'
-        : rawTypeCell.includes('شهر') || rawTypeCell.includes('month')
+        : rawTypeCell.includes('مرة') ||
+            rawTypeCell.includes('مره') ||
+            rawTypeCell.includes('شهر') ||
+            rawTypeCell.includes('month') ||
+            rawTypeCell === '1-30' ||
+            rawTypeCell === '1'
           ? 'monthly'
           : undefined;
     const rawCycleCell =
@@ -1286,7 +1298,9 @@ export async function parseFoundationalSubscribersExcelFile(
     const billingCycle: '1-30' | '1-15' | '16-30' | undefined =
       rawCycleCell === '1-15' || rawCycleCell === '16-30' || rawCycleCell === '1-30'
         ? rawCycleCell
-        : undefined;
+        : subscriberType === 'monthly'
+          ? '1-30'
+          : undefined;
 
     rawRows.push({
       id: `sub_${normalizedSubNum}`,
@@ -1360,6 +1374,7 @@ export function downloadFoundationalExcelTemplate(): void {
       'الحارة/الشارع': 'الحارة الشرقية',
       'ترتيب البيت': 1,
       'تاريخ آخر قراءة': '2026-11-30',
+      'نظام القراءة': 'مرتين بالشهر',
     },
     {
       'رقم المشترك': 45,
@@ -1371,6 +1386,7 @@ export function downloadFoundationalExcelTemplate(): void {
       'الحارة/الشارع': 'الحارة الشرقية',
       'ترتيب البيت': 2,
       'تاريخ آخر قراءة': '2026-11-30',
+      'نظام القراءة': 'مرة شهرياً',
     },
   ];
   const guideRows = [
@@ -1414,6 +1430,11 @@ export function downloadFoundationalExcelTemplate(): void {
       'الحالة': 'اختياري',
       'التوضيح': 'ترتيب ميداني في خط السير فقط ولا يغير رقم المشترك',
     },
+    {
+      'اسم العمود': 'نظام القراءة',
+      'الحالة': 'اختياري (الافتراضي: مرتين بالشهر)',
+      'التوضيح': 'اتركه فارغاً أو اكتب (مرتين بالشهر) للقراءة في 15 و 30، واكتب (مرة شهرياً) للمشترك الذي يفضل قراءة واحدة نهاية الشهر',
+    },
   ];
   const sheet = XLSX.utils.json_to_sheet(rows);
   sheet['!cols'] = [
@@ -1426,9 +1447,10 @@ export function downloadFoundationalExcelTemplate(): void {
     { wch: 22 },
     { wch: 14 },
     { wch: 18 },
+    { wch: 18 },
   ];
   const guideSheet = XLSX.utils.json_to_sheet(guideRows);
-  guideSheet['!cols'] = [{ wch: 18 }, { wch: 22 }, { wch: 70 }];
+  guideSheet['!cols'] = [{ wch: 18 }, { wch: 26 }, { wch: 76 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, sheet, 'التأسيس_الأساسي');
   XLSX.utils.book_append_sheet(wb, guideSheet, 'تعليمات_الأعمدة');
@@ -1450,6 +1472,10 @@ export function exportStationSubscribersExcelOnly(
     'رصيد دائن (ر.ي)': s.creditBalanceYer ?? 0,
     'الحارة/الشارع': s.zoneStreet,
     'ترتيب البيت': s.sequenceOrder,
+    'نظام القراءة':
+      s.subscriberType === 'monthly' || (!s.subscriberType && s.billingCycle === '1-30')
+        ? 'مرة شهرياً'
+        : 'مرتين بالشهر',
     'ملاحظة العداد': s.needsMeterNumberCompletion
       ? 'يحتاج إكمال رقم العداد'
       : s.needsMeterReview

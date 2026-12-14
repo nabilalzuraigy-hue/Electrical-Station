@@ -5836,6 +5836,51 @@ Return JSON with:
     },
   );
 
+  app.post(
+    '/api/stations/:stationId/subscribers/reading-type',
+    requireStaff,
+    (req, res) => {
+      const session = (req as Request & { session: SessionPayload }).session;
+      if (session.role !== 'manager' && session.role !== 'admin') {
+        res.status(403).json({
+          error: 'تعديل نظام قراءة المشتركين متاح لمدير المحطة فقط.',
+        });
+        return;
+      }
+      const station = store.stations[req.params.stationId];
+      if (!station) {
+        res.status(404).json({ error: 'المحطة غير موجودة.' });
+        return;
+      }
+      const bucket = getBucket(req.params.stationId);
+      const subscriberIds = Array.isArray(req.body?.subscriberIds)
+        ? (req.body.subscriberIds as unknown[]).map((id) => normalizeId(id)).filter(Boolean)
+        : [];
+      const rawType = String(req.body?.subscriberType ?? '').trim();
+      const subscriberType: 'monthly' | 'semi_monthly' =
+        rawType === 'monthly' ? 'monthly' : 'semi_monthly';
+      const billingCycle: '1-30' | '1-15' =
+        subscriberType === 'monthly' ? '1-30' : '1-15';
+      const nowIso = new Date().toISOString();
+      let updatedCount = 0;
+
+      for (const subId of subscriberIds) {
+        const existing = bucket.subscribers[subId];
+        if (!existing) continue;
+        bucket.subscribers[subId] = {
+          ...existing,
+          subscriberType,
+          billingCycle,
+          updatedAt: nowIso,
+        };
+        updatedCount++;
+      }
+
+      saveStore(store);
+      res.json({ ok: true, updatedCount, subscriberType, billingCycle });
+    },
+  );
+
   // ============================================================
   // Vite Middleware (Dev) or Static Assets (Production)
   // ============================================================

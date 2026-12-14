@@ -31,6 +31,7 @@ import {
   saveStationTariffSettingsToFirestore,
   syncStaffCachesToFirestore,
   syncStationSubscribersBatchToFirestore,
+  updateSubscriberReadingTypeInFirestore,
   type AdminStoreBackupPayload,
 } from './firestoreBackup';
 import {
@@ -3079,6 +3080,56 @@ export async function assignSubscribersCollectorAsManager(params: {
             stationId: params.stationId,
             subscriber: sub,
             collectorCode: normCol,
+            managerCode: params.managerCode,
+          }).catch(() => false),
+        ),
+      );
+    }
+  }
+
+  return updatedSubs;
+}
+
+export async function updateSubscribersReadingTypeAsManager(params: {
+  stationId: string;
+  subscribers: Subscriber[];
+  subscriberType: 'monthly' | 'semi_monthly';
+  managerCode?: string;
+  staffToken?: string | null;
+}): Promise<Subscriber[]> {
+  const nowIso = new Date().toISOString();
+  const billingCycle: '1-30' | '1-15' =
+    params.subscriberType === 'monthly' ? '1-30' : '1-15';
+  const updatedSubs = params.subscribers.map((sub) => ({
+    ...sub,
+    subscriberType: params.subscriberType,
+    billingCycle,
+    updatedAt: nowIso,
+  }));
+
+  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
+    await apiRequest(
+      `/api/stations/${encodeURIComponent(params.stationId)}/subscribers/reading-type`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          subscriberIds: params.subscribers.map((s) => s.id),
+          subscriberType: params.subscriberType,
+        }),
+      },
+      params.staffToken,
+    ).catch(() => {});
+  }
+
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    const CHUNK = 20;
+    for (let i = 0; i < updatedSubs.length; i += CHUNK) {
+      await Promise.all(
+        updatedSubs.slice(i, i + CHUNK).map((sub) =>
+          updateSubscriberReadingTypeInFirestore({
+            stationId: params.stationId,
+            subscriber: sub,
+            subscriberType: params.subscriberType,
             managerCode: params.managerCode,
           }).catch(() => false),
         ),

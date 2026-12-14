@@ -130,6 +130,7 @@ export interface GeneratorCycleEntry {
   startReading: number | null;
   endReading: number | null;
   generationKwh: number;
+  cycleMonth?: string; // e.g. '2026-12'
   updatedAt: string;
   updatedBy?: string;
 }
@@ -141,6 +142,7 @@ export interface StationGenerator {
   assignedZones: string[];
   assignedSubscriberIds?: string[];
   cycles: Record<GeneratorCycleKey, GeneratorCycleEntry>;
+  history?: Record<string, Record<GeneratorCycleKey, GeneratorCycleEntry>>;
   createdAt: string;
   updatedAt: string;
 }
@@ -166,6 +168,8 @@ export interface StationConfig {
   mainGeneratorKwh: number;
   mainGenPrevReading?: number;
   mainGenNewReading?: number;
+  mainGenCycleMonth?: string;
+  mainGenEnteredManually?: boolean;
   licenseCode: string;
   licenseStatus: 'active' | 'suspended';
   maxCollectors: number;

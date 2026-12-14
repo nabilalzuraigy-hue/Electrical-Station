@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   Banknote,
   BarChart3,
+  BellRing,
   BookOpen,
+  Calendar,
   Check,
   ChevronDown,
   Clock,
@@ -27,6 +29,7 @@ import {
   saveStationLocalState,
   saveStationTariffInCloud,
   updateCollectorInCloud,
+  updateSubscribersReadingTypeAsManager,
   type StationLocalState,
 } from '../lib/offlineDb';
 import {
@@ -59,10 +62,16 @@ import {
   reconcileSubscribersWithFullLedger,
 } from '../lib/reconcileStation';
 import {
+  collectAvailableBillingMonths,
   computeCycleGeneration,
   computeGeneratorLossSummaries,
   computeTotalMonthlyGenerationFromGenerators,
   evaluateManagerGenerationNotifications,
+  formatBillingMonthLabelAr,
+  getDefaultActiveBillingMonthKey,
+  getEffectiveSubscriberType,
+  getGeneratorCycleEntryForMonth,
+  getReadingBillingMonthKey,
   resolveReadingBillingCycle,
 } from '../lib/generationLoss';
 import { DieselProfitLossSection } from './DieselProfitLossSection';
@@ -220,7 +229,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   );
   const [collectionAllDates, setCollectionAllDates] = useState<boolean>(false);
   const [assigningCollectorId, setAssigningCollectorId] = useState<string | null>(null);
+  const [updatingReadingTypeId, setUpdatingReadingTypeId] = useState<string | null>(null);
   const [bulkCollectorTarget, setBulkCollectorTarget] = useState<string>('');
+  const [bulkReadingTypeTarget, setBulkReadingTypeTarget] = useState<'' | 'semi_monthly' | 'monthly'>('');
   const [assignNotice, setAssignNotice] = useState<string | null>(null);
 
   const [stationName, setStationName] = useState(state.station.stationName);
@@ -541,17 +552,58 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     [state.station.generators],
   );
 
-  const computedMainGenKwh = useMemo(
-    () => computeTotalMonthlyGenerationFromGenerators(configuredGenerators),
-    [configuredGenerators],
+  const availableBillingMonths = useMemo(
+    () =>
+      collectAvailableBillingMonths({
+        readings: state.readings,
+        subscribers: officialSubscribers,
+        generators: configuredGenerators,
+      }),
+    [state.readings, officialSubscribers, configuredGenerators],
   );
 
-  // One-time heal if legacy/seeded mainGeneratorKwh (e.g., 5000) exists without any manual generator entry
+  const defaultBillingMonthKey = useMemo(
+    () =>
+      getDefaultActiveBillingMonthKey({
+        readings: state.readings,
+        subscribers: officialSubscribers,
+        generators: configuredGenerators,
+      }),
+    [state.readings, officialSubscribers, configuredGenerators],
+  );
+
+  const [selectedBillingMonth, setSelectedBillingMonth] = useState<string>(
+    () => defaultBillingMonthKey,
+  );
+
+  useEffect(() => {
+    if (
+      availableBillingMonths.length > 0 &&
+      !availableBillingMonths.some((m) => m.key === selectedBillingMonth)
+    ) {
+      setSelectedBillingMonth(defaultBillingMonthKey);
+    }
+  }, [availableBillingMonths, selectedBillingMonth, defaultBillingMonthKey]);
+
+  const computedMainGenKwh = useMemo(
+    () =>
+      computeTotalMonthlyGenerationFromGenerators(
+        configuredGenerators,
+        selectedBillingMonth,
+      ),
+    [configuredGenerators, selectedBillingMonth],
+  );
+
+  // One-time heal ONLY if unentered seeded legacy 5000 exists without any generator or tariffUpdatedBy
   const healedLegacyGenStationRef = useRef<string>('');
   useEffect(() => {
     const sid = state.station.stationId;
     if (!sid || healedLegacyGenStationRef.current === sid) return;
-    if (configuredGenerators.length === 0 && (state.station.mainGeneratorKwh ?? 0) > 0) {
+    if (
+      configuredGenerators.length === 0 &&
+      state.station.mainGeneratorKwh === 5000 &&
+      !state.station.tariffUpdatedBy
+    ) {
       healedLegacyGenStationRef.current = sid;
       const nextStation = {
         ...state.station,
@@ -592,19 +644,31 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         generators: configuredGenerators,
         subscribers: officialSubscribers,
         readings: state.readings,
+        targetMonthKey: selectedBillingMonth,
       }),
-    [configuredGenerators, officialSubscribers, state.readings],
+    [configuredGenerators, officialSubscribers, state.readings, selectedBillingMonth],
   );
 
   const managerGenNotifications = useMemo(
-    () => evaluateManagerGenerationNotifications(configuredGenerators),
-    [configuredGenerators],
+    () =>
+      evaluateManagerGenerationNotifications({
+        generators: configuredGenerators,
+        subscribers: officialSubscribers,
+        readings: state.readings,
+        mainGeneratorKwh: state.station.mainGeneratorKwh,
+      }),
+    [configuredGenerators, officialSubscribers, state.readings, state.station.mainGeneratorKwh],
   );
 
   const metrics = useMemo(() => {
     const activeSubscribers = officialSubscribers.length;
+    const subById = new Map(officialSubscribers.map((s) => [s.id, s]));
     const validReadings = state.readings.filter(
-      (r) => r.approvalStatus !== 'rejected' && !r.subscriberId.startsWith('test_'),
+      (r) =>
+        r.approvalStatus !== 'rejected' &&
+        !r.subscriberId.startsWith('test_') &&
+        getReadingBillingMonthKey(r, subById.get(r.subscriberId) ?? null) ===
+          selectedBillingMonth,
     );
     const totalKwhSold = validReadings.reduce(
       (sum, r) => sum + r.consumptionKwh,
@@ -617,7 +681,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           ? 'zero_consumption'
           : 'normal';
 
-    const mainGen = computedMainGenKwh;
+    const mainGen =
+      computedMainGenKwh > 0
+        ? computedMainGenKwh
+        : configuredGenerators.length === 0
+          ? state.station.mainGeneratorKwh
+          : 0;
     const canComputeLoss = stationReadingState === 'normal' && mainGen > 0;
     const powerLossKwh = canComputeLoss ? Math.max(0, mainGen - totalKwhSold) : 0;
     const lossPercent: number | null = canComputeLoss
@@ -650,8 +719,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   }, [
     state.readings,
     state.receipts,
-    officialSubscribers.length,
+    state.station.mainGeneratorKwh,
+    officialSubscribers,
+    selectedBillingMonth,
     computedMainGenKwh,
+    configuredGenerators.length,
     managerAllTimeSummary.totalTodayYer,
     reconciledSubscribers,
   ]);
@@ -704,6 +776,48 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
+  const handleUpdateSubscribersReadingType = async (
+    targetSubs: Subscriber[],
+    subscriberType: 'monthly' | 'semi_monthly',
+  ) => {
+    if (targetSubs.length === 0) return;
+    const targetIds = new Set(targetSubs.map((s) => s.id));
+    setUpdatingReadingTypeId(targetSubs.length === 1 ? targetSubs[0].id : '__bulk_type__');
+    setAssignNotice(null);
+    try {
+      const updatedTargets = await updateSubscribersReadingTypeAsManager({
+        stationId: state.station.stationId,
+        subscribers: targetSubs,
+        subscriberType,
+        managerCode: managerCode || state.station.licenseCode,
+        staffToken,
+      });
+      const updatedById = new Map(updatedTargets.map((s) => [s.id, s]));
+      const nextSubscribers = state.subscribers.map(
+        (s) => updatedById.get(s.id) ?? s,
+      );
+      const nextState: StationLocalState = {
+        ...state,
+        subscribers: nextSubscribers,
+      };
+      onUpdateState(nextState);
+      await saveStationLocalState(nextState);
+      setAssignNotice(
+        subscriberType === 'monthly'
+          ? `تم ضبط ${updatedTargets.length} مشترك على نظام (قراءة مرة شهرياً 1-30).`
+          : `تم ضبط ${updatedTargets.length} مشترك على نظام (قراءتين شهرياً 15 و 30).`,
+      );
+    } catch (err) {
+      setAssignNotice(
+        err instanceof Error ? err.message : 'تعذر حفظ نظام القراءة.',
+      );
+    } finally {
+      setUpdatingReadingTypeId((prev) =>
+        prev && (prev === '__bulk_type__' || targetIds.has(prev)) ? null : prev,
+      );
+    }
+  };
+
   const zones = useMemo(() => {
     const set = new Set<string>();
     reconciledSubscribers.forEach((s) => set.add(s.zoneStreet || 'عام'));
@@ -711,148 +825,63 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   }, [reconciledSubscribers]);
 
   const zoneLossRows = useMemo(() => {
-    const rowMap = new Map<
-      string,
-      {
-        zoneName: string;
-        subscriberType: 'monthly' | 'semi_monthly';
-        billingCycle: '1-30' | '1-15' | '16-30';
-        subscribersCount: number;
-        soldKwh: number;
-      }
-    >();
+    type LossRowBillingCycle = '1-30' | '1-15' | '16-30';
+    interface ZoneAggregate {
+      zoneName: string;
+      semiCount: number;
+      monthlyCount: number;
+      soldC1: number;
+      soldC2: number;
+      soldMonthlyOnly: number;
+    }
 
-    const getRowKey = (zone: string, type: string, cycle: string) =>
-      `${zone}__${type}__${cycle}`;
+    const zoneAggMap = new Map<string, ZoneAggregate>();
+    const ensureZoneAgg = (zName: string): ZoneAggregate => {
+      let agg = zoneAggMap.get(zName);
+      if (!agg) {
+        agg = {
+          zoneName: zName,
+          semiCount: 0,
+          monthlyCount: 0,
+          soldC1: 0,
+          soldC2: 0,
+          soldMonthlyOnly: 0,
+        };
+        zoneAggMap.set(zName, agg);
+      }
+      return agg;
+    };
 
     const subById = new Map<string, Subscriber>();
-    const semiSubCountByZone = new Map<string, number>();
-
     reconciledSubscribers.forEach((sub) => {
       if (sub.id.startsWith('test_')) return;
       subById.set(sub.id, sub);
       const zoneName = sub.zoneStreet?.trim() || 'عام';
-      const subscriberType = sub.subscriberType || 'monthly';
-      const billingCycle =
-        subscriberType === 'monthly'
-          ? '1-30'
-          : sub.billingCycle === '16-30'
-            ? '16-30'
-            : '1-15';
-
-      if (subscriberType === 'semi_monthly') {
-        semiSubCountByZone.set(zoneName, (semiSubCountByZone.get(zoneName) ?? 0) + 1);
+      const agg = ensureZoneAgg(zoneName);
+      if (getEffectiveSubscriberType(sub) === 'monthly') {
+        agg.monthlyCount++;
       } else {
-        const key = getRowKey(zoneName, 'monthly', '1-30');
-        let item = rowMap.get(key);
-        if (!item) {
-          item = {
-            zoneName,
-            subscriberType: 'monthly',
-            billingCycle: '1-30',
-            subscribersCount: 0,
-            soldKwh: 0,
-          };
-          rowMap.set(key, item);
-        }
-        item.subscribersCount++;
-      }
-
-      if (subscriberType === 'semi_monthly') {
-        // Ensure semi-monthly zone has dedicated rows for both Cycle 1 (1-15) and Cycle 2 (16-30)
-        for (const c of ['1-15', '16-30'] as const) {
-          const key = getRowKey(zoneName, 'semi_monthly', c);
-          if (!rowMap.has(key)) {
-            rowMap.set(key, {
-              zoneName,
-              subscriberType: 'semi_monthly',
-              billingCycle: c,
-              subscribersCount: 0,
-              soldKwh: 0,
-            });
-          }
-        }
-        const targetCycle = billingCycle === '16-30' ? '16-30' : '1-15';
-        const item = rowMap.get(getRowKey(zoneName, 'semi_monthly', targetCycle));
-        if (item) {
-          // For display count, show total semi-monthly subscribers in that zone on both cycles if needed
-          item.subscribersCount = semiSubCountByZone.get(zoneName) ?? item.subscribersCount;
-        }
-      }
-    });
-
-    // Keep semi-monthly subscriber count consistent across 1-15 & 16-30 rows of same zone
-    semiSubCountByZone.forEach((count, zoneName) => {
-      for (const c of ['1-15', '16-30'] as const) {
-        const item = rowMap.get(getRowKey(zoneName, 'semi_monthly', c));
-        if (item) item.subscribersCount = count;
+        agg.semiCount++;
       }
     });
 
     state.readings.forEach((rd) => {
       if (rd.approvalStatus === 'rejected') return;
       if (rd.subscriberId.startsWith('test_')) return;
-      const sub = subById.get(rd.subscriberId);
-      if (!sub) return;
-      const zoneName = sub.zoneStreet?.trim() || 'عام';
-      const subscriberType = sub.subscriberType || 'monthly';
+      const sub = subById.get(rd.subscriberId) ?? null;
+      if (getReadingBillingMonthKey(rd, sub) !== selectedBillingMonth) return;
+      const zoneName = sub?.zoneStreet?.trim() || 'عام';
+      const agg = ensureZoneAgg(zoneName);
       const resolvedCycle = resolveReadingBillingCycle(rd, sub);
-      const effectiveCycle: '1-30' | '1-15' | '16-30' =
-        subscriberType === 'monthly'
-          ? '1-30'
-          : resolvedCycle === '16-30'
-            ? '16-30'
-            : '1-15';
-      const key = getRowKey(zoneName, subscriberType, effectiveCycle);
-      let item = rowMap.get(key);
-      if (!item) {
-        item = {
-          zoneName,
-          subscriberType,
-          billingCycle: effectiveCycle,
-          subscribersCount:
-            subscriberType === 'semi_monthly'
-              ? semiSubCountByZone.get(zoneName) ?? 1
-              : 1,
-          soldKwh: 0,
-        };
-        rowMap.set(key, item);
-      }
-      item.soldKwh += rd.consumptionKwh;
-    });
-
-    const activeZones = Array.from(zones);
-    activeZones.forEach((z) => {
-      const cycles: Array<{
-        type: 'monthly' | 'semi_monthly';
-        cycle: '1-30' | '1-15' | '16-30';
-      }> = [
-        { type: 'semi_monthly', cycle: '1-15' },
-        { type: 'semi_monthly', cycle: '16-30' },
-        { type: 'monthly', cycle: '1-30' },
-      ];
-      cycles.forEach(({ type, cycle }) => {
-        const key = getRowKey(z, type, cycle);
-        if (!rowMap.has(key)) {
-          const customVal =
-            state.station.zoneCycleGeneratorKwh?.[z]?.[cycle] ??
-            zoneCycleShareDrafts[`${z}_${cycle}`];
-          if (customVal !== undefined && Number(customVal) > 0) {
-            rowMap.set(key, {
-              zoneName: z,
-              subscriberType: type,
-              billingCycle: cycle,
-              subscribersCount: 0,
-              soldKwh: 0,
-            });
-          }
-        }
-      });
+      const kwh = Number(rd.consumptionKwh) || 0;
+      if (resolvedCycle === '1-15') agg.soldC1 += kwh;
+      else if (resolvedCycle === '16-30') agg.soldC2 += kwh;
+      else agg.soldMonthlyOnly += kwh;
     });
 
     const cycleShares = state.station.zoneCycleGeneratorKwh ?? {};
 
-    // Auto-match single-zone dedicated generator cycle generation when manual share isn't set
+    // Auto-match single-zone dedicated generator cycle generation for selectedBillingMonth
     const dedicatedZoneGenMap = new Map<
       string,
       { c1: number | null; c2: number | null; cMonthly: number | null }
@@ -867,8 +896,12 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             ? [zones[0]]
             : [];
       if (targetZones.length === 1) {
-        const gC1 = computeCycleGeneration(g.cycles['1-15']);
-        const gC2 = computeCycleGeneration(g.cycles['16-30']);
+        const gC1 = computeCycleGeneration(
+          getGeneratorCycleEntryForMonth(g, '1-15', selectedBillingMonth),
+        );
+        const gC2 = computeCycleGeneration(
+          getGeneratorCycleEntryForMonth(g, '16-30', selectedBillingMonth),
+        );
         dedicatedZoneGenMap.set(targetZones[0], {
           c1: gC1.recorded ? gC1.generationKwh : null,
           c2: gC2.recorded ? gC2.generationKwh : null,
@@ -880,44 +913,73 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       }
     }
 
-    const rows = Array.from(rowMap.values()).map((item) => {
-      const { zoneName, subscriberType, billingCycle, subscribersCount, soldKwh } =
-        item;
-      const soldRounded = Math.round(soldKwh * 100) / 100;
-
-      const draftKey = `${zoneName}_${billingCycle}`;
+    const resolveShareForZoneCycle = (
+      zoneName: string,
+      cycle: LossRowBillingCycle,
+      allowDedicatedFallback: boolean,
+    ): number => {
+      const draftKey = `${zoneName}_${cycle}`;
       const draftStr = zoneCycleShareDrafts[draftKey];
       const hasDraft = draftStr !== undefined && draftStr.trim() !== '';
-      const storedShare = cycleShares[zoneName]?.[billingCycle];
-      const dedicated = dedicatedZoneGenMap.get(zoneName);
+      const storedShare = cycleShares[zoneName]?.[cycle];
+      const dedicated = allowDedicatedFallback ? dedicatedZoneGenMap.get(zoneName) : undefined;
       const autoDedicatedShare = dedicated
-        ? billingCycle === '1-15'
+        ? cycle === '1-15'
           ? dedicated.c1
-          : billingCycle === '16-30'
+          : cycle === '16-30'
             ? dedicated.c2
             : dedicated.cMonthly
         : null;
-
       const rawCustom = hasDraft
         ? Number(draftStr)
         : typeof storedShare === 'number' && storedShare > 0
           ? storedShare
           : autoDedicatedShare;
+      return typeof rawCustom === 'number' && Number.isFinite(rawCustom) && rawCustom > 0
+        ? Math.round(rawCustom * 100) / 100
+        : 0;
+    };
 
-      const generatorShareKwh =
-        typeof rawCustom === 'number' && Number.isFinite(rawCustom) && rawCustom > 0
-          ? Math.round(rawCustom * 100) / 100
-          : 0;
+    interface ZoneLossRow {
+      rowKey: string;
+      zoneName: string;
+      subscriberTypeLabel: string;
+      subscriberType: 'monthly' | 'semi_monthly' | 'combined';
+      billingCycle: LossRowBillingCycle;
+      subscribersCount: number;
+      soldKwh: number;
+      generatorShareKwh: number;
+      hasGeneration: boolean;
+      lossKwh: number | null;
+      lossPercent: number | null;
+      severity: 'waiting' | 'ok' | 'warn' | 'critical';
+      isProvisional: boolean;
+      editableShare: boolean;
+    }
 
-      const hasGeneration = generatorShareKwh > 0;
+    const rows: ZoneLossRow[] = [];
+
+    const buildRow = (p: {
+      rowKey: string;
+      zoneName: string;
+      subscriberTypeLabel: string;
+      subscriberType: 'monthly' | 'semi_monthly' | 'combined';
+      billingCycle: LossRowBillingCycle;
+      subscribersCount: number;
+      soldKwh: number;
+      generatorShareKwh: number;
+      isProvisional?: boolean;
+      editableShare?: boolean;
+    }): ZoneLossRow => {
+      const soldRounded = Math.round(p.soldKwh * 100) / 100;
+      const hasGeneration = p.generatorShareKwh > 0;
       const lossKwh = hasGeneration
-        ? Math.max(0, Math.round((generatorShareKwh - soldRounded) * 100) / 100)
+        ? Math.max(0, Math.round((p.generatorShareKwh - soldRounded) * 100) / 100)
         : null;
       const lossPercent: number | null =
         hasGeneration && lossKwh !== null
-          ? Math.round((lossKwh / generatorShareKwh) * 1000) / 10
+          ? Math.round((lossKwh / p.generatorShareKwh) * 1000) / 10
           : null;
-
       const severity: 'waiting' | 'ok' | 'warn' | 'critical' =
         lossPercent === null
           ? 'waiting'
@@ -928,24 +990,122 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               : 'ok';
 
       return {
-        rowKey: getRowKey(zoneName, subscriberType, billingCycle),
-        zoneName,
-        subscriberTypeLabel: subscriberType === 'monthly' ? 'شهري' : 'نصف شهري',
-        subscriberType,
-        billingCycle,
-        subscribersCount,
+        rowKey: p.rowKey,
+        zoneName: p.zoneName,
+        subscriberTypeLabel: p.subscriberTypeLabel,
+        subscriberType: p.subscriberType,
+        billingCycle: p.billingCycle,
+        subscribersCount: p.subscribersCount,
         soldKwh: soldRounded,
-        generatorShareKwh,
+        generatorShareKwh: p.generatorShareKwh,
         hasGeneration,
         lossKwh,
         lossPercent,
         severity,
+        isProvisional: Boolean(p.isProvisional),
+        editableShare: p.editableShare !== false,
       };
-    });
+    };
+
+    for (const agg of zoneAggMap.values()) {
+      const { zoneName, semiCount, monthlyCount, soldC1, soldC2, soldMonthlyOnly } = agg;
+      const hasSemi = semiCount > 0 || soldC1 > 0 || soldC2 > 0;
+      const hasMonthly = monthlyCount > 0 || soldMonthlyOnly > 0;
+      const isMixedZone = hasSemi && hasMonthly;
+
+      const shareC1 = resolveShareForZoneCycle(zoneName, '1-15', true);
+      const shareC2 = resolveShareForZoneCycle(zoneName, '16-30', true);
+
+      if (hasSemi) {
+        rows.push(
+          buildRow({
+            rowKey: `${zoneName}__semi__1-15`,
+            zoneName,
+            subscriberTypeLabel: 'نصف شهري (15)',
+            subscriberType: 'semi_monthly',
+            billingCycle: '1-15',
+            subscribersCount: semiCount,
+            soldKwh: soldC1,
+            generatorShareKwh: shareC1,
+            isProvisional: isMixedZone,
+          }),
+        );
+        rows.push(
+          buildRow({
+            rowKey: `${zoneName}__semi__16-30`,
+            zoneName,
+            subscriberTypeLabel: 'نصف شهري (30)',
+            subscriberType: 'semi_monthly',
+            billingCycle: '16-30',
+            subscribersCount: semiCount,
+            soldKwh: soldC2,
+            generatorShareKwh: shareC2,
+            isProvisional: isMixedZone,
+          }),
+        );
+      }
+
+      if (hasMonthly && !isMixedZone) {
+        // Purely monthly zone: monthly subscribers represent 100% of this zone's generation
+        const shareMonthly = resolveShareForZoneCycle(zoneName, '1-30', true);
+        rows.push(
+          buildRow({
+            rowKey: `${zoneName}__monthly__1-30`,
+            zoneName,
+            subscriberTypeLabel: 'شهري فقط',
+            subscriberType: 'monthly',
+            billingCycle: '1-30',
+            subscribersCount: monthlyCount,
+            soldKwh: soldMonthlyOnly,
+            generatorShareKwh: shareMonthly,
+          }),
+        );
+      } else if (hasSemi) {
+        // Mixed or semi-monthly zone: ALWAYS include combined monthly row (1-15 + 16-30 + monthly 1-30)
+        // against total monthly generation (shareC1 + shareC2 or explicit 1-30 share) so monthly subscribers are never mis-compared!
+        const explicitMonthlyShare = resolveShareForZoneCycle(zoneName, '1-30', !isMixedZone);
+        const combinedShare =
+          explicitMonthlyShare > 0
+            ? explicitMonthlyShare
+            : shareC1 > 0 && shareC2 > 0
+              ? Math.round((shareC1 + shareC2) * 100) / 100
+              : 0;
+        if (hasMonthly) {
+          rows.push(
+            buildRow({
+              rowKey: `${zoneName}__monthly_only_info__1-30`,
+              zoneName,
+              subscriberTypeLabel: 'شهري (مرة بالشهر)',
+              subscriberType: 'monthly',
+              billingCycle: '1-30',
+              subscribersCount: monthlyCount,
+              soldKwh: soldMonthlyOnly,
+              generatorShareKwh: 0,
+              editableShare: false,
+            }),
+          );
+        }
+        rows.push(
+          buildRow({
+            rowKey: `${zoneName}__combined__1-30`,
+            zoneName,
+            subscriberTypeLabel: isMixedZone
+              ? 'إجمالي الحارة الشهري (الكل)'
+              : 'إجمالي الحارة الشهري',
+            subscriberType: 'combined',
+            billingCycle: '1-30',
+            subscribersCount: semiCount + monthlyCount,
+            soldKwh: soldC1 + soldC2 + soldMonthlyOnly,
+            generatorShareKwh: combinedShare,
+            editableShare: !isMixedZone,
+          }),
+        );
+      }
+    }
 
     return rows.sort((a, b) => {
-      const aCrit = a.severity === 'critical' ? 1 : 0;
-      const bCrit = b.severity === 'critical' ? 1 : 0;
+      const aCrit = a.severity === 'critical' && !a.isProvisional ? 1 : 0;
+      const bCrit = b.severity === 'critical' && !b.isProvisional ? 1 : 0;
       if (aCrit !== bCrit) return bCrit - aCrit;
       return (b.lossPercent ?? -1) - (a.lossPercent ?? -1);
     });
@@ -956,6 +1116,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     zoneCycleShareDrafts,
     zones,
     configuredGenerators,
+    selectedBillingMonth,
   ]);
 
   const filteredZoneLossRows = useMemo(() => {
@@ -970,6 +1131,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     () =>
       zoneLossRows.filter(
         (r) =>
+          !r.isProvisional &&
           r.hasGeneration &&
           r.lossPercent !== null &&
           r.lossPercent > 20,
@@ -1087,6 +1249,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
     for (const row of zoneLossRows) {
       if (
+        !row.isProvisional &&
         row.hasGeneration &&
         row.lossKwh !== null &&
         row.lossPercent !== null &&
@@ -1595,7 +1758,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               {/* 2. المباع مقابل المولد */}
               <div className="rounded-2xl bg-white/10 border border-white/15 p-3.5 sm:p-4 flex flex-col justify-between gap-1.5 min-w-0">
                 <span className="text-[11px] sm:text-xs font-semibold text-emerald-100/90 leading-snug break-words">
-                  المباع مقابل المولد
+                  المباع ({formatBillingMonthLabelAr(selectedBillingMonth)})
                 </span>
                 <div className="min-w-0">
                   <div className="text-lg sm:text-2xl font-extrabold text-white font-mono-nums break-words">
@@ -1603,7 +1766,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   </div>
                   <div className="text-[11px] text-emerald-100/85 font-mono-nums leading-snug mt-0.5 break-words">
                     {metrics.mainGen > 0
-                      ? `المولد: ${formatKwh(metrics.mainGen)}`
+                      ? `المولد: ${formatKwh(metrics.mainGen)}${
+                          metrics.lossPercent !== null
+                            ? ` · الفاقد ${metrics.lossPercent.toFixed(1)}%`
+                            : ''
+                        }`
                       : 'لم يسجل توليد بعد'}
                   </div>
                 </div>
@@ -1636,6 +1803,49 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               </div>
             </div>
           </section>
+
+          {/* Manager-Only Generator Meter Reminder Banner on Home */}
+          {managerGenNotifications.length > 0 && (
+            <section className="space-y-2">
+              {managerGenNotifications.slice(0, 2).map((al) => (
+                <div
+                  key={al.id}
+                  className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    al.level === 'critical'
+                      ? 'bg-rose-50 border-rose-300 text-rose-950'
+                      : al.level === 'warning'
+                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                        : 'bg-sky-50 border-sky-300 text-sky-950'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {al.level === 'critical' ? (
+                      <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <BellRing className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                    )}
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs sm:text-sm font-extrabold">{al.title}</div>
+                      <div className="text-[11px] leading-relaxed opacity-90">
+                        {al.message}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedBillingMonth(al.targetMonthKey);
+                      setActiveScreen('loss_gen_tariff');
+                      setLossGenTariffTab('generation');
+                    }}
+                    className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold bg-teal-700 hover:bg-teal-800 text-white rounded-xl whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    إدخال قراءة المولد
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
 
           {/* Foundational Excel Upload / Replace / Delete directly on Home (No restrictions) */}
           <ManagerFoundationalExcelCard
@@ -1959,6 +2169,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               managerName={managerName}
               managerCode={managerCode}
               zones={zones}
+              selectedMonthKey={selectedBillingMonth}
+              availableMonths={availableBillingMonths}
+              onChangeMonthKey={setSelectedBillingMonth}
               onUpdateState={onUpdateState}
             />
           )}
@@ -1988,15 +2201,37 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                         </div>
                         <div className="grid grid-cols-3 gap-2 text-[11px]">
                           {[
-                            { label: 'دورة 1-15', data: gs.cycle1 },
-                            { label: 'دورة 16-30', data: gs.cycle2 },
-                            { label: 'الشهرية 1-30', data: gs.monthly },
+                            {
+                              label: 'دورة 1-15',
+                              data: gs.cycle1,
+                              badge: gs.cycle1.isProvisional ? 'تقديري' : null,
+                            },
+                            {
+                              label: 'دورة 16-30',
+                              data: gs.cycle2,
+                              badge: gs.cycle2.isProvisional ? 'تقديري' : null,
+                            },
+                            {
+                              label: 'الشهرية 1-30',
+                              data: gs.monthly,
+                              badge:
+                                gs.monthly.hasGeneration && !gs.monthly.isComplete
+                                  ? 'نصف شهر'
+                                  : null,
+                            },
                           ].map((c) => (
                             <div
                               key={c.label}
                               className="rounded-lg bg-white border border-slate-200 p-2 space-y-0.5"
                             >
-                              <div className="font-bold text-slate-700">{c.label}</div>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="font-bold text-slate-700">{c.label}</span>
+                                {c.badge && c.data.hasGeneration && (
+                                  <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-amber-100 text-amber-800">
+                                    {c.badge}
+                                  </span>
+                                )}
+                              </div>
                               {!c.data.hasGeneration ? (
                                 <div className="text-[10px] font-bold text-amber-800">
                                   لم يسجل توليد بعد
@@ -2035,6 +2270,22 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                    <div className="inline-flex items-center gap-1.5 bg-slate-50 border border-slate-300 rounded-lg px-2.5 min-h-[42px]">
+                      <Calendar className="w-4 h-4 text-teal-700 shrink-0" />
+                      <select
+                        aria-label="الشهر المحاسبي للفاقد"
+                        value={selectedBillingMonth}
+                        onChange={(e) => setSelectedBillingMonth(e.target.value)}
+                        className="bg-transparent text-xs sm:text-sm font-bold text-slate-900 focus:outline-none cursor-pointer"
+                      >
+                        {availableBillingMonths.map((m) => (
+                          <option key={m.key} value={m.key}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
                     <select
                       value={lossZoneFilter}
                       onChange={(e) => setLossZoneFilter(e.target.value)}
@@ -2054,9 +2305,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       className="w-full sm:w-auto min-h-[42px] px-3 py-1.5 text-xs sm:text-sm font-bold border border-slate-300 rounded-lg bg-white"
                     >
                       <option value="all">كل الدورات (1-30 / 1-15 / 16-30)</option>
-                      <option value="1-30">دورة 1-30 (شهري)</option>
-                      <option value="1-15">دورة 1-15 (نصف شهري)</option>
-                      <option value="16-30">دورة 16-30 (نصف شهري)</option>
+                      <option value="1-30">دورة 1-30 (شهري / إجمالي الحارة)</option>
+                      <option value="1-15">دورة 1-15 (منتصف الشهر)</option>
+                      <option value="16-30">دورة 16-30 (نهاية الشهر)</option>
                     </select>
 
                     <button
@@ -2094,26 +2345,34 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     <tbody className="divide-y divide-slate-100">
                       {filteredZoneLossRows.map((row) => {
                         const rowHighlight =
-                          row.severity === 'critical'
+                          row.severity === 'critical' && !row.isProvisional
                             ? 'bg-rose-50/70'
                             : row.severity === 'warn'
                               ? 'bg-amber-50/50'
-                              : 'hover:bg-slate-50/70';
+                              : row.subscriberType === 'combined'
+                                ? 'bg-teal-50/40'
+                                : 'hover:bg-slate-50/70';
                         const badgeClass =
                           row.severity === 'waiting'
                             ? 'bg-amber-50 text-amber-900 border-amber-300'
-                            : row.severity === 'critical'
-                              ? 'bg-rose-100 text-rose-900 border-rose-300'
-                              : row.severity === 'warn'
-                                ? 'bg-amber-100 text-amber-900 border-amber-300'
-                                : 'bg-emerald-100 text-emerald-900 border-emerald-300';
-                        const statusLabel = !row.hasGeneration
-                          ? 'لم يسجل توليد بعد'
-                          : row.severity === 'critical'
-                            ? 'فاقد مرتفع (> 20%)'
-                            : row.severity === 'warn'
-                              ? 'فاقد طبيعي (10% - 15%)'
-                              : 'سليم';
+                            : row.isProvisional
+                              ? 'bg-sky-50 text-sky-900 border-sky-300'
+                              : row.severity === 'critical'
+                                ? 'bg-rose-100 text-rose-900 border-rose-300'
+                                : row.severity === 'warn'
+                                  ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                  : 'bg-emerald-100 text-emerald-900 border-emerald-300';
+                        const statusLabel = !row.editableShare
+                          ? 'مدمج في إجمالي الحارة'
+                          : !row.hasGeneration
+                            ? 'لم يسجل توليد بعد'
+                            : row.isProvisional
+                              ? 'تقديري (توجد قراءات شهرية)'
+                              : row.severity === 'critical'
+                                ? 'فاقد مرتفع (> 20%)'
+                                : row.severity === 'warn'
+                                  ? 'فاقد طبيعي (10% - 15%)'
+                                  : 'سليم';
 
                         const draftKey = `${row.zoneName}_${row.billingCycle}`;
 
@@ -2135,30 +2394,36 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                               {formatKwh(row.soldKwh)}
                             </td>
                             <td className="py-3 px-3">
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  step="any"
-                                  value={
-                                    zoneCycleShareDrafts[draftKey] ??
-                                    (row.generatorShareKwh > 0
-                                      ? String(row.generatorShareKwh)
-                                      : '')
-                                  }
-                                  onChange={(e) =>
-                                    setZoneCycleShareDrafts((prev) => ({
-                                      ...prev,
-                                      [draftKey]: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="—"
-                                  className="w-24 min-h-[36px] px-2 py-1 text-xs sm:text-sm font-bold font-mono-nums border border-slate-300 rounded-lg bg-white"
-                                />
-                                <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                                  ك.و
+                              {row.editableShare ? (
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="any"
+                                    value={
+                                      zoneCycleShareDrafts[draftKey] ??
+                                      (row.generatorShareKwh > 0
+                                        ? String(row.generatorShareKwh)
+                                        : '')
+                                    }
+                                    onChange={(e) =>
+                                      setZoneCycleShareDrafts((prev) => ({
+                                        ...prev,
+                                        [draftKey]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="—"
+                                    className="w-24 min-h-[36px] px-2 py-1 text-xs sm:text-sm font-bold font-mono-nums border border-slate-300 rounded-lg bg-white"
+                                  />
+                                  <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                                    ك.و
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-xs text-slate-500 font-mono-nums">
+                                  {row.generatorShareKwh > 0 ? formatKwh(row.generatorShareKwh) : 'مشترك بالحارة'}
                                 </span>
-                              </div>
+                              )}
                             </td>
                             <td className="py-3 px-3 font-mono-nums font-bold text-slate-900">
                               {row.hasGeneration && row.lossKwh !== null
@@ -2169,9 +2434,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                               className={`py-3 px-3 font-mono-nums font-extrabold ${
                                 !row.hasGeneration
                                   ? 'text-slate-400'
-                                  : row.severity === 'critical'
+                                  : row.severity === 'critical' && !row.isProvisional
                                     ? 'text-rose-800'
-                                    : row.severity === 'warn'
+                                    : row.severity === 'warn' || row.isProvisional
                                       ? 'text-amber-800'
                                       : 'text-emerald-800'
                               }`}
@@ -2328,25 +2593,38 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     </div>
                   </div>
                   <div>
-                    <div className="flex items-center justify-between gap-2 mb-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                       <label className="block text-xs font-medium text-slate-700">
-                        إجمالي توليد المولد الرئيسي لهذا الشهر (ك.و.س)
+                        إجمالي توليد المولد الرئيسي لشهر {formatBillingMonthLabelAr(selectedBillingMonth)} (ك.و.س)
                       </label>
-                      <span className="text-[11px] font-bold text-teal-800">
-                        محسوب تلقائياً من تبويب التوليد
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setLossGenTariffTab('generation')}
+                        className="text-xs font-bold text-teal-800 hover:text-teal-950 underline cursor-pointer"
+                      >
+                        إدخال / تعديل قراءة عداد المولد يدوياً
+                      </button>
                     </div>
-                    <input
-                      type="text"
-                      readOnly
-                      dir="ltr"
-                      value={
-                        computedMainGenKwh > 0
-                          ? String(computedMainGenKwh)
-                          : 'لم يسجل توليد بعد'
-                      }
-                      className="w-full min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-200 rounded-lg bg-slate-100 text-slate-800 cursor-not-allowed"
-                    />
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        dir="ltr"
+                        value={
+                          computedMainGenKwh > 0
+                            ? String(computedMainGenKwh)
+                            : 'لم يسجل توليد بعد'
+                        }
+                        className="flex-1 min-h-[44px] px-3 py-2 text-base font-bold font-mono-nums border border-slate-200 rounded-lg bg-slate-100 text-slate-800 cursor-not-allowed"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setLossGenTariffTab('generation')}
+                        className="min-h-[44px] px-4 py-2 text-xs font-bold bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        فتح عداد المولد الرئيسي
+                      </button>
+                    </div>
                   </div>
                   {tariffError && (
                     <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
@@ -2469,45 +2747,88 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   </div>
                 </div>
 
-                {orderedCollectors.length > 0 && (
+                <div className="space-y-2">
+                  {orderedCollectors.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-bold text-slate-700">
+                          توزيع جماعي للظاهرين ({filteredSubscribers.length}):
+                        </span>
+                        <select
+                          value={bulkCollectorTarget}
+                          onChange={(e) => setBulkCollectorTarget(e.target.value)}
+                          className="min-h-[38px] px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
+                        >
+                          <option value="">اختر المحصّل من الـ 5 محصلين...</option>
+                          {orderedCollectors.map((c, idx) => {
+                            const codeVal = normalizeCollectorIdentityCode(c.code || c.id);
+                            return (
+                              <option key={c.id} value={codeVal}>
+                                {idx + 1}. {c.name} ({codeVal})
+                              </option>
+                            );
+                          })}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={
+                            !bulkCollectorTarget ||
+                            filteredSubscribers.length === 0 ||
+                            assigningCollectorId === '__bulk__'
+                          }
+                          onClick={() =>
+                            void handleAssignSubscribersCollector(
+                              filteredSubscribers,
+                              bulkCollectorTarget,
+                            )
+                          }
+                          className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white rounded-lg cursor-pointer"
+                        >
+                          {assigningCollectorId === '__bulk__'
+                            ? 'جاري التعيين...'
+                            : `تعيين (${filteredSubscribers.length}) للمحصّل`}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-bold text-slate-700">
-                        توزيع جماعي للظاهرين ({filteredSubscribers.length}):
+                        نظام القراءة للظاهرين ({filteredSubscribers.length}):
                       </span>
                       <select
-                        value={bulkCollectorTarget}
-                        onChange={(e) => setBulkCollectorTarget(e.target.value)}
+                        value={bulkReadingTypeTarget}
+                        onChange={(e) =>
+                          setBulkReadingTypeTarget(
+                            e.target.value as '' | 'semi_monthly' | 'monthly',
+                          )
+                        }
                         className="min-h-[38px] px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white"
                       >
-                        <option value="">اختر المحصّل من الـ 5 محصلين...</option>
-                        {orderedCollectors.map((c, idx) => {
-                          const codeVal = normalizeCollectorIdentityCode(c.code || c.id);
-                          return (
-                            <option key={c.id} value={codeVal}>
-                              {idx + 1}. {c.name} ({codeVal})
-                            </option>
-                          );
-                        })}
+                        <option value="">اختر نظام القراءة...</option>
+                        <option value="semi_monthly">مرتين بالشهر (15 و 30)</option>
+                        <option value="monthly">مرة شهرياً (30 فقط)</option>
                       </select>
                       <button
                         type="button"
                         disabled={
-                          !bulkCollectorTarget ||
+                          !bulkReadingTypeTarget ||
                           filteredSubscribers.length === 0 ||
-                          assigningCollectorId === '__bulk__'
+                          updatingReadingTypeId === '__bulk_type__'
                         }
                         onClick={() =>
-                          void handleAssignSubscribersCollector(
+                          bulkReadingTypeTarget &&
+                          void handleUpdateSubscribersReadingType(
                             filteredSubscribers,
-                            bulkCollectorTarget,
+                            bulkReadingTypeTarget,
                           )
                         }
-                        className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white rounded-lg cursor-pointer"
+                        className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold bg-slate-800 hover:bg-slate-900 disabled:bg-slate-300 text-white rounded-lg cursor-pointer"
                       >
-                        {assigningCollectorId === '__bulk__'
-                          ? 'جاري التعيين...'
-                          : `تعيين (${filteredSubscribers.length}) للمحصّل`}
+                        {updatingReadingTypeId === '__bulk_type__'
+                          ? 'جاري الحفظ...'
+                          : 'تطبيق نظام القراءة'}
                       </button>
                     </div>
                     {assignNotice && (
@@ -2516,7 +2837,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       </span>
                     )}
                   </div>
-                )}
+                </div>
               </div>
 
               <div className="overflow-x-auto max-h-[60vh] overflow-y-auto">
@@ -2528,6 +2849,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       <th className="py-3 px-4 font-medium">اسم المشترك</th>
                       <th className="py-3 px-4 font-medium">الحارة / الشارع</th>
                       <th className="py-3 px-4 font-medium">المحصّل المسؤول</th>
+                      <th className="py-3 px-4 font-medium">نظام القراءة</th>
                       <th className="py-3 px-4 font-medium">القراءة السابقة</th>
                       <th className="py-3 px-4 font-medium">القراءة الحالية</th>
                       <th className="py-3 px-4 font-medium">المتأخرات</th>
@@ -2614,6 +2936,23 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                                   </option>
                                 );
                               })}
+                            </select>
+                          </td>
+                          <td className="py-3 px-4">
+                            <select
+                              aria-label={`نظام قراءة المشترك ${sub.subscriberName}`}
+                              value={getEffectiveSubscriberType(sub)}
+                              disabled={updatingReadingTypeId === sub.id}
+                              onChange={(e) =>
+                                void handleUpdateSubscribersReadingType(
+                                  [sub],
+                                  e.target.value as 'monthly' | 'semi_monthly',
+                                )
+                              }
+                              className="min-h-[36px] px-2 py-1 text-xs font-bold border border-slate-300 rounded-lg bg-white max-w-[140px]"
+                            >
+                              <option value="semi_monthly">مرتين بالشهر (15 و 30)</option>
+                              <option value="monthly">مرة شهرياً (30)</option>
                             </select>
                           </td>
                           <td className="py-3 px-4 font-mono-nums text-slate-700">

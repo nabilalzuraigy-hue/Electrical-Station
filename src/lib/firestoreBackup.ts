@@ -2809,6 +2809,49 @@ export async function assignSubscriberCollectorInFirestore(params: {
   }
 }
 
+export async function updateSubscriberReadingTypeInFirestore(params: {
+  stationId: string;
+  subscriber: Subscriber;
+  subscriberType: 'monthly' | 'semi_monthly';
+  managerCode?: string;
+}): Promise<boolean> {
+  const safeStationId = sanitizeVaultDocId(params.stationId);
+  const subId = sanitizeVaultDocId(params.subscriber.id);
+  const mgrCode = params.managerCode ? normalizeCodeForHash(params.managerCode) : '';
+  const billingCycle: '1-30' | '1-15' =
+    params.subscriberType === 'monthly' ? '1-30' : '1-15';
+  const subRef = doc(db, 'stations', safeStationId, 'subscribers', subId);
+  try {
+    const snap = await withServerTimeout(
+      getDocFromServer(subRef),
+      () => getDocFromCache(subRef),
+      3500,
+    ).catch(() => null);
+    const existingData =
+      snap && snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+    if (existingData && String(existingData.subscriberName ?? '').trim().length >= 2) {
+      await updateDoc(subRef, {
+        subscriberType: params.subscriberType,
+        billingCycle,
+        ...(mgrCode ? { managerCode: mgrCode } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    }
+    return await saveStationSubscriberToFirestore({
+      stationId: safeStationId,
+      subscriber: {
+        ...params.subscriber,
+        subscriberType: params.subscriberType,
+        billingCycle,
+      },
+      managerCode: params.managerCode,
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteStationSubscriberFromFirestore(params: {
   stationId: string;
   subscriberId: string;
