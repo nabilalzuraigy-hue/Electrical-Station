@@ -460,3 +460,12 @@ export async function markMeterMatchReviewed(params: {
     ).catch(() => {});
   }
 }
+
+export async function clearStationMatchCaches(stationId: string): Promise<void> {
+  if (!stationId) return;
+  const sid = safeId(stationId);
+  await Promise.all([
+    idbSet(`${PENDING_MATCH_KEY_PREFIX}${sid}`, []).catch(() => {}),
+    idbSet(`${METER_MATCHES_CACHE_PREFIX}${sid}`, []).catch(() => {}),
+  ]);
+}

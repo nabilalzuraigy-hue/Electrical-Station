@@ -103,6 +103,9 @@ import {
   type Subscriber,
   type SyncProgress,
 } from '../types/station';
+import { clearStationAlertsHistory } from './alertsHistory';
+import { clearLocalMeterPhotos } from './localMeterPhotos';
+import { clearStationMatchCaches } from './silentMatchQueue';
 
 const IDB_KEY_PREFIX = 'station_state_v3_';
 
@@ -1018,12 +1021,8 @@ function mergeCloudActivityIntoState(
     ledger?: LedgerEntry[];
   },
 ): StationLocalState {
-  const clearedAt =
-    state.station.foundationalExcelUploaded === false &&
-    state.station.foundationalClearedAt
-      ? String(state.station.foundationalClearedAt)
-      : '';
-  const isAfterClear = (ts?: string) => !clearedAt || String(ts ?? '') > clearedAt;
+  const clearedAt = getStationClearCutoff(state.station);
+  const isAfterClear = (ts?: string) => isPostClearTimestamp(ts, clearedAt);
 
   const rdMap = new Map<string, MeterReading>();
   activity.readings
@@ -1183,6 +1182,33 @@ export function applyTariffSettingsToState(
   };
 }
 
+export function getStationClearCutoff(
+  station?: Partial<StationConfig> | null,
+): string {
+  if (
+    !station ||
+    station.foundationalExcelUploaded !== false ||
+    !station.foundationalClearedAt
+  ) {
+    return '';
+  }
+  const clearedAt = String(station.foundationalClearedAt);
+  const uploadedAt = String(station.foundationalExcelUploadedAt ?? '');
+  if (uploadedAt && uploadedAt > clearedAt) {
+    return '';
+  }
+  return clearedAt;
+}
+
+export function isPostClearTimestamp(
+  ts: string | undefined | null,
+  clearCutoff: string,
+): boolean {
+  if (!clearCutoff) return true;
+  const v = String(ts ?? '').trim();
+  return Boolean(v) && v > clearCutoff;
+}
+
 function mergeStationConfigSafely(
   currentStation: StationConfig,
   incomingStation: StationConfig,
@@ -1253,7 +1279,7 @@ function mergeStationConfigSafely(
       const incClr = String(incomingStation.foundationalClearedAt ?? '');
       const latestUp = curUp >= incUp ? curUp : incUp;
       const latestClr = curClr >= incClr ? curClr : incClr;
-      const clearedMoreRecently = Boolean(latestClr && latestClr > latestUp);
+      const clearedMoreRecently = Boolean(latestClr && latestClr >= latestUp);
       return {
         foundationalExcelUploaded: clearedMoreRecently
           ? false
@@ -1293,30 +1319,32 @@ export function mergeRealtimeActivityIntoState(
   }
 
   let baseSubscribers = local.subscribers;
-  const nextClearedAt = String(nextStation.foundationalClearedAt ?? '');
-  const prevClearedAt = String(local.station.foundationalClearedAt ?? '');
-  const stationClearedNow =
-    nextStation.foundationalExcelUploaded === false &&
-    Boolean(nextClearedAt) &&
-    nextClearedAt > prevClearedAt;
+  const clearCutoff = getStationClearCutoff(nextStation);
+  const isPostClear = (ts?: string) => isPostClearTimestamp(ts, clearCutoff);
 
   if (activity.subscribers !== undefined) {
-    if (activity.subscribers.length === 0) {
-      if (nextStation.foundationalExcelUploaded === false && nextClearedAt) {
+    const incomingSubs = clearCutoff
+      ? activity.subscribers.filter((s) => isPostClear(s.updatedAt))
+      : activity.subscribers;
+
+    if (incomingSubs.length === 0) {
+      if (clearCutoff) {
         baseSubscribers = local.subscribers.filter(
-          (s) =>
-            s.syncStatus === 'pending' &&
-            String(s.updatedAt ?? '') > nextClearedAt,
+          (s) => s.syncStatus === 'pending' && isPostClear(s.updatedAt),
         );
       }
     } else {
       const incUploadedAt = String(nextStation.foundationalExcelUploadedAt ?? '');
       const localUploadedAt = String(local.station.foundationalExcelUploadedAt ?? '');
       const freshReupload = Boolean(incUploadedAt && incUploadedAt > localUploadedAt);
-      const liveIds = new Set(activity.subscribers.map((s) => s.id));
+      const liveIds = new Set(incomingSubs.map((s) => s.id));
 
       const subMap = new Map<string, Subscriber>();
-      if (freshReupload) {
+      if (clearCutoff) {
+        local.subscribers
+          .filter((s) => s.syncStatus === 'pending' && isPostClear(s.updatedAt))
+          .forEach((s) => subMap.set(s.id, s));
+      } else if (freshReupload) {
         local.subscribers
           .filter((s) => s.syncStatus === 'pending')
           .forEach((s) => subMap.set(s.id, s));
@@ -1331,7 +1359,7 @@ export function mergeRealtimeActivityIntoState(
           .forEach((s) => subMap.set(s.id, s));
       }
 
-      activity.subscribers.forEach((inc) => {
+      incomingSubs.forEach((inc) => {
         const existing = subMap.get(inc.id);
         const incHasName = Boolean(String(inc.subscriberName ?? '').trim());
         if (!existing) {
@@ -1365,37 +1393,27 @@ export function mergeRealtimeActivityIntoState(
       });
       baseSubscribers = Array.from(subMap.values());
     }
-  } else if (stationClearedNow) {
-    baseSubscribers = local.subscribers.filter(
-      (s) =>
-        s.syncStatus === 'pending' &&
-        String(s.updatedAt ?? '') > nextClearedAt,
-    );
+  } else if (clearCutoff) {
+    baseSubscribers = local.subscribers.filter((s) => isPostClear(s.updatedAt));
   }
-
-  const clearCutoff =
-    nextStation.foundationalExcelUploaded === false && nextClearedAt
-      ? nextClearedAt
-      : '';
-  const isPostClear = (ts?: string) => !clearCutoff || String(ts ?? '') > clearCutoff;
 
   const baseState: StationLocalState = {
     ...local,
     station: nextStation,
     subscribers: baseSubscribers,
-    readings: stationClearedNow
+    readings: clearCutoff
       ? local.readings.filter((r) => isPostClear(r.recordedAt))
       : local.readings,
-    receipts: stationClearedNow
+    receipts: clearCutoff
       ? local.receipts.filter((rc) => isPostClear(rc.paidAt))
       : local.receipts,
-    alerts: stationClearedNow
+    alerts: clearCutoff
       ? (local.alerts ?? []).filter((al) => isPostClear(al.createdAt))
       : local.alerts,
-    payments: stationClearedNow
+    payments: clearCutoff
       ? (local.payments ?? []).filter((p) => isPostClear(p.paidAt))
       : local.payments,
-    ledger: stationClearedNow
+    ledger: clearCutoff
       ? (local.ledger ?? []).filter((l) => isPostClear(l.date || l.createdAt))
       : local.ledger,
   };
@@ -1460,33 +1478,37 @@ function mergeLocalPendingWithCloud(
   }
 
   const subMap = new Map<string, Subscriber>();
-  const cloudClearedAt = String(cloud.station.foundationalClearedAt ?? '');
-  const cloudExplicitlyCleared =
-    cloud.station.foundationalExcelUploaded === false &&
-    Boolean(cloudClearedAt) &&
-    !(
+  const rawCloudCutoff = getStationClearCutoff(cloud.station);
+  const localUploadedNewer = Boolean(
+    rawCloudCutoff &&
       local.station.foundationalExcelUploaded &&
-      String(local.station.foundationalExcelUploadedAt ?? '') > cloudClearedAt
-    );
+      String(local.station.foundationalExcelUploadedAt ?? '') > rawCloudCutoff,
+  );
+  const effectiveClearCutoff = localUploadedNewer ? '' : rawCloudCutoff;
+  const isPostClear = (ts?: string) => isPostClearTimestamp(ts, effectiveClearCutoff);
+
+  const filteredCloudSubs = effectiveClearCutoff
+    ? cloud.subscribers.filter((s) => isPostClear(s.updatedAt))
+    : cloud.subscribers;
 
   // Guard: never wipe cached subscribers unexpectedly, EXCEPT when foundational sheet was explicitly deleted
-  if (cloud.subscribers.length === 0 && local.subscribers.length > 0) {
-    if (cloudExplicitlyCleared) {
+  if (filteredCloudSubs.length === 0 && local.subscribers.length > 0) {
+    if (effectiveClearCutoff) {
       local.subscribers
-        .filter(
-          (s) =>
-            s.syncStatus === 'pending' &&
-            String(s.updatedAt ?? '') > cloudClearedAt,
-        )
+        .filter((s) => s.syncStatus === 'pending' && isPostClear(s.updatedAt))
         .forEach((s) => subMap.set(s.id, s));
     } else {
       local.subscribers.forEach((s) => subMap.set(s.id, s));
     }
   } else {
-    cloud.subscribers.forEach((s) => subMap.set(s.id, s));
+    filteredCloudSubs.forEach((s) => subMap.set(s.id, s));
     local.subscribers.forEach((s) => {
+      if (effectiveClearCutoff && !isPostClear(s.updatedAt)) return;
       const existingCloud = subMap.get(s.id);
-      if (s.syncStatus === 'pending' || (s.importedLocally && !existingCloud)) {
+      if (
+        s.syncStatus === 'pending' ||
+        (!effectiveClearCutoff && s.importedLocally && !existingCloud)
+      ) {
         subMap.set(s.id, mergeSubscriberRecords(existingCloud, s));
       } else if (existingCloud) {
         // Always union tracking IDs and never regress debt/reading from an older local/cloud snapshot
@@ -1498,19 +1520,26 @@ function mergeLocalPendingWithCloud(
   // Preserve meter photos stored locally in the collector's phone IndexedDB memory
   const localPhotoByReadingId = new Map<string, string>();
   local.readings.forEach((r) => {
-    if (r.photoUrl) localPhotoByReadingId.set(r.id, r.photoUrl);
+    if (r.photoUrl && isPostClear(r.recordedAt)) {
+      localPhotoByReadingId.set(r.id, r.photoUrl);
+    }
   });
   const localPhotoByAlertId = new Map<string, string>();
   (local.alerts ?? []).forEach((al) => {
-    if (al.photoUrl) localPhotoByAlertId.set(al.id, al.photoUrl);
+    if (al.photoUrl && isPostClear(al.createdAt)) {
+      localPhotoByAlertId.set(al.id, al.photoUrl);
+    }
   });
 
   // Never drop local readings/receipts that are pending OR not yet confirmed in Firestore
   const keepLocalReadings = local.readings.filter(
-    (r) => r.syncStatus === 'pending' || r.firestoreSynced === false,
+    (r) =>
+      isPostClear(r.recordedAt) &&
+      (r.syncStatus === 'pending' || r.firestoreSynced === false),
   );
-  const rdIds = new Set(cloud.readings.map((r) => r.id));
-  const mergedCloudReadings = cloud.readings.map((r) => {
+  const filteredCloudReadings = cloud.readings.filter((r) => isPostClear(r.recordedAt));
+  const rdIds = new Set(filteredCloudReadings.map((r) => r.id));
+  const mergedCloudReadings = filteredCloudReadings.map((r) => {
     const localPhoto = localPhotoByReadingId.get(r.id);
     return localPhoto
       ? { ...r, photoUrl: localPhoto, hasLocalPhoto: true }
@@ -1524,33 +1553,39 @@ function mergeLocalPendingWithCloud(
   );
 
   const keepLocalReceipts = local.receipts.filter(
-    (rc) => rc.syncStatus === 'pending' || rc.firestoreSynced === false,
+    (rc) =>
+      isPostClear(rc.paidAt) &&
+      (rc.syncStatus === 'pending' || rc.firestoreSynced === false),
   );
-  const rcIds = new Set(cloud.receipts.map((rc) => rc.id));
+  const filteredCloudReceipts = cloud.receipts.filter((rc) => isPostClear(rc.paidAt));
+  const rcIds = new Set(filteredCloudReceipts.map((rc) => rc.id));
   const mergedReceipts = [
     ...keepLocalReceipts.filter((rc) => !rcIds.has(rc.id)),
-    ...cloud.receipts,
+    ...filteredCloudReceipts,
   ].sort((a, b) =>
     compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
   );
 
   const pendingAlerts = (local.alerts ?? []).filter(
-    (al) => al.syncStatus === 'pending' || al.firestoreSynced === false,
+    (al) =>
+      isPostClear(al.createdAt) &&
+      (al.syncStatus === 'pending' || al.firestoreSynced === false),
   );
-  const mergedCloudAlerts = (cloud.alerts ?? []).map((al) => {
+  const filteredCloudAlerts = (cloud.alerts ?? []).filter((al) => isPostClear(al.createdAt));
+  const mergedCloudAlerts = filteredCloudAlerts.map((al) => {
     const localPhoto = localPhotoByAlertId.get(al.id);
     return localPhoto ? { ...al, photoUrl: localPhoto } : al;
   });
   const mergedAlerts = mergeAlertLists(mergedCloudAlerts, pendingAlerts);
 
   const mergedPayments = mergePaymentLists(
-    cloudPayments,
-    (local.payments ?? []).filter((p) => !p.isTest),
-  ).filter((p) => !p.isTest);
+    cloudPayments.filter((p) => isPostClear(p.paidAt)),
+    (local.payments ?? []).filter((p) => !p.isTest && isPostClear(p.paidAt)),
+  ).filter((p) => !p.isTest && isPostClear(p.paidAt));
   const mergedLedger = mergeLedgerLists(
-    cloudLedger,
-    (local.ledger ?? []).filter((l) => !l.isTest),
-  ).filter((l) => !l.isTest);
+    cloudLedger.filter((l) => isPostClear(l.date || l.createdAt)),
+    (local.ledger ?? []).filter((l) => !l.isTest && isPostClear(l.date || l.createdAt)),
+  ).filter((l) => !l.isTest && isPostClear(l.date || l.createdAt));
 
   const reconciledSubscribers = reconcileSubscribersWithFullLedger({
     subscribers: Array.from(subMap.values()),
@@ -1739,21 +1774,28 @@ export async function loginUnified(
         const mergedStationCfg = fsStation
           ? mergeStationConfigSafely(staffVault.station, fsStation)
           : staffVault.station;
-        const allowEmptySubs =
-          mergedStationCfg.foundationalExcelUploaded === false &&
-          Boolean(mergedStationCfg.foundationalClearedAt);
+        const clearCutoff = getStationClearCutoff(mergedStationCfg);
+        const allowEmptySubs = Boolean(clearCutoff);
+        const filteredFsSubs = clearCutoff
+          ? fsSubs.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+          : fsSubs;
+        const filteredVaultSubs = clearCutoff
+          ? staffVault.subscribers.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+          : staffVault.subscribers;
         let cloudState = mapServerState({
           station: mergedStationCfg,
           collectors: staffVault.collectors,
           subscribers:
-            fsSubs.length > 0 || allowEmptySubs ? fsSubs : staffVault.subscribers,
-          readings: staffVault.readings,
-          receipts: staffVault.receipts,
-          alerts: staffVault.alerts,
+            filteredFsSubs.length > 0 || allowEmptySubs ? filteredFsSubs : filteredVaultSubs,
+          readings: staffVault.readings.filter((r) => isPostClearTimestamp(r.recordedAt, clearCutoff)),
+          receipts: staffVault.receipts.filter((rc) => isPostClearTimestamp(rc.paidAt, clearCutoff)),
+          alerts: staffVault.alerts.filter((al) => isPostClearTimestamp(al.createdAt, clearCutoff)),
           expenses: staffVault.expenses,
           collectorLocations: staffVault.collectorLocations,
-          payments: staffVault.payments,
-          ledger: staffVault.ledger,
+          payments: (staffVault.payments ?? []).filter((p) => isPostClearTimestamp(p.paidAt, clearCutoff)),
+          ledger: (staffVault.ledger ?? []).filter((l) =>
+            isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+          ),
         });
         cloudState = mergeCloudActivityIntoState(cloudState, {
           readings: activity?.readings ?? [],
@@ -1766,10 +1808,10 @@ export async function loginUnified(
         const local = await loadStationLocalState(stationId);
         const merged = mergeLocalPendingWithCloud(local, cloudState);
         await saveStationLocalState(merged);
-        if ((merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+        if (clearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
           await saveStationAccountingLocal(stationId, {
-            payments: mergePaymentLists(merged.payments ?? [], localAcc.payments),
-            ledger: mergeLedgerLists(merged.ledger ?? [], localAcc.ledger),
+            payments: merged.payments ?? [],
+            ledger: merged.ledger ?? [],
           });
         }
         if (staffVault.access.role === 'accountant') {
@@ -1814,31 +1856,60 @@ export async function loginUnified(
           throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
         }
         const stationId = localVaultMatch.station.stationId;
-        const localAcc = await loadStationAccountingLocal(stationId).catch(() => ({
-          payments: [],
-          ledger: [],
-        }));
+        const [localAcc, fsStation] = await Promise.all([
+          loadStationAccountingLocal(stationId).catch(() => ({
+            payments: [],
+            ledger: [],
+          })),
+          typeof navigator === 'undefined' || navigator.onLine !== false
+            ? loadStationDocFromFirestore(stationId).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const mergedLocalVaultStation = fsStation
+          ? mergeStationConfigSafely(localVaultMatch.station, fsStation)
+          : localVaultMatch.station;
+        const clearCutoff = getStationClearCutoff(mergedLocalVaultStation);
         const cloudState = mapServerState({
-          station: localVaultMatch.station,
+          station: mergedLocalVaultStation,
           collectors: localVaultMatch.collectors,
-          subscribers: Object.values(localVaultMatch.bucket.subscribers),
-          readings: Object.values(localVaultMatch.bucket.readings),
-          receipts: Object.values(localVaultMatch.bucket.receipts),
-          alerts: Object.values(localVaultMatch.bucket.alerts),
+          subscribers: Object.values(localVaultMatch.bucket.subscribers).filter((s) =>
+            isPostClearTimestamp(s.updatedAt, clearCutoff),
+          ),
+          readings: Object.values(localVaultMatch.bucket.readings).filter((r) =>
+            isPostClearTimestamp(r.recordedAt, clearCutoff),
+          ),
+          receipts: Object.values(localVaultMatch.bucket.receipts).filter((rc) =>
+            isPostClearTimestamp(rc.paidAt, clearCutoff),
+          ),
+          alerts: Object.values(localVaultMatch.bucket.alerts).filter((al) =>
+            isPostClearTimestamp(al.createdAt, clearCutoff),
+          ),
           expenses: Object.values(localVaultMatch.bucket.expenses),
           collectorLocations: Object.values(localVaultMatch.bucket.collectorLocations),
           payments: mergePaymentLists(
-            Object.values(localVaultMatch.bucket.payments),
-            localAcc.payments,
+            Object.values(localVaultMatch.bucket.payments).filter((p) =>
+              isPostClearTimestamp(p.paidAt, clearCutoff),
+            ),
+            localAcc.payments.filter((p) => isPostClearTimestamp(p.paidAt, clearCutoff)),
           ),
           ledger: mergeLedgerLists(
-            Object.values(localVaultMatch.bucket.ledger),
-            localAcc.ledger,
+            Object.values(localVaultMatch.bucket.ledger).filter((l) =>
+              isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+            ),
+            localAcc.ledger.filter((l) =>
+              isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+            ),
           ),
         });
         const local = await loadStationLocalState(stationId);
         const merged = mergeLocalPendingWithCloud(local, cloudState);
         await saveStationLocalState(merged);
+        if (clearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+          await saveStationAccountingLocal(stationId, {
+            payments: merged.payments ?? [],
+            ledger: merged.ledger ?? [],
+          });
+        }
         if (localVaultMatch.access.role === 'accountant') {
           const accProfile: AccountantProfile = {
             id: localVaultMatch.access.accountantId || `acc_code_${codeCand}`,
@@ -1962,15 +2033,31 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       const mergedStationCfg = fsStation
         ? mergeStationConfigSafely(cloudState.station, fsStation)
         : cloudState.station;
-      const allowEmptyFsSubs =
-        mergedStationCfg.foundationalExcelUploaded === false &&
-        Boolean(mergedStationCfg.foundationalClearedAt);
+      const clearCutoff = getStationClearCutoff(mergedStationCfg);
+      const allowEmptyFsSubs = Boolean(clearCutoff);
+      const filteredFsSubs = clearCutoff
+        ? fsSubs.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+        : fsSubs;
+      const filteredServerSubs = clearCutoff
+        ? cloudState.subscribers.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+        : cloudState.subscribers;
       const authoritativeSubs =
-        fsSubs.length > 0 || allowEmptyFsSubs ? fsSubs : cloudState.subscribers;
+        filteredFsSubs.length > 0 || allowEmptyFsSubs ? filteredFsSubs : filteredServerSubs;
       cloudState = {
         ...cloudState,
         station: mergedStationCfg,
         subscribers: authoritativeSubs,
+        readings: cloudState.readings.filter((r) => isPostClearTimestamp(r.recordedAt, clearCutoff)),
+        receipts: cloudState.receipts.filter((rc) => isPostClearTimestamp(rc.paidAt, clearCutoff)),
+        alerts: (cloudState.alerts ?? []).filter((al) =>
+          isPostClearTimestamp(al.createdAt, clearCutoff),
+        ),
+        payments: (cloudState.payments ?? []).filter((p) =>
+          isPostClearTimestamp(p.paidAt, clearCutoff),
+        ),
+        ledger: (cloudState.ledger ?? []).filter((l) =>
+          isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+        ),
         ...(fsCollectors.length > 0 &&
         (mergedAccess.role === 'manager' || mergedAccess.role === 'accountant')
           ? { collectors: fsCollectors }
@@ -1999,11 +2086,12 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
     }
     const local = await loadStationLocalState(cloudState.station.stationId);
     const merged = mergeLocalPendingWithCloud(local, cloudState);
+    const finalClearCutoff = getStationClearCutoff(merged.station);
     await saveStationLocalState(merged);
-    if ((merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+    if (finalClearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
       await saveStationAccountingLocal(merged.station.stationId, {
-        payments: mergePaymentLists(merged.payments ?? [], localAcc.payments),
-        ledger: mergeLedgerLists(merged.ledger ?? [], localAcc.ledger),
+        payments: merged.payments ?? [],
+        ledger: merged.ledger ?? [],
       });
     }
 
@@ -2039,21 +2127,28 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       const mergedStationCfg = fsStation
         ? mergeStationConfigSafely(staffVault.station, fsStation)
         : staffVault.station;
-      const allowEmptySubs =
-        mergedStationCfg.foundationalExcelUploaded === false &&
-        Boolean(mergedStationCfg.foundationalClearedAt);
+      const clearCutoff = getStationClearCutoff(mergedStationCfg);
+      const allowEmptySubs = Boolean(clearCutoff);
+      const filteredFsSubs = clearCutoff
+        ? fsSubs.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+        : fsSubs;
+      const filteredVaultSubs = clearCutoff
+        ? staffVault.subscribers.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+        : staffVault.subscribers;
       let cloudState = mapServerState({
         station: mergedStationCfg,
         collectors: staffVault.collectors,
         subscribers:
-          fsSubs.length > 0 || allowEmptySubs ? fsSubs : staffVault.subscribers,
-        readings: staffVault.readings,
-        receipts: staffVault.receipts,
-        alerts: staffVault.alerts,
+          filteredFsSubs.length > 0 || allowEmptySubs ? filteredFsSubs : filteredVaultSubs,
+        readings: staffVault.readings.filter((r) => isPostClearTimestamp(r.recordedAt, clearCutoff)),
+        receipts: staffVault.receipts.filter((rc) => isPostClearTimestamp(rc.paidAt, clearCutoff)),
+        alerts: staffVault.alerts.filter((al) => isPostClearTimestamp(al.createdAt, clearCutoff)),
         expenses: staffVault.expenses,
         collectorLocations: staffVault.collectorLocations,
-        payments: staffVault.payments,
-        ledger: staffVault.ledger,
+        payments: (staffVault.payments ?? []).filter((p) => isPostClearTimestamp(p.paidAt, clearCutoff)),
+        ledger: (staffVault.ledger ?? []).filter((l) =>
+          isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+        ),
       });
       if (
         (staffVault.access.role === 'manager' || staffVault.access.role === 'accountant') &&
@@ -2075,10 +2170,10 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
       const local = await loadStationLocalState(stationId);
       const merged = mergeLocalPendingWithCloud(local, cloudState);
       await saveStationLocalState(merged);
-      if ((merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+      if (clearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
         await saveStationAccountingLocal(stationId, {
-          payments: mergePaymentLists(merged.payments ?? [], localAcc.payments),
-          ledger: mergeLedgerLists(merged.ledger ?? [], localAcc.ledger),
+          payments: merged.payments ?? [],
+          ledger: merged.ledger ?? [],
         });
       }
       const accessOut: AccessCodeRecord = {
@@ -2125,31 +2220,60 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         throw new Error('تم إيقاف ترخيص هذه المحطة من قِبل الإدارة.');
       }
       const stationId = localVaultMatch.station.stationId;
-      const localAcc = await loadStationAccountingLocal(stationId).catch(() => ({
-        payments: [],
-        ledger: [],
-      }));
+      const [localAcc, fsStation] = await Promise.all([
+        loadStationAccountingLocal(stationId).catch(() => ({
+          payments: [],
+          ledger: [],
+        })),
+        typeof navigator === 'undefined' || navigator.onLine !== false
+          ? loadStationDocFromFirestore(stationId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const mergedLocalVaultStation = fsStation
+        ? mergeStationConfigSafely(localVaultMatch.station, fsStation)
+        : localVaultMatch.station;
+      const clearCutoff = getStationClearCutoff(mergedLocalVaultStation);
       const cloudState = mapServerState({
-        station: localVaultMatch.station,
+        station: mergedLocalVaultStation,
         collectors: localVaultMatch.collectors,
-        subscribers: Object.values(localVaultMatch.bucket.subscribers),
-        readings: Object.values(localVaultMatch.bucket.readings),
-        receipts: Object.values(localVaultMatch.bucket.receipts),
-        alerts: Object.values(localVaultMatch.bucket.alerts),
+        subscribers: Object.values(localVaultMatch.bucket.subscribers).filter((s) =>
+          isPostClearTimestamp(s.updatedAt, clearCutoff),
+        ),
+        readings: Object.values(localVaultMatch.bucket.readings).filter((r) =>
+          isPostClearTimestamp(r.recordedAt, clearCutoff),
+        ),
+        receipts: Object.values(localVaultMatch.bucket.receipts).filter((rc) =>
+          isPostClearTimestamp(rc.paidAt, clearCutoff),
+        ),
+        alerts: Object.values(localVaultMatch.bucket.alerts).filter((al) =>
+          isPostClearTimestamp(al.createdAt, clearCutoff),
+        ),
         expenses: Object.values(localVaultMatch.bucket.expenses),
         collectorLocations: Object.values(localVaultMatch.bucket.collectorLocations),
         payments: mergePaymentLists(
-          Object.values(localVaultMatch.bucket.payments),
-          localAcc.payments,
+          Object.values(localVaultMatch.bucket.payments).filter((p) =>
+            isPostClearTimestamp(p.paidAt, clearCutoff),
+          ),
+          localAcc.payments.filter((p) => isPostClearTimestamp(p.paidAt, clearCutoff)),
         ),
         ledger: mergeLedgerLists(
-          Object.values(localVaultMatch.bucket.ledger),
-          localAcc.ledger,
+          Object.values(localVaultMatch.bucket.ledger).filter((l) =>
+            isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+          ),
+          localAcc.ledger.filter((l) =>
+            isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+          ),
         ),
       });
       const local = await loadStationLocalState(stationId);
       const merged = mergeLocalPendingWithCloud(local, cloudState);
       await saveStationLocalState(merged);
+      if (clearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+        await saveStationAccountingLocal(stationId, {
+          payments: merged.payments ?? [],
+          ledger: merged.ledger ?? [],
+        });
+      }
       const accessOut: AccessCodeRecord = {
         ...localVaultMatch.access,
         active: effectiveActive,
@@ -2285,11 +2409,23 @@ export async function refreshStationState(
         if (tariffDoc) {
           next = applyTariffSettingsToState(next, tariffDoc);
         }
+        const clearCutoff = getStationClearCutoff(next.station);
+        const filteredPayments = (next.payments ?? []).filter((p) =>
+          isPostClearTimestamp(p.paidAt, clearCutoff),
+        );
+        const filteredLedger = (next.ledger ?? []).filter((l) =>
+          isPostClearTimestamp(l.date || l.createdAt, clearCutoff),
+        );
+        next = {
+          ...next,
+          payments: filteredPayments,
+          ledger: filteredLedger,
+        };
         await saveStationLocalState(next);
-        if ((next.payments?.length ?? 0) > 0 || (next.ledger?.length ?? 0) > 0) {
+        if (clearCutoff || filteredPayments.length > 0 || filteredLedger.length > 0) {
           await saveStationAccountingLocal(stationId, {
-            payments: mergePaymentLists(next.payments ?? [], localAcc.payments),
-            ledger: mergeLedgerLists(next.ledger ?? [], localAcc.ledger),
+            payments: filteredPayments,
+            ledger: filteredLedger,
           });
         }
         return next;
@@ -2311,14 +2447,19 @@ export async function refreshStationState(
       const mergedStationCfg = fsStation
         ? mergeStationConfigSafely(staffVault.station, fsStation)
         : staffVault.station;
-      const allowEmptySubs =
-        mergedStationCfg.foundationalExcelUploaded === false &&
-        Boolean(mergedStationCfg.foundationalClearedAt);
+      const clearCutoff = getStationClearCutoff(mergedStationCfg);
+      const allowEmptySubs = Boolean(clearCutoff);
+      const filteredFsSubs = clearCutoff
+        ? fsSubs.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+        : fsSubs;
+      const filteredVaultSubs = clearCutoff
+        ? staffVault.subscribers.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+        : staffVault.subscribers;
       let cloudState = mapServerState({
         station: mergedStationCfg,
         collectors: staffVault.collectors,
         subscribers:
-          fsSubs.length > 0 || allowEmptySubs ? fsSubs : staffVault.subscribers,
+          filteredFsSubs.length > 0 || allowEmptySubs ? filteredFsSubs : filteredVaultSubs,
         readings: staffVault.readings,
         receipts: staffVault.receipts,
         alerts: staffVault.alerts,
@@ -2347,10 +2488,10 @@ export async function refreshStationState(
       const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
       const merged = mergeLocalPendingWithCloud(freshestLocal, cloudState);
       await saveStationLocalState(merged);
-      if ((merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+      if (clearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
         await saveStationAccountingLocal(stationId, {
-          payments: mergePaymentLists(merged.payments ?? [], localAcc.payments),
-          ledger: mergeLedgerLists(merged.ledger ?? [], localAcc.ledger),
+          payments: merged.payments ?? [],
+          ledger: merged.ledger ?? [],
         });
       }
       return merged;
@@ -2372,11 +2513,12 @@ export async function refreshStationState(
       if (tariffDoc) {
         mergedLocal = applyTariffSettingsToState(mergedLocal, tariffDoc);
       }
+      const clearCutoff = getStationClearCutoff(mergedLocal.station);
       await saveStationLocalState(mergedLocal);
-      if ((mergedLocal.payments?.length ?? 0) > 0 || (mergedLocal.ledger?.length ?? 0) > 0) {
+      if (clearCutoff || (mergedLocal.payments?.length ?? 0) > 0 || (mergedLocal.ledger?.length ?? 0) > 0) {
         await saveStationAccountingLocal(stationId, {
-          payments: mergePaymentLists(mergedLocal.payments ?? [], localAcc.payments),
-          ledger: mergeLedgerLists(mergedLocal.ledger ?? [], localAcc.ledger),
+          payments: mergedLocal.payments ?? [],
+          ledger: mergedLocal.ledger ?? [],
         });
       }
       return mergedLocal;
@@ -2408,11 +2550,16 @@ export async function refreshStationState(
     const mergedStationCfg = fsStation
       ? mergeStationConfigSafely(res.station, fsStation)
       : res.station;
-    const allowEmptyFsSubs =
-      mergedStationCfg.foundationalExcelUploaded === false &&
-      Boolean(mergedStationCfg.foundationalClearedAt);
+    const clearCutoff = getStationClearCutoff(mergedStationCfg);
+    const allowEmptyFsSubs = Boolean(clearCutoff);
+    const filteredFsSubs = clearCutoff
+      ? fsSubs.filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+      : fsSubs;
+    const filteredResSubs = clearCutoff
+      ? (res.subscribers ?? []).filter((s) => isPostClearTimestamp(s.updatedAt, clearCutoff))
+      : res.subscribers;
     const authoritativeSubs =
-      fsSubs.length > 0 || allowEmptyFsSubs ? fsSubs : res.subscribers;
+      filteredFsSubs.length > 0 || allowEmptyFsSubs ? filteredFsSubs : filteredResSubs;
 
     let cloudState = mapServerState({
       ...res,
@@ -2438,13 +2585,21 @@ export async function refreshStationState(
     });
     if (activity) {
       // Bridge any Firestore field readings/receipts/alerts missing on Express back to Express
+      // (strictly skip pre-clear records so foundational deletion is never resurrected)
       const serverRdIds = new Set((res.readings ?? []).map((r) => r.id));
       const serverRcIds = new Set((res.receipts ?? []).map((rc) => rc.id));
       const serverAlIds = new Set((res.alerts ?? []).map((al) => al.id));
-      const missingRds = activity.readings.filter((r) => !serverRdIds.has(r.id));
-      const missingRcs = activity.receipts.filter((rc) => !serverRcIds.has(rc.id));
+      const missingRds = activity.readings.filter(
+        (r) => !serverRdIds.has(r.id) && isPostClearTimestamp(r.recordedAt, clearCutoff),
+      );
+      const missingRcs = activity.receipts.filter(
+        (rc) => !serverRcIds.has(rc.id) && isPostClearTimestamp(rc.paidAt, clearCutoff),
+      );
       const missingAls = activity.alerts.filter(
-        (al) => al.alertType !== 'manual_edit' && !serverAlIds.has(al.id),
+        (al) =>
+          al.alertType !== 'manual_edit' &&
+          !serverAlIds.has(al.id) &&
+          isPostClearTimestamp(al.createdAt, clearCutoff),
       );
       if (missingRds.length > 0 || missingRcs.length > 0 || missingAls.length > 0) {
         const subMap = new Map<string, Subscriber>();
@@ -2476,21 +2631,29 @@ export async function refreshStationState(
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     const merged = mergeLocalPendingWithCloud(freshestLocal, cloudState);
     await saveStationLocalState(merged);
-    if ((merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
+    if (clearCutoff || (merged.payments?.length ?? 0) > 0 || (merged.ledger?.length ?? 0) > 0) {
       await saveStationAccountingLocal(stationId, {
-        payments: mergePaymentLists(merged.payments ?? [], localAcc.payments),
-        ledger: mergeLedgerLists(merged.ledger ?? [], localAcc.ledger),
+        payments: merged.payments ?? [],
+        ledger: merged.ledger ?? [],
       });
     }
     return merged;
   } catch (err) {
     const freshestLocal = (await loadStationLocalState(stationId)) ?? local;
     if (err instanceof StaticHostingNoBackendError && freshestLocal) {
-      const [activity, tariffDoc] = await Promise.all([
+      const [fsStation, fsSubs, activity, tariffDoc] = await Promise.all([
+        loadStationDocFromFirestore(stationId).catch(() => null),
+        loadStationSubscribersFromFirestore(stationId).catch(() => []),
         loadStationCloudActivityFromFirestore(stationId).catch(() => null),
         loadStationTariffSettingsFromFirestore(stationId).catch(() => null),
       ]);
-      let mergedLocal = mergeCloudActivityIntoState(freshestLocal, {
+      const allowEmptySubSync =
+        fsSubs.length > 0 ||
+        (fsStation?.foundationalExcelUploaded === false &&
+          Boolean(fsStation?.foundationalClearedAt));
+      let mergedLocal = mergeRealtimeActivityIntoState(freshestLocal, {
+        ...(fsStation ? { station: fsStation } : {}),
+        ...(allowEmptySubSync ? { subscribers: fsSubs } : {}),
         readings: activity?.readings ?? [],
         receipts: activity?.receipts ?? [],
         alerts: activity?.alerts ?? [],
@@ -2501,7 +2664,14 @@ export async function refreshStationState(
       if (tariffDoc) {
         mergedLocal = applyTariffSettingsToState(mergedLocal, tariffDoc);
       }
+      const clearCutoff = getStationClearCutoff(mergedLocal.station);
       await saveStationLocalState(mergedLocal);
+      if (clearCutoff) {
+        await saveStationAccountingLocal(stationId, {
+          payments: mergedLocal.payments ?? [],
+          ledger: mergedLocal.ledger ?? [],
+        });
+      }
       return mergedLocal;
     }
     throw err;
@@ -3345,6 +3515,7 @@ export async function syncStationPendingBatches(params: {
   let working = { ...params.state };
   const stationId = working.station.stationId;
   const isCloudOnly = params.staffToken.startsWith('cloud_');
+  const clearCutoff = getStationClearCutoff(working.station);
 
   if (params.role === 'manager' && !isCloudOnly) {
     await saveStationTariffInCloud(params.staffToken, working.station).catch((err) => {
@@ -3352,15 +3523,23 @@ export async function syncStationPendingBatches(params: {
     });
   }
 
-  const pendingSubs = working.subscribers.filter((s) => s.syncStatus === 'pending');
+  const pendingSubs = working.subscribers.filter(
+    (s) => s.syncStatus === 'pending' && isPostClearTimestamp(s.updatedAt, clearCutoff),
+  );
   const pendingReadings = working.readings.filter(
-    (r) => r.syncStatus === 'pending' || r.firestoreSynced === false,
+    (r) =>
+      (r.syncStatus === 'pending' || r.firestoreSynced === false) &&
+      isPostClearTimestamp(r.recordedAt, clearCutoff),
   );
   const pendingReceipts = working.receipts.filter(
-    (rc) => rc.syncStatus === 'pending' || rc.firestoreSynced === false,
+    (rc) =>
+      (rc.syncStatus === 'pending' || rc.firestoreSynced === false) &&
+      isPostClearTimestamp(rc.paidAt, clearCutoff),
   );
   const pendingAlerts = (working.alerts ?? []).filter(
-    (al) => al.syncStatus === 'pending' || al.firestoreSynced === false,
+    (al) =>
+      (al.syncStatus === 'pending' || al.firestoreSynced === false) &&
+      isPostClearTimestamp(al.createdAt, clearCutoff),
   );
 
   const subChunkSize = 300;
@@ -4194,21 +4373,82 @@ export async function runSilentQueueSync(params: {
 
   _queueSyncing = true;
   try {
-    const latestLocal = await loadStationLocalState(params.stationId);
+    const [latestLocal, remoteStation] = await Promise.all([
+      loadStationLocalState(params.stationId),
+      loadStationDocFromFirestore(params.stationId).catch(() => null),
+    ]);
     if (!latestLocal) return;
+
+    let currentState = latestLocal;
+    if (remoteStation && remoteStation.stationId === latestLocal.station.stationId) {
+      const mergedStation = mergeStationConfigSafely(latestLocal.station, remoteStation);
+      const remoteClearCutoff = getStationClearCutoff(mergedStation);
+      if (remoteClearCutoff) {
+        const purgedSubs = latestLocal.subscribers.filter((s) =>
+          isPostClearTimestamp(s.updatedAt, remoteClearCutoff),
+        );
+        const purgedReadings = latestLocal.readings.filter((r) =>
+          isPostClearTimestamp(r.recordedAt, remoteClearCutoff),
+        );
+        const purgedReceipts = latestLocal.receipts.filter((rc) =>
+          isPostClearTimestamp(rc.paidAt, remoteClearCutoff),
+        );
+        const purgedAlerts = (latestLocal.alerts ?? []).filter((al) =>
+          isPostClearTimestamp(al.createdAt, remoteClearCutoff),
+        );
+        const purgedPayments = (latestLocal.payments ?? []).filter((p) =>
+          isPostClearTimestamp(p.paidAt, remoteClearCutoff),
+        );
+        const purgedLedger = (latestLocal.ledger ?? []).filter((l) =>
+          isPostClearTimestamp(l.date || l.createdAt, remoteClearCutoff),
+        );
+        const hadPreClearItems =
+          purgedSubs.length !== latestLocal.subscribers.length ||
+          purgedReadings.length !== latestLocal.readings.length ||
+          purgedReceipts.length !== latestLocal.receipts.length ||
+          purgedAlerts.length !== (latestLocal.alerts ?? []).length ||
+          purgedPayments.length !== (latestLocal.payments ?? []).length ||
+          purgedLedger.length !== (latestLocal.ledger ?? []).length ||
+          mergedStation.foundationalClearedAt !== latestLocal.station.foundationalClearedAt;
+        if (hadPreClearItems) {
+          currentState = {
+            ...latestLocal,
+            station: mergedStation,
+            subscribers: purgedSubs,
+            readings: purgedReadings,
+            receipts: purgedReceipts,
+            alerts: purgedAlerts,
+            payments: purgedPayments,
+            ledger: purgedLedger,
+          };
+          await saveStationLocalState(currentState);
+          await saveStationAccountingLocal(params.stationId, {
+            payments: purgedPayments,
+            ledger: purgedLedger,
+          });
+          if (purgedSubs.length === 0 && purgedReadings.length === 0) {
+            void Promise.all([
+              clearStationAlertsHistory(params.stationId).catch(() => {}),
+              clearLocalMeterPhotos(params.stationId).catch(() => {}),
+              clearStationMatchCaches(params.stationId).catch(() => {}),
+            ]);
+          }
+          params.onStateSynced?.(currentState);
+        }
+      }
+    }
 
     if (params.role === 'manager' && (await isStationTariffPending(params.stationId))) {
       await saveStationTariffInCloud(
         params.staffToken,
-        latestLocal.station,
+        currentState.station,
         'manager',
         params.updatedBy || 'manager',
       );
     }
 
-    let currentState = latestLocal;
-    const initialClearedAt = String(latestLocal.station.foundationalClearedAt ?? '');
-    const initialUploadedAt = String(latestLocal.station.foundationalExcelUploadedAt ?? '');
+    const initialClearedAt = String(currentState.station.foundationalClearedAt ?? '');
+    const initialUploadedAt = String(currentState.station.foundationalExcelUploadedAt ?? '');
 
     const hasNewerLifecycleMutation = async () => {
       const check = await loadStationLocalState(params.stationId);

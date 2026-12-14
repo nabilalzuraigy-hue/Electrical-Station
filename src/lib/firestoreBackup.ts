@@ -710,6 +710,8 @@ export async function syncStaffCachesToFirestore(
   const cleanCodesMap = filterCodesByTombstones(backup.codes ?? {}, tombstones);
   const codes = Object.values(cleanCodesMap);
   const stationData = backup.stationData ?? {};
+  const clearedCutoffByStation = new Map<string, string>();
+  const resolvedClearedStationByStation = new Map<string, StationConfig>();
 
   // Sync `stations/{stationId}` and `stations/{stationId}/subscribers/{subId}`
   for (const [stationId, station] of Object.entries(stations)) {
@@ -852,6 +854,16 @@ export async function syncStaffCachesToFirestore(
         (!latestUploadedAt || latestClearedAt >= latestUploadedAt) &&
         (liveData?.foundationalExcelUploaded === false ||
           station.foundationalExcelUploaded === false);
+      if (clearedMoreRecently && latestClearedAt) {
+        clearedCutoffByStation.set(stationId, latestClearedAt);
+        const { foundationalExcelUploadedAt: _droppedUploadAt, ...stationRest } = station;
+        const clearedStation: StationConfig = {
+          ...stationRest,
+          foundationalExcelUploaded: false,
+          foundationalClearedAt: latestClearedAt,
+        };
+        resolvedClearedStationByStation.set(stationId, clearedStation);
+      }
       const managerUploadedNewerInFirestore =
         Boolean(liveUploadedAt) &&
         (!station.foundationalExcelUploadedAt ||
@@ -948,11 +960,50 @@ export async function syncStaffCachesToFirestore(
       // Non-blocking
     }
 
-    const station = stations[codeRec.stationId];
-    if (!station) continue;
+    const baseStation = stations[codeRec.stationId];
+    if (!baseStation) continue;
+    const clearCutoff = clearedCutoffByStation.get(codeRec.stationId) ?? '';
+    const station = resolvedClearedStationByStation.get(codeRec.stationId) ?? baseStation;
     try {
       const accessHash = await computeStaffAccessHash(codeRec.code);
-      const bucket = stripPhotosFromStationBucket(stationData[codeRec.stationId] ?? {});
+      const rawBucket = stripPhotosFromStationBucket(stationData[codeRec.stationId] ?? {});
+      const isAfterVaultClear = (ts?: string) =>
+        !clearCutoff || (Boolean(String(ts ?? '').trim()) && String(ts ?? '') > clearCutoff);
+      const bucket: RawStationBucket = clearCutoff
+        ? {
+            ...rawBucket,
+            subscribers: Object.fromEntries(
+              Object.entries(rawBucket.subscribers ?? {}).filter(([, s]) =>
+                isAfterVaultClear(s?.updatedAt),
+              ),
+            ),
+            readings: Object.fromEntries(
+              Object.entries(rawBucket.readings ?? {}).filter(([, r]) =>
+                isAfterVaultClear(r?.recordedAt),
+              ),
+            ),
+            receipts: Object.fromEntries(
+              Object.entries(rawBucket.receipts ?? {}).filter(([, rc]) =>
+                isAfterVaultClear(rc?.paidAt),
+              ),
+            ),
+            alerts: Object.fromEntries(
+              Object.entries(rawBucket.alerts ?? {}).filter(([, al]) =>
+                isAfterVaultClear(al?.createdAt),
+              ),
+            ),
+            payments: Object.fromEntries(
+              Object.entries(rawBucket.payments ?? {}).filter(([, p]) =>
+                isAfterVaultClear(p?.paidAt),
+              ),
+            ),
+            ledger: Object.fromEntries(
+              Object.entries(rawBucket.ledger ?? {}).filter(([, l]) =>
+                isAfterVaultClear(l?.date || l?.createdAt),
+              ),
+            ),
+          }
+        : rawBucket;
       const stationCollectors =
         codeRec.role === 'manager' || codeRec.role === 'accountant'
           ? codes.filter(
@@ -1296,6 +1347,19 @@ export async function loadStaffVaultFromFirestore(
               createdAt: c.createdAt,
               updatedAt: c.updatedAt || c.createdAt,
             }));
+      const fallbackClearCutoff =
+        stationDoc &&
+        stationDoc.foundationalExcelUploaded === false &&
+        stationDoc.foundationalClearedAt &&
+        (!stationDoc.foundationalExcelUploadedAt ||
+          String(stationDoc.foundationalClearedAt) >= String(stationDoc.foundationalExcelUploadedAt))
+          ? String(stationDoc.foundationalClearedAt)
+          : '';
+      const filteredFallbackSubs = fallbackClearCutoff
+        ? fsSubs.filter(
+            (s) => Boolean(String(s.updatedAt ?? '').trim()) && String(s.updatedAt ?? '') > fallbackClearCutoff,
+          )
+        : fsSubs;
       return {
         access: codeDoc,
         station: stationDoc ?? {
@@ -1313,7 +1377,7 @@ export async function loadStaffVaultFromFirestore(
           updatedAt: codeDoc.updatedAt,
         },
         collectors: collectorsOut,
-        subscribers: fsSubs,
+        subscribers: filteredFallbackSubs,
         readings: [],
         receipts: [],
         alerts: [],
@@ -1358,16 +1422,35 @@ export async function loadStaffVaultFromFirestore(
       data.stationDataJson || '{}',
     ) as RawStationBucket;
 
-    const rawSubscribers = Object.values(bucket.subscribers ?? {});
-    const readings = Object.values(bucket.readings ?? {}).sort((a, b) =>
-      compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
+    const vaultClearCutoff =
+      station.foundationalExcelUploaded === false &&
+      station.foundationalClearedAt &&
+      (!station.foundationalExcelUploadedAt ||
+        String(station.foundationalClearedAt) >= String(station.foundationalExcelUploadedAt))
+        ? String(station.foundationalClearedAt)
+        : '';
+    const isAfterVaultClear = (ts?: string) =>
+      !vaultClearCutoff ||
+      (Boolean(String(ts ?? '').trim()) && String(ts ?? '') > vaultClearCutoff);
+
+    const rawSubscribers = Object.values(bucket.subscribers ?? {}).filter((s) =>
+      isAfterVaultClear(s?.updatedAt),
     );
-    const receipts = Object.values(bucket.receipts ?? {}).sort((a, b) =>
-      compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
-    );
-    const alerts = Object.values(bucket.alerts ?? {}).sort((a, b) =>
-      compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
-    );
+    const readings = Object.values(bucket.readings ?? {})
+      .filter((r) => isAfterVaultClear(r?.recordedAt))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.recordedAt, b.recordedAt, undefined, undefined, a.id, b.id),
+      );
+    const receipts = Object.values(bucket.receipts ?? {})
+      .filter((rc) => isAfterVaultClear(rc?.paidAt))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
+      );
+    const alerts = Object.values(bucket.alerts ?? {})
+      .filter((al) => isAfterVaultClear(al?.createdAt))
+      .sort((a, b) =>
+        compareChronologicalAsc(a.createdAt, b.createdAt, undefined, undefined, a.id, b.id),
+      );
     const expenses = Object.values(bucket.expenses ?? {}).sort((a, b) =>
       compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
     );
@@ -1377,12 +1460,12 @@ export async function loadStaffVaultFromFirestore(
       compareChronologicalAsc(a.updatedAt, b.updatedAt, undefined, undefined, a.collectorCode, b.collectorCode),
     );
     const payments = Object.values(bucket.payments ?? {})
-      .filter((p) => !p.isTest)
+      .filter((p) => !p.isTest && isAfterVaultClear(p?.paidAt))
       .sort((a, b) =>
         compareChronologicalAsc(a.paidAt, b.paidAt, getRecordReceiptSeq(a), getRecordReceiptSeq(b), a.id, b.id),
       );
     const ledger = Object.values(bucket.ledger ?? {})
-      .filter((l) => !l.isTest)
+      .filter((l) => !l.isTest && isAfterVaultClear(l?.date || l?.createdAt))
       .sort((a, b) =>
         compareChronologicalAsc(a.date || a.createdAt, b.date || b.createdAt, undefined, undefined, a.id, b.id),
       );
@@ -1997,22 +2080,41 @@ export async function mergeCloudActivityIntoAdminBackup(
         }
 
         const rawBucket = stripPhotosFromStationBucket(nextStationData[stationId] ?? {});
-        const readingsMap: Record<string, MeterReading> = { ...(rawBucket.readings ?? {}) };
+        const isPostBackupClear = (ts?: string) =>
+          !clearedMoreRecently || (Boolean(String(ts ?? '').trim()) && String(ts ?? '') > latestClr);
+
+        const readingsMap: Record<string, MeterReading> = {};
+        for (const [k, r] of Object.entries(rawBucket.readings ?? {})) {
+          if (r && isPostBackupClear(r.recordedAt)) {
+            readingsMap[k] = r;
+          }
+        }
         for (const r of activity.readings) {
-          if (!readingsMap[r.id]) {
+          if (!readingsMap[r.id] && isPostBackupClear(r.recordedAt)) {
             readingsMap[r.id] = { ...r, syncStatus: 'synced' };
           }
         }
 
-        const receiptsMap: Record<string, PaymentReceipt> = { ...(rawBucket.receipts ?? {}) };
+        const receiptsMap: Record<string, PaymentReceipt> = {};
+        for (const [k, rc] of Object.entries(rawBucket.receipts ?? {})) {
+          if (rc && isPostBackupClear(rc.paidAt)) {
+            receiptsMap[k] = rc;
+          }
+        }
         for (const rc of activity.receipts) {
-          if (!receiptsMap[rc.id]) {
+          if (!receiptsMap[rc.id] && isPostBackupClear(rc.paidAt)) {
             receiptsMap[rc.id] = { ...rc, syncStatus: 'synced' };
           }
         }
 
-        const alertsMap: Record<string, ManagerAlert> = { ...(rawBucket.alerts ?? {}) };
+        const alertsMap: Record<string, ManagerAlert> = {};
+        for (const [k, al] of Object.entries(rawBucket.alerts ?? {})) {
+          if (al && isPostBackupClear(al.createdAt)) {
+            alertsMap[k] = al;
+          }
+        }
         for (const al of activity.alerts) {
+          if (!isPostBackupClear(al.createdAt)) continue;
           const existing = alertsMap[al.id];
           if (!existing) {
             alertsMap[al.id] = { ...al, syncStatus: 'synced' };
@@ -2037,7 +2139,7 @@ export async function mergeCloudActivityIntoAdminBackup(
           baseSubsMap = {};
           if (fsSubscribers) {
             for (const sub of fsSubscribers) {
-              if (!latestClr || String(sub.updatedAt ?? '') > latestClr) {
+              if (isPostBackupClear(sub.updatedAt)) {
                 baseSubsMap[sub.id] = sub;
               }
             }
@@ -2058,20 +2160,20 @@ export async function mergeCloudActivityIntoAdminBackup(
 
         const paymentsMap: Record<string, StationPaymentRecord> = {};
         for (const [k, v] of Object.entries(rawBucket.payments ?? {})) {
-          if (v && !v.isTest) paymentsMap[k] = v;
+          if (v && !v.isTest && isPostBackupClear(v.paidAt)) paymentsMap[k] = v;
         }
         for (const p of activity.payments) {
-          if (!p.isTest) {
+          if (!p.isTest && isPostBackupClear(p.paidAt)) {
             paymentsMap[p.id] = { ...p, syncStatus: 'synced' };
           }
         }
 
         const ledgerMap: Record<string, LedgerEntry> = {};
         for (const [k, v] of Object.entries(rawBucket.ledger ?? {})) {
-          if (v && !v.isTest) ledgerMap[k] = v;
+          if (v && !v.isTest && isPostBackupClear(v.date || v.createdAt)) ledgerMap[k] = v;
         }
         for (const l of activity.ledger) {
-          if (!l.isTest) {
+          if (!l.isTest && isPostBackupClear(l.date || l.createdAt)) {
             ledgerMap[l.id] = { ...l, syncStatus: 'synced' };
           }
         }

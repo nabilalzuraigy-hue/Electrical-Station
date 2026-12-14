@@ -66,10 +66,29 @@ export function buildArabicInvoiceMessage(params: {
   return `استهلكت ${params.consumptionKwh.toFixed(0)} ك للقراءة ${Math.round(params.currentReading)} المتأخرات ${Math.round(params.previousDebtYer)} ريال الرصيد عليكم ${Math.round(params.totalDueYer)} ريال`;
 }
 
+export function normalizeSmsPhone(phone?: string): string {
+  const digits = String(phone ?? '').replace(/[^0-9]/g, '');
+  if (!digits || /^0+$/.test(digits)) return '';
+  if (digits.startsWith('00967') && digits.length >= 14) {
+    return digits.slice(5);
+  }
+  if (digits.startsWith('967') && digits.length >= 12) {
+    return digits.slice(3);
+  }
+  if (digits.length < 7) return '';
+  return digits;
+}
+
 export function getSmsInvoiceUrl(phone: string, message: string): string {
-  const digits = (phone || '').replace(/[^0-9]/g, '');
-  const cleanPhone = digits.startsWith('967') && digits.length > 9 ? digits.slice(3) : digits;
-  return `sms:${cleanPhone}?body=${encodeURIComponent(message)}`;
+  const cleanPhone = normalizeSmsPhone(phone);
+  const encodedBody = encodeURIComponent(message || '');
+  const isIos =
+    typeof navigator !== 'undefined' && /iPad|iPhone|iPod/i.test(navigator.userAgent);
+  if (!cleanPhone) {
+    return isIos ? `sms:&body=${encodedBody}` : `sms:?body=${encodedBody}`;
+  }
+  const sep = isIos ? '&' : '?';
+  return `sms:${cleanPhone}${sep}body=${encodedBody}`;
 }
 
 export async function compressImageUnder150Kb(

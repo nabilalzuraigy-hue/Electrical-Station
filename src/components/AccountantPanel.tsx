@@ -34,6 +34,7 @@ import {
   mergeLedgerLists,
   mergePaymentLists,
   recordManualPayment,
+  saveStationAccountingLocal,
   setAccountantPasswordBySelf,
   sortSubscribersByRule0,
   subscribeAccountingRealtime,
@@ -355,13 +356,38 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
       state.station.foundationalClearedAt
     ) {
       const cutoff = String(state.station.foundationalClearedAt);
-      setPayments((prev) => prev.filter((p) => String(p.paidAt ?? '') > cutoff));
+      const upAt = String(state.station.foundationalExcelUploadedAt ?? '');
+      if (upAt && upAt > cutoff) return;
+      const filteredPayments = (state.payments ?? []).filter(
+        (p) => Boolean(p.paidAt) && String(p.paidAt) > cutoff,
+      );
+      const filteredLedger = (state.ledger ?? []).filter((l) => {
+        const ts = String(l.date || l.createdAt || '');
+        return Boolean(ts) && ts > cutoff;
+      });
+      setPayments((prev) =>
+        prev.filter((p) => Boolean(p.paidAt) && String(p.paidAt) > cutoff),
+      );
       setLedgerEntries((prev) =>
-        prev.filter((l) => String(l.date || l.createdAt || '') > cutoff),
+        prev.filter((l) => {
+          const ts = String(l.date || l.createdAt || '');
+          return Boolean(ts) && ts > cutoff;
+        }),
       );
       lastAccSyncSigRef.current = '';
+      void saveStationAccountingLocal(state.station.stationId, {
+        payments: filteredPayments,
+        ledger: filteredLedger,
+      });
     }
-  }, [state.station.foundationalClearedAt, state.station.foundationalExcelUploaded]);
+  }, [
+    state.station.stationId,
+    state.station.foundationalClearedAt,
+    state.station.foundationalExcelUploaded,
+    state.station.foundationalExcelUploadedAt,
+    state.payments,
+    state.ledger,
+  ]);
 
   const accShortName =
     stripOfficeRoleSuffix(accProfile.name) || 'حامد الردمي';

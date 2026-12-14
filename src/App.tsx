@@ -47,7 +47,9 @@ import {
   countPendingAccountingLocal,
   saveStationAccountingLocal,
 } from './lib/accountant';
-import { processPendingMatchQueue } from './lib/silentMatchQueue';
+import { clearStationAlertsHistory } from './lib/alertsHistory';
+import { clearLocalMeterPhotos } from './lib/localMeterPhotos';
+import { clearStationMatchCaches, processPendingMatchQueue } from './lib/silentMatchQueue';
 import {
   applyTariffSettingsToState,
   clearSilentSyncRetryTimer,
@@ -470,6 +472,11 @@ function StationWorkspace() {
             payments: clearedPayments,
             ledger: clearedLedger,
           });
+          void Promise.all([
+            clearStationAlertsHistory(clearedStationId).catch(() => {}),
+            clearLocalMeterPhotos(clearedStationId).catch(() => {}),
+            clearStationMatchCaches(clearedStationId).catch(() => {}),
+          ]);
           setCloudSyncTick((t) => t + 1);
         }
       },

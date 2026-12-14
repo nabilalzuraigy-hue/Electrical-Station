@@ -131,3 +131,18 @@ export async function appendAlertsHistory(
 
   return allSorted.filter((e) => e.stationId === stationId);
 }
+
+export async function clearStationAlertsHistory(stationId: string): Promise<void> {
+  if (!stationId) return;
+  const lsFiltered = readLocalStorageHistory().filter((e) => e && e.stationId !== stationId);
+  writeLocalStorageHistory(lsFiltered);
+  try {
+    const val = await idbGet<AlertHistoryEntry[]>(ALERTS_HISTORY_STORAGE_KEY);
+    if (Array.isArray(val)) {
+      const idbFiltered = val.filter((e) => e && e.stationId !== stationId);
+      await idbSet(ALERTS_HISTORY_STORAGE_KEY, idbFiltered).catch(() => {});
+    }
+  } catch {
+    // Non-blocking
+  }
+}

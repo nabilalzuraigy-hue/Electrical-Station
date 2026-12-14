@@ -74,3 +74,8 @@ export async function markLocalMeterPhotosSent(
   await idbSet(photosKey(stationId), next);
   return next;
 }
+
+export async function clearLocalMeterPhotos(stationId: string): Promise<void> {
+  if (!stationId) return;
+  await idbSet(photosKey(stationId), []).catch(() => {});
+}

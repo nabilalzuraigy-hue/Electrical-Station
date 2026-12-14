@@ -6,6 +6,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -23,6 +24,9 @@ import {
 import { idbGet, idbSet } from './indexedDbCache';
 import { cloudAdminSyncStationState } from './cloudAdminStore';
 import { resetLocalReceiptCounter } from './receiptSequence';
+import { clearStationAlertsHistory } from './alertsHistory';
+import { clearLocalMeterPhotos } from './localMeterPhotos';
+import { clearStationMatchCaches } from './silentMatchQueue';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise((resolve) => {
@@ -1677,11 +1681,20 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     }
   }
 
-  // 2. Update local cloud vault, receipt counter, station IDB state, and accounting IDB cache immediately
+  // 2. Update local cloud vault, receipt counter, station IDB state, photos, match caches, alerts history, and accounting IDB cache immediately
   resetLocalReceiptCounter(safeStationId);
   await withTimeout(
     cloudAdminSyncStationState({ station: nextStation, subscribers: [], clearAllActivity: true }).catch(() => {}),
     3000,
+    undefined,
+  );
+  await withTimeout(
+    Promise.all([
+      clearStationAlertsHistory(safeStationId).catch(() => {}),
+      clearLocalMeterPhotos(safeStationId).catch(() => {}),
+      clearStationMatchCaches(safeStationId).catch(() => {}),
+    ]),
+    2500,
     undefined,
   );
   try {
@@ -1694,22 +1707,20 @@ export async function deleteFoundationalSubscribersFromStation(params: {
       2500,
       null,
     );
-    if (cached) {
-      await withTimeout(
-        idbSet(`station_state_v3_${safeStationId}`, {
-          ...cached,
-          station: nextStation,
-          subscribers: [],
-          readings: [],
-          receipts: [],
-          payments: [],
-          ledger: [],
-          alerts: [],
-        }),
-        2500,
-        undefined,
-      );
-    }
+    await withTimeout(
+      idbSet(`station_state_v3_${safeStationId}`, {
+        ...(cached ?? {}),
+        station: nextStation,
+        subscribers: [],
+        readings: [],
+        receipts: [],
+        payments: [],
+        ledger: [],
+        alerts: [],
+      }),
+      2500,
+      undefined,
+    );
     await withTimeout(
       Promise.all([
         idbSet(`station_payments_v1_${safeStationId}`, []),
@@ -1722,13 +1733,14 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     // Non-blocking
   }
 
-  // 3. Firestore cleanup: MUST flip foundationalExcelUploaded=false BEFORE subcollection deletes,
-  // then wipe all 7 subcollections in parallel batches within a bounded timeout so UI never hangs.
+  // 3. Firestore cleanup: MUST flip foundationalExcelUploaded=false BEFORE subcollection deletes
+  // so Firestore rules `isStationFoundationalCleared(stationId)` evaluates true, then wipe all
+  // 7 subcollections in multi-pass server loops until completely empty.
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       await withTimeout(
         (async () => {
-          await writeManagerStationLifecycleFlags({
+          const flagsSaved = await writeManagerStationLifecycleFlags({
             station: nextStation,
             managerCode: mgrCode,
             flags: {
@@ -1740,6 +1752,20 @@ export async function deleteFoundationalSubscribersFromStation(params: {
             },
             throwOnError: false,
           });
+          if (!flagsSaved) {
+            await writeManagerStationLifecycleFlags({
+              station: nextStation,
+              managerCode: mgrCode,
+              flags: {
+                officialModeStarted: Boolean(nextStation.officialModeStarted),
+                testModeCleared: Boolean(nextStation.testModeCleared),
+                foundationalExcelUploaded: false,
+                clearFoundationalUploadedAt: true,
+                foundationalClearedAt: nowIso,
+              },
+              throwOnError: false,
+            });
+          }
 
           await setDoc(
             doc(db, 'stations', safeStationId, 'settings', 'receiptCounter'),
@@ -1752,33 +1778,65 @@ export async function deleteFoundationalSubscribersFromStation(params: {
             { merge: true },
           ).catch(() => {});
 
-          const subCols = ['subscribers', 'readings', 'receipts', 'payments', 'ledger', 'alerts', 'meterMatches'];
+          const subCols = [
+            'subscribers',
+            'readings',
+            'receipts',
+            'payments',
+            'ledger',
+            'alerts',
+            'meterMatches',
+          ];
           await Promise.all(
             subCols.map(async (colName) => {
-              const snap = await withTimeout(
-                getDocs(collection(db, 'stations', safeStationId, colName)),
-                3500,
-                null,
-              );
-              if (!snap || snap.empty) return;
-              const DEL_BATCH = 350;
-              for (let i = 0; i < snap.docs.length; i += DEL_BATCH) {
-                const slice = snap.docs.slice(i, i + DEL_BATCH);
-                const batch = writeBatch(db);
-                slice.forEach((d) => batch.delete(d.ref));
-                const ok = await withTimeout(batch.commit().then(() => true), 4000, false);
-                if (!ok) {
-                  await withTimeout(
-                    Promise.all(slice.map((d) => deleteDoc(d.ref).catch(() => {}))),
-                    2500,
-                    undefined,
+              const colRef = collection(db, 'stations', safeStationId, colName);
+              for (let pass = 0; pass < 5; pass++) {
+                const serverSnap = await withTimeout(
+                  getDocsFromServer(colRef),
+                  6000,
+                  null,
+                );
+                const snap =
+                  serverSnap ??
+                  (await withTimeout(getDocs(colRef), 4000, null));
+                if (!snap || snap.empty) break;
+
+                let anyDeleted = false;
+                const DEL_BATCH = 350;
+                for (let i = 0; i < snap.docs.length; i += DEL_BATCH) {
+                  const slice = snap.docs.slice(i, i + DEL_BATCH);
+                  const batch = writeBatch(db);
+                  slice.forEach((d) => batch.delete(d.ref));
+                  const ok = await withTimeout(
+                    batch.commit().then(() => true),
+                    6000,
+                    false,
                   );
+                  if (ok) {
+                    anyDeleted = true;
+                  } else {
+                    const individualResults = await withTimeout(
+                      Promise.all(
+                        slice.map((d) =>
+                          deleteDoc(d.ref)
+                            .then(() => true)
+                            .catch(() => false),
+                        ),
+                      ),
+                      5000,
+                      [] as boolean[],
+                    );
+                    if (individualResults.some(Boolean)) {
+                      anyDeleted = true;
+                    }
+                  }
                 }
+                if (!anyDeleted) break;
               }
             }),
           );
         })(),
-        7500,
+        35000,
         undefined,
       );
     } catch {

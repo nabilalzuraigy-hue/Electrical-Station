@@ -50,11 +50,13 @@ import {
   formatKwh,
   formatYer,
   getSmsInvoiceUrl,
+  normalizeSmsPhone,
 } from '../lib/formatters';
 import {
   fetchStationAccountingInitial,
   mergeLedgerLists,
   mergePaymentLists,
+  saveStationAccountingLocal,
   subscribeAccountingRealtime,
 } from '../lib/accountant';
 import {
@@ -235,7 +237,15 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   const [cashPaidInput, setCashPaidInput] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
   const [selectedSmsType, setSelectedSmsType] = useState<'reading' | 'payment' | 'reminder'>('reading');
+  const [smsDraftText, setSmsDraftText] = useState('');
   const [copiedInvoice, setCopiedInvoice] = useState(false);
+  const [lastSavedSmsPrompt, setLastSavedSmsPrompt] = useState<{
+    subscriberName: string;
+    phone: string;
+    message: string;
+    kindLabel: string;
+  } | null>(null);
+  const [copiedSavedSms, setCopiedSavedSms] = useState(false);
   const [activeDetailTab, setActiveDetailTab] = useState<'reading' | 'invoice' | 'payment' | 'messages'>('reading');
   const [photoOptionsOpen, setPhotoOptionsOpen] = useState(false);
   const [receiptsAccordionOpen, setReceiptsAccordionOpen] = useState(false);
@@ -426,13 +436,39 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       state.station.foundationalClearedAt
     ) {
       const cutoff = String(state.station.foundationalClearedAt);
-      setCollectorPayments((prev) => prev.filter((p) => String(p.paidAt ?? '') > cutoff));
+      const upAt = String(state.station.foundationalExcelUploadedAt ?? '');
+      if (upAt && upAt > cutoff) return;
+      const filteredPayments = (state.payments ?? []).filter(
+        (p) => Boolean(p.paidAt) && String(p.paidAt) > cutoff,
+      );
+      const filteredLedger = (state.ledger ?? []).filter((l) => {
+        const ts = String(l.date || l.createdAt || '');
+        return Boolean(ts) && ts > cutoff;
+      });
+      setCollectorPayments((prev) =>
+        prev.filter((p) => Boolean(p.paidAt) && String(p.paidAt) > cutoff),
+      );
       setCollectorLedger((prev) =>
-        prev.filter((l) => String(l.date || l.createdAt || '') > cutoff),
+        prev.filter((l) => {
+          const ts = String(l.date || l.createdAt || '');
+          return Boolean(ts) && ts > cutoff;
+        }),
       );
       lastCollectorSyncSigRef.current = '';
+      setLastSavedSmsPrompt(null);
+      void saveStationAccountingLocal(state.station.stationId, {
+        payments: filteredPayments,
+        ledger: filteredLedger,
+      });
     }
-  }, [state.station.foundationalClearedAt, state.station.foundationalExcelUploaded]);
+  }, [
+    state.station.stationId,
+    state.station.foundationalClearedAt,
+    state.station.foundationalExcelUploaded,
+    state.station.foundationalExcelUploadedAt,
+    state.payments,
+    state.ledger,
+  ]);
 
   useEffect(() => {
     if (mergedCollectorPayments.length === 0 && mergedCollectorLedger.length === 0) return;
@@ -815,6 +851,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
 
   const selectSubscriber = (sub: Subscriber) => {
     setSelectedSubscriberId(sub.id);
+    setLastSavedSmsPrompt(null);
     resetReadingWorkspace();
   };
 
@@ -1267,6 +1304,31 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
       })
     : '';
 
+  useEffect(() => {
+    setSmsDraftText(smsMessageText);
+  }, [smsMessageText, selectedSubscriberId, selectedSmsType]);
+
+  const activeSmsText = smsDraftText.trim() || smsMessageText;
+
+  const paymentTabSmsText = selectedSubscriber
+    ? buildArabicInvoiceMessage({
+        subscriberName: selectedSubscriber.subscriberName,
+        meterNumber: selectedSubscriber.meterNumber,
+        previousReading: smsPrevReading,
+        currentReading: smsCurrReading,
+        consumptionKwh: smsConsumptionKwh,
+        currentBillYer: smsCurrentBillYer,
+        previousDebtYer: smsArrearsBeforeReadingYer,
+        totalDueYer: smsReadingTotalDueYer,
+        paidYer: isViewingLatestSavedReading
+          ? alreadyPaidOnLatestYer + cashPaidYer
+          : cashPaidYer,
+        remainingBalanceYer: smsRemainingBalanceYer,
+        stationName: state.station.stationName,
+        messageType: 'payment',
+      })
+    : '';
+
   const selectedSubscriberBreakdown = useMemo(() => {
     if (!selectedSubscriber) return null;
     return computeSubscriberArrearsBreakdown({
@@ -1418,6 +1480,29 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     onUpdateStateRef.current(nextLocalState);
 
     if (options?.closeImmediately) {
+      if (permissions.canSendInvoices) {
+        const savedSmsMsg = buildArabicInvoiceMessage({
+          subscriberName: targetSub.subscriberName,
+          meterNumber: targetSub.meterNumber,
+          previousReading: targetSub.previousReading,
+          currentReading: targetSub.currentReading,
+          consumptionKwh: Math.max(0, targetSub.currentReading - targetSub.previousReading),
+          currentBillYer: latestApprovedForSelected?.currentBillYer ?? 0,
+          previousDebtYer: latestApprovedForSelected?.previousDebtYer ?? targetSub.previousDebtYer,
+          totalDueYer: latestApprovedForSelected?.totalDueYer ?? targetSub.previousDebtYer,
+          paidYer: paidAmount,
+          remainingBalanceYer: nextBalance,
+          stationName: nextLocalState.station.stationName,
+          messageType: 'payment',
+        });
+        setCopiedSavedSms(false);
+        setLastSavedSmsPrompt({
+          subscriberName: targetSub.subscriberName,
+          phone: targetSub.phone || '',
+          message: savedSmsMsg,
+          kindLabel: `تم حفظ سند السداد (${formatCompactYer(paidAmount)})`,
+        });
+      }
       closeSubscriberWorkspace();
     } else {
       setCashPaidInput('');
@@ -1825,6 +1910,35 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
         setSelectedSmsType(cashToApply > 0 ? 'payment' : 'reading');
       }
     } else {
+      if (permissions.canSendInvoices) {
+        const msgType: 'reading' | 'payment' = cashToApply > 0 ? 'payment' : 'reading';
+        const savedSmsMsg = buildArabicInvoiceMessage({
+          subscriberName: targetSub.subscriberName,
+          meterNumber: targetSub.meterNumber,
+          previousReading: currentBaseline,
+          currentReading: enteredReadingVal,
+          consumptionKwh: computedConsumption,
+          currentBillYer: computedBill,
+          previousDebtYer: debtBeforeReading,
+          totalDueYer: computedTotalDue,
+          paidYer: cashToApply > 0 ? cashToApply : undefined,
+          remainingBalanceYer: requiresManagerApproval
+            ? debtAfterCashOnly
+            : effectiveRemainingAfterSave,
+          stationName: nextLocalState.station.stationName,
+          messageType: msgType,
+        });
+        setCopiedSavedSms(false);
+        setLastSavedSmsPrompt({
+          subscriberName: targetSub.subscriberName,
+          phone: targetSub.phone || '',
+          message: savedSmsMsg,
+          kindLabel:
+            cashToApply > 0
+              ? `تم اعتماد القراءة (${enteredReadingVal}) وحفظ السداد (${formatCompactYer(cashToApply)})`
+              : `تم اعتماد القراءة (${enteredReadingVal}) بنجاح`,
+        });
+      }
       closeSubscriberWorkspace();
     }
 
@@ -2129,8 +2243,8 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
   };
 
   const copyInvoice = async () => {
-    if (!smsMessageText) return;
-    await navigator.clipboard.writeText(smsMessageText);
+    if (!activeSmsText) return;
+    await navigator.clipboard.writeText(activeSmsText);
     setCopiedInvoice(true);
     setTimeout(() => setCopiedInvoice(false), 2000);
   };
@@ -2261,6 +2375,52 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
               </div>
             </div>
           </div>
+
+          {/* تنبيه جاهز لإرسال رسالة SMS للمشترك مباشرة بعد الحفظ والإغلاق */}
+          {lastSavedSmsPrompt && permissions.canSendInvoices && (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-emerald-950">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span className="truncate">
+                    {lastSavedSmsPrompt.kindLabel} — {lastSavedSmsPrompt.subscriberName}
+                  </span>
+                </div>
+                <p className="text-xs text-emerald-900/90 leading-relaxed break-words">
+                  {lastSavedSmsPrompt.message}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href={getSmsInvoiceUrl(lastSavedSmsPrompt.phone, lastSavedSmsPrompt.message)}
+                  className="min-h-[40px] px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>إرسال SMS الآن</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(lastSavedSmsPrompt.message);
+                    setCopiedSavedSms(true);
+                    setTimeout(() => setCopiedSavedSms(false), 2000);
+                  }}
+                  className="min-h-[40px] px-3 py-2 bg-white border border-emerald-300 hover:bg-emerald-100/60 text-emerald-900 text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{copiedSavedSms ? 'تم النسخ' : 'نسخ'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLastSavedSmsPrompt(null)}
+                  className="p-2 text-emerald-800 hover:bg-emerald-100 rounded-xl cursor-pointer"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* البحث + فلتر الشوارع + قائمة المشتركين فقط */}
           <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
@@ -2920,7 +3080,19 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                 <CheckCircle2 className="w-4 h-4 text-emerald-700" />
                                 تم اعتماد القراءة ({activeApprovedSession.currentReading}) وحساب الفاتورة.
                               </span>
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {permissions.canSendInvoices && (
+                                  <a
+                                    href={getSmsInvoiceUrl(
+                                      selectedSubscriber.phone || '',
+                                      activeSmsText,
+                                    )}
+                                    className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <MessageSquare className="w-3.5 h-3.5" />
+                                    <span>إرسال SMS</span>
+                                  </a>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => setActiveDetailTab('invoice')}
@@ -3079,6 +3251,29 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                           )}
                         </>
                       )}
+
+                      {permissions.canSendInvoices && (
+                        <div className="pt-2 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <a
+                            href={getSmsInvoiceUrl(
+                              selectedSubscriber.phone || '',
+                              activeSmsText,
+                            )}
+                            className="min-h-[44px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <MessageSquare className="w-4 h-4" />
+                            <span>إرسال الفاتورة SMS</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={copyInvoice}
+                            className="min-h-[44px] px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Copy className="w-4 h-4" />
+                            <span>{copiedInvoice ? 'تم النسخ' : 'نسخ نص الفاتورة'}</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -3137,6 +3332,26 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                               .
                             </p>
                           )}
+
+                          {permissions.canSendInvoices && (
+                            <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs text-slate-500">
+                                {normalizeSmsPhone(selectedSubscriber.phone)
+                                  ? `رقم المشترك: ${normalizeSmsPhone(selectedSubscriber.phone)}`
+                                  : 'لا يوجد رقم مسجل — يمكنك اختيار المستلم من تطبيق الرسائل'}
+                              </span>
+                              <a
+                                href={getSmsInvoiceUrl(
+                                  selectedSubscriber.phone || '',
+                                  paymentTabSmsText,
+                                )}
+                                className="min-h-[42px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl inline-flex items-center gap-2 cursor-pointer"
+                              >
+                                <MessageSquare className="w-4 h-4" />
+                                <span>إرسال رسالة السداد SMS</span>
+                              </a>
+                            </div>
+                          )}
                         </>
                       ) : (
                         <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
@@ -3187,27 +3402,26 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                             </button>
                           </div>
 
-                          <p className="text-xs sm:text-sm text-slate-800 leading-relaxed bg-slate-50 border border-slate-200 rounded-xl p-3 whitespace-pre-line">
-                            {smsMessageText}
-                          </p>
+                          <textarea
+                            rows={3}
+                            value={smsDraftText}
+                            onChange={(e) => setSmsDraftText(e.target.value)}
+                            className="w-full text-xs sm:text-sm text-slate-800 leading-relaxed bg-slate-50 border border-slate-200 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                          />
+
+                          {!normalizeSmsPhone(selectedSubscriber.phone) && (
+                            <p className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+                              لا يوجد رقم هاتف مسجل لهذا المشترك — سيفتح تطبيق الرسائل بالنص جاهزاً لتحديد الرقم يدوياً.
+                            </p>
+                          )}
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <a
-                              href={
-                                selectedSubscriber.phone?.trim()
-                                  ? getSmsInvoiceUrl(selectedSubscriber.phone, smsMessageText)
-                                  : undefined
-                              }
-                              onClick={(e) => {
-                                if (!selectedSubscriber.phone?.trim()) {
-                                  e.preventDefault();
-                                }
-                              }}
-                              className={`min-h-[46px] px-4 py-2 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 ${
-                                selectedSubscriber.phone?.trim()
-                                  ? 'bg-slate-900 hover:bg-slate-800 cursor-pointer'
-                                  : 'bg-slate-400 cursor-not-allowed'
-                              }`}
+                              href={getSmsInvoiceUrl(
+                                selectedSubscriber.phone || '',
+                                activeSmsText,
+                              )}
+                              className="min-h-[46px] px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
                             >
                               <MessageSquare className="w-4 h-4" />
                               إرسال رسالة SMS
@@ -3264,11 +3478,31 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                   <th className="py-2.5 px-3 font-bold">المبلغ المقبوض</th>
                                   <th className="py-2.5 px-3 font-bold">المتبقي بعد السداد</th>
                                   <th className="py-2.5 px-3 font-bold">المحصّل</th>
+                                  {permissions.canSendInvoices && (
+                                    <th className="py-2.5 px-3 font-bold">رسالة SMS</th>
+                                  )}
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
                                 {myCollectorReceipts.slice(-100).map((rc) => {
                                   const isReversed = reversedPaymentIds.has(rc.id);
+                                  const rcSub = effectiveSubscribers.find(
+                                    (s) => s.id === rc.subscriberId,
+                                  );
+                                  const rcSmsText = buildArabicInvoiceMessage({
+                                    subscriberName: rc.subscriberName,
+                                    meterNumber: rc.meterNumber,
+                                    previousReading: rcSub?.previousReading ?? 0,
+                                    currentReading: rcSub?.currentReading ?? 0,
+                                    consumptionKwh: 0,
+                                    currentBillYer: 0,
+                                    previousDebtYer: rcSub?.previousDebtYer ?? rc.remainingBalanceYer,
+                                    totalDueYer: rc.amountPaidYer + rc.remainingBalanceYer,
+                                    paidYer: rc.amountPaidYer,
+                                    remainingBalanceYer: rc.remainingBalanceYer,
+                                    stationName: state.station.stationName,
+                                    messageType: 'payment',
+                                  });
                                   return (
                                     <tr
                                       key={rc.id}
@@ -3310,13 +3544,28 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
                                       <td className="py-2.5 px-3 text-xs font-semibold text-teal-800">
                                         {rc.collectorName || resolvedCollectorName}
                                       </td>
+                                      {permissions.canSendInvoices && (
+                                        <td className="py-2.5 px-3 whitespace-nowrap">
+                                          {!isReversed ? (
+                                            <a
+                                              href={getSmsInvoiceUrl(rcSub?.phone || '', rcSmsText)}
+                                              className="min-h-[34px] px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                              <MessageSquare className="w-3 h-3" />
+                                              <span>SMS</span>
+                                            </a>
+                                          ) : (
+                                            <span className="text-[11px] text-slate-400">—</span>
+                                          )}
+                                        </td>
+                                      )}
                                     </tr>
                                   );
                                 })}
                                 {myCollectorReceipts.length === 0 && (
                                   <tr>
                                     <td
-                                      colSpan={6}
+                                      colSpan={permissions.canSendInvoices ? 7 : 6}
                                       className="py-6 text-center text-xs text-slate-500"
                                     >
                                       لم تسجّل أي سندات قبض نقدية لمشتركيك بعد.

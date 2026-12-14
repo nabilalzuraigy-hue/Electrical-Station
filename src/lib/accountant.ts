@@ -410,20 +410,65 @@ export function mergeLedgerLists(
   );
 }
 
+async function loadStationClearCutoffFromIdb(safeId: string): Promise<string> {
+  try {
+    const st = await idbGet<{
+      station?: {
+        foundationalExcelUploaded?: boolean;
+        foundationalClearedAt?: string;
+        foundationalExcelUploadedAt?: string;
+      };
+    }>(`station_state_v3_${safeId}`);
+    const station = st?.station;
+    if (!station || station.foundationalExcelUploaded !== false || !station.foundationalClearedAt) {
+      return '';
+    }
+    const clr = String(station.foundationalClearedAt);
+    const up = String(station.foundationalExcelUploadedAt ?? '');
+    if (up && up > clr) return '';
+    return clr;
+  } catch {
+    return '';
+  }
+}
+
 export async function loadStationAccountingLocal(stationId: string): Promise<{
   payments: StationPaymentRecord[];
   ledger: LedgerEntry[];
   accountants: AccountantProfile[];
 }> {
   const safeId = getSafeId(stationId);
-  const [payments, ledger, accountants] = await Promise.all([
+  const [payments, ledger, accountants, clearCutoff] = await Promise.all([
     idbGet<StationPaymentRecord[]>(`${IDB_PAYMENTS_PREFIX}${safeId}`),
     idbGet<LedgerEntry[]>(`${IDB_LEDGER_PREFIX}${safeId}`),
     idbGet<AccountantProfile[]>(`${IDB_ACCOUNTANTS_PREFIX}${safeId}`),
+    loadStationClearCutoffFromIdb(safeId),
   ]);
+  const rawPayments = payments ?? [];
+  const rawLedger = ledger ?? [];
+  if (!clearCutoff) {
+    return {
+      payments: rawPayments,
+      ledger: rawLedger,
+      accountants: accountants ?? [],
+    };
+  }
+  const filteredPayments = rawPayments.filter(
+    (p) => Boolean(String(p.paidAt ?? '').trim()) && String(p.paidAt ?? '') > clearCutoff,
+  );
+  const filteredLedger = rawLedger.filter((l) => {
+    const ts = String(l.date || l.createdAt || '').trim();
+    return Boolean(ts) && ts > clearCutoff;
+  });
+  if (filteredPayments.length !== rawPayments.length || filteredLedger.length !== rawLedger.length) {
+    void Promise.all([
+      idbSet(`${IDB_PAYMENTS_PREFIX}${safeId}`, filteredPayments),
+      idbSet(`${IDB_LEDGER_PREFIX}${safeId}`, filteredLedger),
+    ]);
+  }
   return {
-    payments: payments ?? [],
-    ledger: ledger ?? [],
+    payments: filteredPayments,
+    ledger: filteredLedger,
     accountants: accountants ?? [],
   };
 }
@@ -3134,10 +3179,20 @@ export function subscribeAccountingRealtime(params: {
             ),
           );
         });
-        void loadStationAccountingLocal(safeStationId).then((local) => {
+        void Promise.all([
+          loadStationAccountingLocal(safeStationId),
+          loadStationClearCutoffFromIdb(safeStationId),
+        ]).then(([local, clearCutoff]) => {
           if (cancelled) return;
-          const merged = mergePaymentLists(list, local.payments);
-          const sig = `${merged.length}:${merged
+          const filteredCloud = clearCutoff
+            ? list.filter(
+                (p) =>
+                  Boolean(String(p.paidAt ?? '').trim()) &&
+                  String(p.paidAt ?? '') > clearCutoff,
+              )
+            : list;
+          const merged = mergePaymentLists(filteredCloud, local.payments);
+          const sig = `${clearCutoff}:${merged.length}:${merged
             .slice(0, 8)
             .map((p) => `${p.id}:${p.syncStatus ?? ''}`)
             .join('|')}`;
@@ -3165,10 +3220,19 @@ export function subscribeAccountingRealtime(params: {
             ),
           );
         });
-        void loadStationAccountingLocal(safeStationId).then((local) => {
+        void Promise.all([
+          loadStationAccountingLocal(safeStationId),
+          loadStationClearCutoffFromIdb(safeStationId),
+        ]).then(([local, clearCutoff]) => {
           if (cancelled) return;
-          const merged = mergeLedgerLists(list, local.ledger);
-          const sig = `${merged.length}:${merged
+          const filteredCloud = clearCutoff
+            ? list.filter((l) => {
+                const ts = String(l.date || l.createdAt || '').trim();
+                return Boolean(ts) && ts > clearCutoff;
+              })
+            : list;
+          const merged = mergeLedgerLists(filteredCloud, local.ledger);
+          const sig = `${clearCutoff}:${merged.length}:${merged
             .slice(0, 8)
             .map((l) => `${l.id}:${l.syncStatus ?? ''}`)
             .join('|')}`;
@@ -3279,44 +3343,56 @@ export async function fetchStationAccountingInitial(
       } | null>,
     ]);
 
+    const clearCutoff = await loadStationClearCutoffFromIdb(safeId);
+    const isAfterPayClear = (p: StationPaymentRecord) =>
+      !clearCutoff ||
+      (Boolean(String(p.paidAt ?? '').trim()) && String(p.paidAt ?? '') > clearCutoff);
+    const isAfterLedClear = (l: LedgerEntry) => {
+      if (!clearCutoff) return true;
+      const ts = String(l.date || l.createdAt || '').trim();
+      return Boolean(ts) && ts > clearCutoff;
+    };
+
     const fsPayments: StationPaymentRecord[] = [];
     pSnap?.forEach((d) => {
-      fsPayments.push(
-        mapFirestorePaymentDoc(
-          d.id,
-          safeId,
-          d.data() as Record<string, unknown>,
-        ),
+      const mapped = mapFirestorePaymentDoc(
+        d.id,
+        safeId,
+        d.data() as Record<string, unknown>,
       );
+      if (isAfterPayClear(mapped)) fsPayments.push(mapped);
     });
-    const serverPayments = (serverData?.payments ?? []).map((p) => ({
-      ...p,
-      serverSynced: true,
-      syncStatus: 'synced' as const,
-    }));
+    const serverPayments = (serverData?.payments ?? [])
+      .map((p) => ({
+        ...p,
+        serverSynced: true,
+        syncStatus: 'synced' as const,
+      }))
+      .filter(isAfterPayClear);
     const payments = mergePaymentLists(
       mergePaymentLists(serverPayments, fsPayments),
-      local.payments,
+      local.payments.filter(isAfterPayClear),
     );
 
     const fsLedger: LedgerEntry[] = [];
     lSnap?.forEach((d) => {
-      fsLedger.push(
-        mapFirestoreLedgerDoc(
-          d.id,
-          safeId,
-          d.data() as Record<string, unknown>,
-        ),
+      const mapped = mapFirestoreLedgerDoc(
+        d.id,
+        safeId,
+        d.data() as Record<string, unknown>,
       );
+      if (isAfterLedClear(mapped)) fsLedger.push(mapped);
     });
-    const serverLedger = (serverData?.ledger ?? []).map((l) => ({
-      ...l,
-      serverSynced: true,
-      syncStatus: 'synced' as const,
-    }));
+    const serverLedger = (serverData?.ledger ?? [])
+      .map((l) => ({
+        ...l,
+        serverSynced: true,
+        syncStatus: 'synced' as const,
+      }))
+      .filter(isAfterLedClear);
     const ledger = mergeLedgerLists(
       mergeLedgerLists(serverLedger, fsLedger),
-      local.ledger,
+      local.ledger.filter(isAfterLedClear),
     );
 
     const accountants: AccountantProfile[] = [];

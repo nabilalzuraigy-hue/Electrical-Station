@@ -4665,9 +4665,20 @@ Return JSON with:
       return;
     }
 
+    const clearCutoff =
+      station.foundationalExcelUploaded === false && station.foundationalClearedAt
+        ? String(station.foundationalClearedAt)
+        : '';
+    const isAfterStationClear = (ts: unknown) => {
+      if (!clearCutoff) return true;
+      const v = typeof ts === 'string' ? ts.trim() : '';
+      return Boolean(v) && v > clearCutoff;
+    };
+
     let syncedCount = 0;
 
     for (const sub of subscribers) {
+      if (!isAfterStationClear(sub?.updatedAt)) continue;
       const subId = normalizeId(sub?.id);
       const existing = findBucketSubscriber(bucket, subId, sub?.meterNumber);
       if (existing) {
@@ -4787,6 +4798,7 @@ Return JSON with:
         return;
       }
       for (const rd of readings) {
+        if (!isAfterStationClear(rd?.recordedAt)) continue;
         const rdId = normalizeId(rd?.id);
         const subId = normalizeId(rd?.subscriberId);
         const sub = findBucketSubscriber(bucket, subId, rd?.meterNumber);
@@ -4919,6 +4931,7 @@ Return JSON with:
       }
       for (const al of alerts) {
         if (al?.alertType === 'manual_edit') continue;
+        if (!isAfterStationClear(al?.createdAt)) continue;
         const alId = normalizeId(al?.id);
         const subId = normalizeId(al?.subscriberId);
         const existingAl = bucket.alerts[alId];
@@ -4992,6 +5005,7 @@ Return JSON with:
         return;
       }
       for (const rc of receipts) {
+        if (!isAfterStationClear(rc?.paidAt)) continue;
         const rcId = normalizeId(rc?.id);
         // Ignore duplicate receipt IDs to prevent double deduction
         const existingRc = bucket.receipts[rcId];
@@ -5504,6 +5518,7 @@ Return JSON with:
       res.status(403).json({ error: 'تسجيل المدفوعات متاح للمحاسب ومدير المحطة.' });
       return;
     }
+    const station = store.stations[req.params.stationId];
     const bucket = getBucket(req.params.stationId);
     if (!bucket.payments) bucket.payments = {};
     if (!bucket.ledger) bucket.ledger = {};
@@ -5512,6 +5527,14 @@ Return JSON with:
     const led = req.body?.ledgerEntry as LedgerEntryServerRecord | undefined;
     if (!p?.id || !p.subscriberId) {
       res.status(400).json({ error: 'بيانات الدفع غير صالحة.' });
+      return;
+    }
+    const clearCutoff =
+      station?.foundationalExcelUploaded === false && station?.foundationalClearedAt
+        ? String(station.foundationalClearedAt)
+        : '';
+    if (clearCutoff && !p.isTest && (!p.paidAt || String(p.paidAt) <= clearCutoff)) {
+      res.json({ ok: true, ignoredPreClear: true });
       return;
     }
 
@@ -5580,6 +5603,7 @@ Return JSON with:
       res.status(403).json({ error: 'القيد العكسي متاح للمحاسب ومدير المحطة فقط.' });
       return;
     }
+    const station = store.stations[req.params.stationId];
     const bucket = getBucket(req.params.stationId);
     if (!bucket.payments) bucket.payments = {};
     if (!bucket.ledger) bucket.ledger = {};
@@ -5588,6 +5612,14 @@ Return JSON with:
     const led = req.body?.ledgerEntry as LedgerEntryServerRecord | undefined;
     if (!revPay?.id || !led?.id) {
       res.status(400).json({ error: 'بيانات القيد العكسي غير مكتملة.' });
+      return;
+    }
+    const clearCutoff =
+      station?.foundationalExcelUploaded === false && station?.foundationalClearedAt
+        ? String(station.foundationalClearedAt)
+        : '';
+    if (clearCutoff && !revPay.isTest && (!revPay.paidAt || String(revPay.paidAt) <= clearCutoff)) {
+      res.json({ ok: true, ignoredPreClear: true });
       return;
     }
     bucket.payments[revPay.id] = revPay;

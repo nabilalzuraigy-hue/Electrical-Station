@@ -46,6 +46,7 @@ import {
   fetchStationAccountingInitial,
   mergeLedgerLists,
   mergePaymentLists,
+  saveStationAccountingLocal,
   subscribeAccountingRealtime,
   syncCorrectedSubscriberBalance,
 } from '../lib/accountant';
@@ -309,13 +310,41 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       state.station.foundationalClearedAt
     ) {
       const cutoff = String(state.station.foundationalClearedAt);
-      setStationPayments((prev) => prev.filter((p) => String(p.paidAt ?? '') > cutoff));
-      setStationLedger((prev) =>
-        prev.filter((l) => String(l.date || l.createdAt || '') > cutoff),
-      );
+      const upAt = String(state.station.foundationalExcelUploadedAt ?? '');
+      if (upAt && upAt > cutoff) return;
+      setStationPayments((prev) => {
+        const filtered = prev.filter((p) => Boolean(p.paidAt) && String(p.paidAt) > cutoff);
+        return filtered.length === prev.length ? prev : filtered;
+      });
+      setStationLedger((prev) => {
+        const filtered = prev.filter((l) => {
+          const ts = String(l.date || l.createdAt || '');
+          return Boolean(ts) && ts > cutoff;
+        });
+        return filtered.length === prev.length ? prev : filtered;
+      });
+      setMeterMatches([]);
+      repairedManagerBalancesRef.current.clear();
+      inFlightManagerSyncRef.current.clear();
       lastReconciledPushSigRef.current = '';
+      void saveStationAccountingLocal(state.station.stationId, {
+        payments: (state.payments ?? []).filter(
+          (p) => Boolean(p.paidAt) && String(p.paidAt) > cutoff,
+        ),
+        ledger: (state.ledger ?? []).filter((l) => {
+          const ts = String(l.date || l.createdAt || '');
+          return Boolean(ts) && ts > cutoff;
+        }),
+      });
     }
-  }, [state.station.foundationalClearedAt, state.station.foundationalExcelUploaded]);
+  }, [
+    state.station.stationId,
+    state.station.foundationalClearedAt,
+    state.station.foundationalExcelUploaded,
+    state.station.foundationalExcelUploadedAt,
+    state.payments,
+    state.ledger,
+  ]);
 
   const mergedPayments = useMemo(
     () =>
@@ -361,6 +390,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   useEffect(() => {
     if (mergedPayments.length === 0 && mergedLedger.length === 0) return;
     const current = mgrStateRef.current;
+    if (current.subscribers.length === 0) return;
     const effectiveMgrCode = (managerCode || current.station.licenseCode || '').trim();
     const origById = new Map(current.subscribers.map((s) => [s.id, s]));
     const changedParts: string[] = [];
