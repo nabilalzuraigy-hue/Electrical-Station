@@ -7,6 +7,16 @@ import type {
   Subscriber,
 } from '../types/station';
 
+export const CYCLE_LABEL_MID = 'دورة منتصف الشهر';
+export const CYCLE_LABEL_END = 'دورة نهاية الشهر';
+export const CYCLE_LABEL_MONTHLY = 'الدورة الشهرية';
+
+export function getCycleDisplayLabel(cycle: OfficialBillingCycle): string {
+  if (cycle === '1-15') return CYCLE_LABEL_MID;
+  if (cycle === '16-30') return CYCLE_LABEL_END;
+  return CYCLE_LABEL_MONTHLY;
+}
+
 export function roundKwh(val: number): number {
   if (!Number.isFinite(val)) return 0;
   return Math.round(val * 100) / 100;
@@ -26,6 +36,18 @@ export function getPreviousMonthKey(monthKey: string): string {
   if (m < 1) {
     m = 12;
     y -= 1;
+  }
+  return `${y}-${String(m).padStart(2, '0')}`;
+}
+
+export function getNextMonthKey(monthKey: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!match) return monthKey;
+  let y = Number(match[1]);
+  let m = Number(match[2]) + 1;
+  if (m > 12) {
+    m = 1;
+    y += 1;
   }
   return `${y}-${String(m).padStart(2, '0')}`;
 }
@@ -57,8 +79,8 @@ export function formatBillingMonthLabelAr(monthKey: string): string {
 /**
  * Station rule:
  * - By default, every subscriber is read TWICE a month (`semi_monthly`):
- *   around day 15 (1-15) and around day 30 (16-30).
- * - A subset of subscribers prefer once-a-month reading (`monthly` / 1-30).
+ *   around day 15 (mid-month) and around day 30 (end-of-month).
+ * - A subset of subscribers prefer once-a-month reading (`monthly`).
  */
 export function getEffectiveSubscriberType(
   subscriber?: Pick<Subscriber, 'subscriberType' | 'billingCycle'> | null,
@@ -101,6 +123,7 @@ export function createEmptyGenerator(params: {
     ...(params.assignedSubscriberIds && params.assignedSubscriberIds.length > 0
       ? { assignedSubscriberIds: params.assignedSubscriberIds }
       : {}),
+    initialStartLocked: false,
     cycles: {
       '1-15': createEmptyCycleEntry(nowIso),
       '16-30': createEmptyCycleEntry(nowIso),
@@ -123,22 +146,11 @@ export function computeCycleGeneration(entry?: GeneratorCycleEntry | null): {
     Number.isFinite(start) &&
     Number.isFinite(end) &&
     start >= 0 &&
-    end >= start &&
-    (end > 0 || start > 0)
+    end >= start
   ) {
     return {
       recorded: true,
       generationKwh: roundKwh(end - start),
-    };
-  }
-  if (
-    typeof entry.generationKwh === 'number' &&
-    Number.isFinite(entry.generationKwh) &&
-    entry.generationKwh > 0
-  ) {
-    return {
-      recorded: true,
-      generationKwh: roundKwh(entry.generationKwh),
     };
   }
   return { recorded: false, generationKwh: 0 };
@@ -155,13 +167,7 @@ function sanitizeCycleEntryRaw(raw: unknown): GeneratorCycleEntry {
       ? Math.max(0, cRaw.endReading)
       : null;
   const computed =
-    start !== null && end !== null && end >= start
-      ? roundKwh(end - start)
-      : typeof cRaw.generationKwh === 'number' &&
-          Number.isFinite(cRaw.generationKwh) &&
-          cRaw.generationKwh >= 0
-        ? roundKwh(cRaw.generationKwh)
-        : 0;
+    start !== null && end !== null && end >= start ? roundKwh(end - start) : 0;
   const cycleMonth =
     typeof cRaw.cycleMonth === 'string' && /^\d{4}-\d{2}$/.test(cRaw.cycleMonth)
       ? cRaw.cycleMonth
@@ -174,6 +180,13 @@ function sanitizeCycleEntryRaw(raw: unknown): GeneratorCycleEntry {
     updatedAt: typeof cRaw.updatedAt === 'string' ? cRaw.updatedAt : '',
     ...(typeof cRaw.updatedBy === 'string' && cRaw.updatedBy
       ? { updatedBy: cRaw.updatedBy }
+      : {}),
+    ...(cRaw.closed === true ? { closed: true } : {}),
+    ...(typeof cRaw.closedAt === 'string' && cRaw.closedAt
+      ? { closedAt: cRaw.closedAt }
+      : {}),
+    ...(typeof cRaw.closedBy === 'string' && cRaw.closedBy
+      ? { closedBy: cRaw.closedBy }
       : {}),
   };
 }
@@ -219,6 +232,17 @@ export function sanitizeGeneratorList(raw: unknown): StationGenerator[] {
       }
     }
 
+    const c1 = sanitizeCycleEntryRaw(rawCycles['1-15']);
+    const c2 = sanitizeCycleEntryRaw(rawCycles['16-30']);
+    const hasRecordedHistory = Object.values(sanitizedHistory ?? {}).some(
+      (m) => m['1-15']?.endReading !== null || m['16-30']?.endReading !== null,
+    );
+    const hasRecordedTop = c1.endReading !== null || c2.endReading !== null;
+    const initialStartLocked =
+      typeof g.initialStartLocked === 'boolean'
+        ? g.initialStartLocked
+        : hasRecordedHistory || hasRecordedTop;
+
     out.push({
       id,
       name: name.slice(0, 120),
@@ -227,9 +251,10 @@ export function sanitizeGeneratorList(raw: unknown): StationGenerator[] {
       ...(assignedSubscriberIds && assignedSubscriberIds.length > 0
         ? { assignedSubscriberIds: assignedSubscriberIds.slice(0, 5000) }
         : {}),
+      initialStartLocked,
       cycles: {
-        '1-15': sanitizeCycleEntryRaw(rawCycles['1-15']),
-        '16-30': sanitizeCycleEntryRaw(rawCycles['16-30']),
+        '1-15': c1,
+        '16-30': c2,
       },
       ...(sanitizedHistory ? { history: sanitizedHistory } : {}),
       createdAt:
@@ -247,7 +272,7 @@ export function sanitizeGeneratorList(raw: unknown): StationGenerator[] {
 
 /**
  * Resolves the billing month (YYYY-MM) for a date + cycle.
- * Days 1..4 for Cycle 2 (16-30) or Monthly (1-30) belong to the previous calendar month
+ * Days 1..4 for Cycle 2 or Monthly belong to the previous calendar month
  * (stragglers / closing window for day 30 readings).
  */
 export function getBillingMonthKeyForDate(
@@ -305,6 +330,108 @@ export function getGeneratorCycleEntryForMonth(
   return createEmptyCycleEntry('', targetMonthKey);
 }
 
+/**
+ * Determines the read-only carried startReading for a generator cycle:
+ * - Mid-month ('1-15') startReading = previous month's end-of-month ('16-30') endReading.
+ * - End-of-month ('16-30') startReading = current month's mid-month ('1-15') endReading.
+ * - Exception: On first-ever run ONLY (!gen.initialStartLocked and no other cycle has an endReading),
+ *   allows entering the initial startReading manually once.
+ */
+export interface GeneratorCycleStartResolution {
+  startReading: number | null;
+  isFirstRunEditable: boolean;
+  isReadOnly: boolean;
+  carriedFromLabel: string | null;
+  hasCarriedValue: boolean;
+}
+
+function hasAnyOtherRecordedEndReading(
+  gen: StationGenerator,
+  excludeMonthKey: string,
+  excludeCycleKey: GeneratorCycleKey,
+  now: Date,
+): boolean {
+  for (const [mKey, mObj] of Object.entries(gen.history ?? {})) {
+    for (const cKey of ['1-15', '16-30'] as GeneratorCycleKey[]) {
+      if (mKey === excludeMonthKey && cKey === excludeCycleKey) continue;
+      if (typeof mObj?.[cKey]?.endReading === 'number') {
+        return true;
+      }
+    }
+  }
+  const curMonthKey = formatMonthKey(now);
+  for (const cKey of ['1-15', '16-30'] as GeneratorCycleKey[]) {
+    const inferred = inferEntryCycleMonth(gen.cycles[cKey], cKey, curMonthKey) || curMonthKey;
+    if (inferred === excludeMonthKey && cKey === excludeCycleKey) continue;
+    if (typeof gen.cycles[cKey]?.endReading === 'number') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveGeneratorCycleStartInfo(
+  gen: StationGenerator,
+  cycleKey: GeneratorCycleKey,
+  targetMonthKey: string,
+  now = new Date(),
+): GeneratorCycleStartResolution {
+  const currentEntry = getGeneratorCycleEntryForMonth(gen, cycleKey, targetMonthKey, now);
+
+  if (cycleKey === '16-30') {
+    const midEntry = getGeneratorCycleEntryForMonth(gen, '1-15', targetMonthKey, now);
+    if (typeof midEntry.endReading === 'number' && Number.isFinite(midEntry.endReading)) {
+      return {
+        startReading: midEntry.endReading,
+        isFirstRunEditable: false,
+        isReadOnly: true,
+        carriedFromLabel: `منقولة تلقائياً من نهائية ${CYCLE_LABEL_MID}`,
+        hasCarriedValue: true,
+      };
+    }
+  } else {
+    const prevMonthKey = getPreviousMonthKey(targetMonthKey);
+    const prevEndEntry = getGeneratorCycleEntryForMonth(gen, '16-30', prevMonthKey, now);
+    if (
+      typeof prevEndEntry.endReading === 'number' &&
+      Number.isFinite(prevEndEntry.endReading)
+    ) {
+      return {
+        startReading: prevEndEntry.endReading,
+        isFirstRunEditable: false,
+        isReadOnly: true,
+        carriedFromLabel: `منقولة تلقائياً من نهائية ${CYCLE_LABEL_END} (${formatBillingMonthLabelAr(prevMonthKey)})`,
+        hasCarriedValue: true,
+      };
+    }
+  }
+
+  const otherRecorded = hasAnyOtherRecordedEndReading(gen, targetMonthKey, cycleKey, now);
+  const canFirstRunEdit =
+    !gen.initialStartLocked && !otherRecorded && currentEntry.closed !== true;
+
+  if (canFirstRunEdit) {
+    return {
+      startReading: currentEntry.startReading,
+      isFirstRunEditable: true,
+      isReadOnly: false,
+      carriedFromLabel: 'أول تشغيل للنظام — أدخل القراءة الابتدائية الأولى مرة واحدة فقط',
+      hasCarriedValue: currentEntry.startReading !== null,
+    };
+  }
+
+  return {
+    startReading: currentEntry.startReading,
+    isFirstRunEditable: false,
+    isReadOnly: true,
+    carriedFromLabel:
+      cycleKey === '16-30'
+        ? `بانتظار القراءة النهائية لـ ${CYCLE_LABEL_MID}`
+        : `بانتظار القراءة النهائية لـ ${CYCLE_LABEL_END} للشهر السابق`,
+    hasCarriedValue: false,
+  };
+}
+
 export function setGeneratorCycleEntryForMonth(
   gen: StationGenerator,
   cycleKey: GeneratorCycleKey,
@@ -354,6 +481,56 @@ export function setGeneratorCycleEntryForMonth(
 }
 
 /**
+ * Propagates carried-over startReading from:
+ * - previous month '16-30' endReading -> targetMonthKey '1-15' startReading
+ * - targetMonthKey '1-15' endReading -> targetMonthKey '16-30' startReading
+ * - targetMonthKey '16-30' endReading -> next month '1-15' startReading (if next month exists or is active)
+ */
+export function synchronizeGeneratorCarryover(
+  gen: StationGenerator,
+  targetMonthKey: string,
+  now = new Date(),
+): StationGenerator {
+  let nextGen = { ...gen };
+
+  const syncTargetCycle = (mKey: string, cKey: GeneratorCycleKey) => {
+    const startInfo = resolveGeneratorCycleStartInfo(nextGen, cKey, mKey, now);
+    if (!startInfo.hasCarriedValue || startInfo.startReading === null) return;
+    const existing = getGeneratorCycleEntryForMonth(nextGen, cKey, mKey, now);
+    const updatedGenKwh =
+      existing.endReading !== null && existing.endReading >= startInfo.startReading
+        ? roundKwh(existing.endReading - startInfo.startReading)
+        : 0;
+    if (
+      existing.startReading !== startInfo.startReading ||
+      existing.generationKwh !== updatedGenKwh
+    ) {
+      nextGen = setGeneratorCycleEntryForMonth(
+        nextGen,
+        cKey,
+        mKey,
+        {
+          ...existing,
+          startReading: startInfo.startReading,
+          generationKwh: updatedGenKwh,
+        },
+        now,
+      );
+    }
+  };
+
+  syncTargetCycle(targetMonthKey, '1-15');
+  syncTargetCycle(targetMonthKey, '16-30');
+
+  const nextMonthKey = getNextMonthKey(targetMonthKey);
+  if (nextGen.history?.[nextMonthKey] || formatMonthKey(now) >= nextMonthKey) {
+    syncTargetCycle(nextMonthKey, '1-15');
+  }
+
+  return nextGen;
+}
+
+/**
  * Total monthly generation across all configured generators for a billing month.
  */
 export function computeTotalMonthlyGenerationFromGenerators(
@@ -378,10 +555,10 @@ export function computeTotalMonthlyGenerationFromGenerators(
 
 /**
  * Classifies a meter reading into one of the 3 official cycles:
- * - Monthly subscriber ('monthly') -> '1-30' (even if read slightly before day 30 or on 1..4)
+ * - Monthly subscriber ('monthly') -> '1-30' (single invoice at end of month)
  * - Semi-monthly subscriber (default for station subscribers):
- *   - Days 5..19 -> '1-15' (covers early mid-month uploads before day 15, days 15-17, and late syncs 18-19)
- *   - Days 20..31 and 1..4 -> '16-30' (covers early end-of-month uploads before day 30, days 30-31, and days 1-4 closing)
+ *   - Days 5..19 -> '1-15' (mid-month)
+ *   - Days 20..31 and 1..4 -> '16-30' (end-of-month)
  */
 export function resolveReadingBillingCycle(
   reading: Pick<MeterReading, 'recordedAt' | 'readingCycle'>,
@@ -498,6 +675,166 @@ export function collectAvailableBillingMonths(params: {
     .map((key) => ({ key, label: formatBillingMonthLabelAr(key) }));
 }
 
+export interface MonthSoldByCycleResult {
+  totalSold1: number;
+  totalSold2: number;
+  totalMonthlySold: number;
+  bySubscriber: Map<string, { c1: number; c2: number }>;
+  byZone: Map<string, { c1: number; c2: number }>;
+}
+
+/**
+ * Computes sold kWh for loss calculations ONLY:
+ * - Sold = (currentReading - previousReading) for subscribers read in each cycle.
+ * - If a subscriber has ONE reading in the month (monthly subscriber OR single end-of-month reading
+ *   without a mid-month reading), their consumption is split 50% into mid-month and 50% into end-of-month.
+ * - Subscriber invoices are NOT modified by this split.
+ */
+export function computeMonthSoldKwhByCycle(params: {
+  subscribers: Subscriber[];
+  readings: MeterReading[];
+  targetMonthKey: string;
+}): MonthSoldByCycleResult {
+  const subById = new Map(params.subscribers.map((s) => [s.id, s]));
+  const groupedBySub = new Map<
+    string,
+    Array<{ cycle: OfficialBillingCycle; kwh: number; zone: string }>
+  >();
+
+  for (const rd of params.readings) {
+    if (rd.approvalStatus === 'rejected') continue;
+    if (rd.subscriberId.startsWith('test_')) continue;
+    const sub = subById.get(rd.subscriberId) ?? null;
+    if (getReadingBillingMonthKey(rd, sub) !== params.targetMonthKey) continue;
+
+    const cycle = resolveReadingBillingCycle(rd, sub);
+    const diff = Number(rd.currentReading) - Number(rd.previousReading);
+    const kwh =
+      Number.isFinite(diff) && diff >= 0
+        ? roundKwh(diff)
+        : Math.max(0, roundKwh(Number(rd.consumptionKwh) || 0));
+    const zone = (sub?.zoneStreet || 'عام').trim() || 'عام';
+
+    const list = groupedBySub.get(rd.subscriberId) ?? [];
+    list.push({ cycle, kwh, zone });
+    groupedBySub.set(rd.subscriberId, list);
+  }
+
+  const bySubscriber = new Map<string, { c1: number; c2: number }>();
+  const byZone = new Map<string, { c1: number; c2: number }>();
+  let totalSold1 = 0;
+  let totalSold2 = 0;
+
+  for (const [subId, items] of groupedBySub.entries()) {
+    const sub = subById.get(subId) ?? null;
+    const isMonthlySub = sub ? getEffectiveSubscriberType(sub) === 'monthly' : false;
+    let subC1 = 0;
+    let subC2 = 0;
+
+    if (items.length === 1) {
+      const only = items[0];
+      if (isMonthlySub || only.cycle === '1-30' || only.cycle === '16-30') {
+        // Single reading in the month -> split 50% mid-month, 50% end-of-month
+        const half1 = roundKwh(only.kwh / 2);
+        const half2 = roundKwh(only.kwh - half1);
+        subC1 += half1;
+        subC2 += half2;
+      } else {
+        // Mid-month ('1-15') reading only (end-of-month hasn't happened yet)
+        subC1 += only.kwh;
+      }
+    } else {
+      for (const item of items) {
+        if (item.cycle === '1-15') {
+          subC1 += item.kwh;
+        } else if (item.cycle === '16-30') {
+          subC2 += item.kwh;
+        } else {
+          const half1 = roundKwh(item.kwh / 2);
+          const half2 = roundKwh(item.kwh - half1);
+          subC1 += half1;
+          subC2 += half2;
+        }
+      }
+    }
+
+    subC1 = roundKwh(subC1);
+    subC2 = roundKwh(subC2);
+    bySubscriber.set(subId, { c1: subC1, c2: subC2 });
+
+    const zoneName = items[0].zone;
+    const zBucket = byZone.get(zoneName) ?? { c1: 0, c2: 0 };
+    zBucket.c1 = roundKwh(zBucket.c1 + subC1);
+    zBucket.c2 = roundKwh(zBucket.c2 + subC2);
+    byZone.set(zoneName, zBucket);
+
+    totalSold1 += subC1;
+    totalSold2 += subC2;
+  }
+
+  return {
+    totalSold1: roundKwh(totalSold1),
+    totalSold2: roundKwh(totalSold2),
+    totalMonthlySold: roundKwh(totalSold1 + totalSold2),
+    bySubscriber,
+    byZone,
+  };
+}
+
+/**
+ * Calculates initial zone quota percentages from sold consumption:
+ * zonePercent = zoneSold / totalSold * 100, summing exactly to 100.
+ */
+export function computeAutoZoneQuotaPercents(params: {
+  zones: string[];
+  soldByZone: Map<string, number>;
+}): Record<string, number> {
+  const uniqueZones = Array.from(
+    new Set(params.zones.map((z) => z.trim()).filter(Boolean)),
+  );
+  const result: Record<string, number> = {};
+  if (uniqueZones.length === 0) return result;
+
+  const totalSold = uniqueZones.reduce(
+    (sum, z) => sum + Math.max(0, params.soldByZone.get(z) ?? 0),
+    0,
+  );
+
+  if (totalSold <= 0) {
+    const even = Math.round((100 / uniqueZones.length) * 100) / 100;
+    let running = 0;
+    uniqueZones.forEach((z, idx) => {
+      if (idx === uniqueZones.length - 1) {
+        result[z] = roundKwh(Math.max(0, 100 - running));
+      } else {
+        result[z] = even;
+        running = roundKwh(running + even);
+      }
+    });
+    return result;
+  }
+
+  let running = 0;
+  let maxZone = uniqueZones[0];
+  let maxSold = -1;
+  uniqueZones.forEach((z) => {
+    const s = Math.max(0, params.soldByZone.get(z) ?? 0);
+    if (s > maxSold) {
+      maxSold = s;
+      maxZone = z;
+    }
+  });
+
+  for (const z of uniqueZones) {
+    if (z === maxZone) continue;
+    const pct = roundKwh((Math.max(0, params.soldByZone.get(z) ?? 0) / totalSold) * 100);
+    result[z] = pct;
+    running = roundKwh(running + pct);
+  }
+  result[maxZone] = roundKwh(Math.max(0, 100 - running));
+  return result;
+}
+
 export interface GeneratorCycleLossSummary {
   generatorId: string;
   generatorName: string;
@@ -565,7 +902,6 @@ export function computeGeneratorLossSummaries(params: {
   const now = params.now ?? new Date();
   const { generators, subscribers, readings } = params;
   const targetMonthKey = params.targetMonthKey || formatMonthKey(now);
-  const subById = new Map(subscribers.map((s) => [s.id, s]));
   const subGenMap = new Map<string, string>();
   const subCountByGen = new Map<string, number>();
   const semiCountByGen = new Map<string, number>();
@@ -585,32 +921,28 @@ export function computeGeneratorLossSummaries(params: {
     }
   }
 
-  const soldMap = new Map<
-    string,
-    { c1: number; c2: number; monthlyOnly: number }
-  >();
+  const monthSold = computeMonthSoldKwhByCycle({
+    subscribers,
+    readings,
+    targetMonthKey,
+  });
+
+  const soldMap = new Map<string, { c1: number; c2: number }>();
   for (const g of generators) {
-    soldMap.set(g.id, { c1: 0, c2: 0, monthlyOnly: 0 });
+    soldMap.set(g.id, { c1: 0, c2: 0 });
   }
 
-  for (const rd of readings) {
-    if (rd.approvalStatus === 'rejected') continue;
-    if (rd.subscriberId.startsWith('test_')) continue;
-    const sub = subById.get(rd.subscriberId) ?? null;
-    if (getReadingBillingMonthKey(rd, sub) !== targetMonthKey) continue;
-    const gId = subGenMap.get(rd.subscriberId);
+  for (const [subId, vals] of monthSold.bySubscriber.entries()) {
+    const gId = subGenMap.get(subId);
     if (!gId) continue;
     const bucket = soldMap.get(gId);
     if (!bucket) continue;
-    const cycle = resolveReadingBillingCycle(rd, sub);
-    const kwh = Number(rd.consumptionKwh) || 0;
-    if (cycle === '1-15') bucket.c1 += kwh;
-    else if (cycle === '16-30') bucket.c2 += kwh;
-    else bucket.monthlyOnly += kwh;
+    bucket.c1 = roundKwh(bucket.c1 + vals.c1);
+    bucket.c2 = roundKwh(bucket.c2 + vals.c2);
   }
 
   return generators.map((g) => {
-    const sold = soldMap.get(g.id) ?? { c1: 0, c2: 0, monthlyOnly: 0 };
+    const sold = soldMap.get(g.id) ?? { c1: 0, c2: 0 };
     const c1Gen = computeCycleGeneration(
       getGeneratorCycleEntryForMonth(g, '1-15', targetMonthKey, now),
     );
@@ -623,43 +955,33 @@ export function computeGeneratorLossSummaries(params: {
 
     const sold1 = roundKwh(sold.c1);
     const sold2 = roundKwh(sold.c2);
-    const soldMonthlyOnly = roundKwh(sold.monthlyOnly);
-    const soldMonthlyCombined = roundKwh(sold1 + sold2 + soldMonthlyOnly);
+    const soldMonthlyCombined = roundKwh(sold1 + sold2);
 
-    const loss1 = c1Gen.recorded
-      ? Math.max(0, roundKwh(c1Gen.generationKwh - sold1))
-      : 0;
+    // Cycle loss = Cycle generation - Cycle sold
+    const loss1 = c1Gen.recorded ? roundKwh(c1Gen.generationKwh - sold1) : 0;
     const pct1 =
       c1Gen.recorded && c1Gen.generationKwh > 0
         ? Math.round((loss1 / c1Gen.generationKwh) * 1000) / 10
         : null;
 
-    const loss2 = c2Gen.recorded
-      ? Math.max(0, roundKwh(c2Gen.generationKwh - sold2))
-      : 0;
+    const loss2 = c2Gen.recorded ? roundKwh(c2Gen.generationKwh - sold2) : 0;
     const pct2 =
       c2Gen.recorded && c2Gen.generationKwh > 0
         ? Math.round((loss2 / c2Gen.generationKwh) * 1000) / 10
         : null;
 
+    // Monthly loss ALWAYS equals mid-month loss + end-of-month loss
     const monthlyHasGen = c1Gen.recorded || c2Gen.recorded;
     const monthlyGen = roundKwh(c1Gen.generationKwh + c2Gen.generationKwh);
-    const bothRecorded = c1Gen.recorded && c2Gen.recorded;
-    const singleEndOfMonthFullMode =
-      !c1Gen.recorded && c2Gen.recorded && sold1 === 0;
-    const isMonthlyComplete = bothRecorded || singleEndOfMonthFullMode;
-
-    // Never subtract Cycle 2 / Monthly sold kWh when only Cycle 1 generation is entered,
-    // and never subtract Cycle 1 sold kWh when only Cycle 2 generation is entered.
-    const effectiveMonthlySoldForLoss = isMonthlyComplete
-      ? soldMonthlyCombined
-      : c1Gen.recorded
-        ? sold1
-        : sold2;
-
-    const monthlyLoss = monthlyHasGen
-      ? Math.max(0, roundKwh(monthlyGen - effectiveMonthlySoldForLoss))
-      : 0;
+    const monthlySoldEffective =
+      c1Gen.recorded && c2Gen.recorded
+        ? soldMonthlyCombined
+        : c1Gen.recorded
+          ? sold1
+          : c2Gen.recorded
+            ? sold2
+            : 0;
+    const monthlyLoss = roundKwh(loss1 + loss2);
     const monthlyPct =
       monthlyHasGen && monthlyGen > 0
         ? Math.round((monthlyLoss / monthlyGen) * 1000) / 10
@@ -692,9 +1014,9 @@ export function computeGeneratorLossSummaries(params: {
       },
       monthly: {
         hasGeneration: monthlyHasGen,
-        isComplete: isMonthlyComplete,
+        isComplete: c1Gen.recorded && c2Gen.recorded,
         generationKwh: monthlyGen,
-        soldKwh: isMonthlyComplete ? soldMonthlyCombined : effectiveMonthlySoldForLoss,
+        soldKwh: monthlySoldEffective,
         lossKwh: monthlyLoss,
         lossPercent: monthlyPct,
       },
@@ -721,12 +1043,12 @@ export interface ManagerNotificationInput {
 }
 
 /**
- * Evaluates date + reading-aware Manager-only generation entry reminders:
- * - Non-blocking: collectors & accountants always work smoothly without waiting for generator entry.
- * - Mid-month (1-15): reminds once early readings arrive (days 12-14) or on days 15-17, warns on 18-19, marks overdue from 20+.
- * - End-of-month (16-30 & Monthly 1-30): reminds once early readings arrive (25+) or on month closing days (29-31 / Feb 28 / 1-2),
- *   warns on days 3-4 of next month, marks overdue on days 5-14 if readings exist.
- * - Also evaluates even when no generator entity was created yet (uses "المولد الرئيسي"), unless station has no subscribers & no readings.
+ * Single alert rule ONLY:
+ * - Days 13..16: if mid-month endReading not entered ->
+ *   "موعد إدخال قراءة المولد: دورة منتصف الشهر، أدخل القراءة النهائية فقط"
+ * - Days 28..31: if end-of-month endReading not entered ->
+ *   "موعد إدخال قراءة المولد: دورة نهاية الشهر، أدخل القراءة النهائية فقط"
+ * - All other days of the month -> NO alert ([]).
  */
 export function evaluateManagerGenerationNotifications(
   input: ManagerNotificationInput | StationGenerator[],
@@ -742,177 +1064,69 @@ export function evaluateManagerGenerationNotifications(
     (r) => r.approvalStatus !== 'rejected' && !r.subscriberId.startsWith('test_'),
   );
 
-  // Never show generation alerts on an empty/cleared station
+  // Never show alerts on an empty/cleared station
   if (generators.length === 0 && subscribers.length === 0 && readings.length === 0) {
     return [];
   }
 
   const day = now.getDate();
-  const lastDayOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   const currentMonthKey = formatMonthKey(now);
-  const previousMonthKey = getPreviousMonthKey(currentMonthKey);
-  const subById = new Map(subscribers.map((s) => [s.id, s]));
-  const alerts: ManagerGenerationNotification[] = [];
 
-  const countReadingsFor = (monthKey: string, cycles: OfficialBillingCycle[]) =>
-    readings.filter((r) => {
-      const sub = subById.get(r.subscriberId) ?? null;
-      const mKey = getReadingBillingMonthKey(r, sub);
-      const cyc = resolveReadingBillingCycle(r, sub);
-      return mKey === monthKey && cycles.includes(cyc);
-    }).length;
-
-  const hasSemiSubscribers =
-    subscribers.length === 0 ||
-    subscribers.some((s) => getEffectiveSubscriberType(s) === 'semi_monthly');
-
-  const curC1ReadingsCount = countReadingsFor(currentMonthKey, ['1-15']);
-  const curC2OrMonthlyReadingsCount = countReadingsFor(currentMonthKey, ['16-30', '1-30']);
-  const prevC2OrMonthlyReadingsCount = countReadingsFor(previousMonthKey, ['16-30', '1-30']);
-
-  const manualMainFallback = (opts.mainGeneratorKwh ?? 0) > 0;
-
-  const missingC1Current =
-    generators.length > 0
-      ? generators
-          .filter(
-            (g) =>
-              !computeCycleGeneration(
-                getGeneratorCycleEntryForMonth(g, '1-15', currentMonthKey, now),
-              ).recorded,
-          )
-          .map((g) => g.name)
-      : manualMainFallback
-        ? []
+  if (day >= 13 && day <= 16) {
+    const missingMid =
+      generators.length > 0
+        ? generators
+            .filter((g) => {
+              const entry = getGeneratorCycleEntryForMonth(g, '1-15', currentMonthKey, now);
+              return entry.endReading === null;
+            })
+            .map((g) => g.name)
         : ['المولد الرئيسي'];
 
-  // 1. Mid-month (1-15) Generator Reading Notification (for stations with semi-monthly readings)
-  if (missingC1Current.length > 0 && (hasSemiSubscribers || curC1ReadingsCount > 0)) {
-    if (day >= 11 && day <= 14 && curC1ReadingsCount > 0) {
-      alerts.push({
-        id: `gen_c1_early_${currentMonthKey}`,
-        cycle: '1-15',
-        targetMonthKey: currentMonthKey,
-        level: 'info',
-        title: 'بدأت قراءات منتصف الشهر (1-15) بالوصول',
-        message: `تم رفع ${curC1ReadingsCount} قراءة قبل يوم 15. يمكنك تسجيل قراءة عداد المولد الرئيسي لاحتساب الفاقد فور الانتهاء (القراءات والتحصيل مستمرة بشكل طبيعي).`,
-        missingGenerators: missingC1Current,
-      });
-    } else if (day >= 15 && day <= 17) {
-      alerts.push({
-        id: `gen_c1_window_${currentMonthKey}`,
-        cycle: '1-15',
-        targetMonthKey: currentMonthKey,
-        level: 'info',
-        title: 'موعد إدخال قراءة عداد المولد (منتصف الشهر 1-15)',
-        message: `يرجى تسجيل القراءة الابتدائية والنهائية لعداد المولد لدورة (1-15) لحساب الفاقد: ${missingC1Current.join('، ')}`,
-        missingGenerators: missingC1Current,
-      });
-    } else if (day === 18 || day === 19) {
-      alerts.push({
-        id: `gen_c1_warn_${currentMonthKey}`,
-        cycle: '1-15',
-        targetMonthKey: currentMonthKey,
-        level: 'warning',
-        title: 'تذكير: لم تُسجل قراءة عداد المولد لدورة (1-15) بعد',
-        message: `الدورة الأولى (1-15) بانتظار إدخال قراءة عداد المولد خلال يومي 18–19 للمولدات: ${missingC1Current.join('، ')}`,
-        missingGenerators: missingC1Current,
-      });
-    } else if (day >= 20 && (curC1ReadingsCount > 0 || generators.length > 0)) {
-      alerts.push({
-        id: `gen_c1_overdue_${currentMonthKey}`,
-        cycle: '1-15',
-        targetMonthKey: currentMonthKey,
-        level: 'critical',
-        title: 'قراءة عداد المولد لدورة (1-15) متأخرة',
-        message: `انقضت فترة منتصف الشهر ولم تُسجل قراءة المولد لاحتساب الفاقد (القراءات والسداد تعمل بسلاسة دون توقف): ${missingC1Current.join('، ')}`,
-        missingGenerators: missingC1Current,
-      });
-    }
-  }
-
-  // 2. End-of-Month (16-30 & Monthly 1-30) Generator Reading Notification
-  // Check current month on closing days (>= 25), OR previous month on days 1..14
-  const checkingPrevMonth = day <= 14;
-  const c2TargetMonth = checkingPrevMonth ? previousMonthKey : currentMonthKey;
-  const c2ReadingsCount = checkingPrevMonth
-    ? prevC2OrMonthlyReadingsCount
-    : curC2OrMonthlyReadingsCount;
-
-  const missingC2Target =
-    generators.length > 0
-      ? generators
-          .filter(
-            (g) =>
-              !computeCycleGeneration(
-                getGeneratorCycleEntryForMonth(g, '16-30', c2TargetMonth, now),
-              ).recorded,
-          )
-          .map((g) => g.name)
-      : manualMainFallback
-        ? []
-        : ['المولد الرئيسي'];
-
-  if (missingC2Target.length > 0) {
-    const endWindowStart = Math.min(29, lastDayOfMonth);
-    if (!checkingPrevMonth) {
-      if (day >= 25 && day < endWindowStart && c2ReadingsCount > 0) {
-        alerts.push({
-          id: `gen_c2_early_${c2TargetMonth}`,
-          cycle: '16-30',
-          targetMonthKey: c2TargetMonth,
-          level: 'info',
-          title: 'بدأت قراءات نهاية الشهر (16-30 والشهري) بالوصول مبكراً',
-          message: `تم رفع ${c2ReadingsCount} قراءة قبل يوم 30. يمكنك تسجيل قراءة عداد المولد لنهاية الشهر عند اكتمال القراءات.`,
-          missingGenerators: missingC2Target,
-        });
-      } else if (day >= endWindowStart) {
-        alerts.push({
-          id: `gen_c2_window_${c2TargetMonth}`,
-          cycle: '16-30',
-          targetMonthKey: c2TargetMonth,
-          level: 'info',
-          title: 'موعد إدخال قراءة عداد المولد لنهاية الشهر (16-30 و 1-30)',
-          message: `سجّل قراءة عداد المولد لنهاية الشهر لاحتساب الفاقد الشهري الشامل (لا يعيق عمل المحصلين): ${missingC2Target.join('، ')}`,
-          missingGenerators: missingC2Target,
-        });
-      }
-    } else {
-      if ((day === 1 || day === 2) && (c2ReadingsCount > 0 || generators.length > 0)) {
-        alerts.push({
-          id: `gen_c2_close_${c2TargetMonth}`,
-          cycle: '16-30',
-          targetMonthKey: c2TargetMonth,
-          level: 'info',
-          title: 'إغلاق الشهر: أدخل قراءة عداد المولد لنهاية الشهر الماضي',
-          message: `سجّل قراءة عداد المولد لنهاية الشهر (${formatBillingMonthLabelAr(c2TargetMonth)}) لحساب فاقد (16-30) والشهرية (1-30): ${missingC2Target.join('، ')}`,
-          missingGenerators: missingC2Target,
-        });
-      } else if ((day === 3 || day === 4) && (c2ReadingsCount > 0 || generators.length > 0)) {
-        alerts.push({
-          id: `gen_c2_warn_${c2TargetMonth}`,
-          cycle: '16-30',
-          targetMonthKey: c2TargetMonth,
+    if (missingMid.length > 0) {
+      return [
+        {
+          id: `gen_alert_mid_${currentMonthKey}`,
+          cycle: '1-15',
+          targetMonthKey: currentMonthKey,
           level: 'warning',
-          title: 'تذكير: أدخل قراءة عداد المولد لنهاية الشهر الماضي',
-          message: `يُفضّل تسجيل قراءة المولد لشهر ${formatBillingMonthLabelAr(c2TargetMonth)} قبل انتهاء يوم 4 لحساب الفاقد الشهري: ${missingC2Target.join('، ')}`,
-          missingGenerators: missingC2Target,
-        });
-      } else if (day >= 5 && day <= 14 && c2ReadingsCount > 0) {
-        alerts.push({
-          id: `gen_c2_overdue_${c2TargetMonth}`,
-          cycle: '16-30',
-          targetMonthKey: c2TargetMonth,
-          level: 'critical',
-          title: 'توليد متأخر: قراءة عداد المولد لنهاية الشهر الماضي غير مسجلة',
-          message: `توجد ${c2ReadingsCount} قراءة مشتركين لشهر ${formatBillingMonthLabelAr(c2TargetMonth)} بانتظار تسجيل قراءة عداد المولد لحساب الفاقد بأثر رجعي.`,
-          missingGenerators: missingC2Target,
-        });
-      }
+          title: 'موعد إدخال قراءة المولد: دورة منتصف الشهر، أدخل القراءة النهائية فقط',
+          message: 'لم يسجل توليد بعد',
+          missingGenerators: missingMid,
+        },
+      ];
     }
+    return [];
   }
 
-  return alerts;
+  if (day >= 28 && day <= 31) {
+    const missingEnd =
+      generators.length > 0
+        ? generators
+            .filter((g) => {
+              const entry = getGeneratorCycleEntryForMonth(g, '16-30', currentMonthKey, now);
+              return entry.endReading === null;
+            })
+            .map((g) => g.name)
+        : ['المولد الرئيسي'];
+
+    if (missingEnd.length > 0) {
+      return [
+        {
+          id: `gen_alert_end_${currentMonthKey}`,
+          cycle: '16-30',
+          targetMonthKey: currentMonthKey,
+          level: 'warning',
+          title: 'موعد إدخال قراءة المولد: دورة نهاية الشهر، أدخل القراءة النهائية فقط',
+          message: 'لم يسجل توليد بعد',
+          missingGenerators: missingEnd,
+        },
+      ];
+    }
+    return [];
+  }
+
+  return [];
 }
 
 export function getWindowStatusSummary(now = new Date()): {
@@ -922,24 +1136,21 @@ export function getWindowStatusSummary(now = new Date()): {
   isMgrWindowOpen: boolean;
 } {
   const day = now.getDate();
-  const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const inSubC1 = day >= 12 && day <= 17;
-  const inSubC2 = day >= Math.min(26, lastDay) || day <= 2;
-  const inMgrC1 = day >= 15 && day <= 19;
-  const inMgrC2 = day >= Math.min(29, lastDay) || (day >= 1 && day <= 4);
+  const inMidAlert = day >= 13 && day <= 16;
+  const inEndAlert = day >= 28 && day <= 31;
 
   return {
-    subscriberWindowLabel: inSubC1
-      ? 'فترة قراءة منتصف الشهر (1-15 — يُسمح بالرفع قبلها وأثناءها بسلاسة)'
-      : inSubC2
-        ? 'فترة قراءة نهاية الشهر والشهري (16-30 و 1-30 — يُسمح بالرفع قبلها بسلاسة)'
-        : 'مرتين شهرياً (~15 و ~30) + قسم شهري (1-30) — الرفع مفتوح بسلاسة في أي وقت',
-    managerWindowLabel: inMgrC1
-      ? 'مفتوحة الآن: إدخال قراءة عداد المولد لمنتصف الشهر (15 – 19)'
-      : inMgrC2
-        ? 'مفتوحة الآن: إدخال قراءة عداد المولد لنهاية الشهر (29 – 4)'
-        : 'إدخال قراءة المولد متاح في أي وقت (التنبيه منتصف الشهر 15–19 ونهاية الشهر 29–4)',
-    isSubWindowOpen: inSubC1 || inSubC2,
-    isMgrWindowOpen: inMgrC1 || inMgrC2,
+    subscriberWindowLabel: inMidAlert
+      ? 'دورة منتصف الشهر (المشترك له حقل قراءة حالية واحد)'
+      : inEndAlert
+        ? 'دورة نهاية الشهر والدورة الشهرية (القراءة الحالية تصبح سابقة تلقائياً)'
+        : 'القراءات والتحصيل مفتوحة بسلاسة لجميع الدورات',
+    managerWindowLabel: inMidAlert
+      ? 'موعد إدخال قراءة المولد: دورة منتصف الشهر، أدخل القراءة النهائية فقط'
+      : inEndAlert
+        ? 'موعد إدخال قراءة المولد: دورة نهاية الشهر، أدخل القراءة النهائية فقط'
+        : 'تسجيل القراءة النهائية للمولد متاح في أي وقت',
+    isSubWindowOpen: inMidAlert || inEndAlert,
+    isMgrWindowOpen: inMidAlert || inEndAlert,
   };
 }

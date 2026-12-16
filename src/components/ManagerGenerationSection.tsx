@@ -1,31 +1,40 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
   BellRing,
   Calendar,
   Check,
   Clock,
   Edit3,
+  Lock,
   Plus,
   Trash2,
   Zap,
 } from 'lucide-react';
 import {
+  CYCLE_LABEL_END,
+  CYCLE_LABEL_MID,
   computeCycleGeneration,
   computeGeneratorLossSummaries,
   computeTotalMonthlyGenerationFromGenerators,
   createEmptyGenerator,
   evaluateManagerGenerationNotifications,
   formatBillingMonthLabelAr,
+  getCycleDisplayLabel,
   getDefaultActiveBillingMonthKey,
   getGeneratorCycleEntryForMonth,
   getWindowStatusSummary,
+  resolveGeneratorCycleStartInfo,
   roundKwh,
   setGeneratorCycleEntryForMonth,
+  synchronizeGeneratorCarryover,
 } from '../lib/generationLoss';
 import { formatKwh } from '../lib/formatters';
-import { saveStationLocalState, saveStationTariffInCloud, type StationLocalState } from '../lib/offlineDb';
+import {
+  saveStationLocalState,
+  saveStationTariffInCloud,
+  type StationLocalState,
+} from '../lib/offlineDb';
 import type { GeneratorCycleKey, StationGenerator } from '../types/station';
 
 interface ManagerGenerationSectionProps {
@@ -70,7 +79,6 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
   const [generatorsDraft, setGeneratorsDraft] = useState<StationGenerator[]>(
     () => state.station.generators ?? [],
   );
-  // Instant ready draft for when station has no generator object yet (zero extra setup barrier)
   const [quickMainDraft, setQuickMainDraft] = useState<StationGenerator>(() =>
     createEmptyGenerator({
       id: 'gen_main_1',
@@ -228,7 +236,12 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
   const updateGeneratorList = (updater: (list: StationGenerator[]) => StationGenerator[]) => {
     if (isUsingVirtualMain) {
       setQuickMainDraft((prev) => {
-        const nextArr = updater([{ ...prev, assignedZones: prev.assignedZones.length > 0 ? prev.assignedZones : zones }]);
+        const nextArr = updater([
+          {
+            ...prev,
+            assignedZones: prev.assignedZones.length > 0 ? prev.assignedZones : zones,
+          },
+        ]);
         return nextArr[0] ?? prev;
       });
     } else {
@@ -246,38 +259,111 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
     updateGeneratorList((prev) =>
       prev.map((g) => {
         if (g.id !== genId) return g;
+        const startInfo = resolveGeneratorCycleStartInfo(g, cycle, selectedMonthKey);
+        if (field === 'startReading' && !startInfo.isFirstRunEditable) {
+          return g;
+        }
         const current = getGeneratorCycleEntryForMonth(g, cycle, selectedMonthKey);
+        if (current.closed) return g;
+
+        const effectiveStart =
+          field === 'startReading'
+            ? parsed
+            : startInfo.hasCarriedValue
+              ? startInfo.startReading
+              : current.startReading;
         const nextEntry = {
           ...current,
+          startReading: effectiveStart,
           [field]: parsed,
           cycleMonth: selectedMonthKey,
           updatedAt: new Date().toISOString(),
           updatedBy: managerName,
         };
-        const computed = computeCycleGeneration(nextEntry);
-        nextEntry.generationKwh = computed.generationKwh;
-        return setGeneratorCycleEntryForMonth(g, cycle, selectedMonthKey, nextEntry);
+        nextEntry.generationKwh = computeCycleGeneration(nextEntry).generationKwh;
+        const updatedGen = setGeneratorCycleEntryForMonth(
+          g,
+          cycle,
+          selectedMonthKey,
+          nextEntry,
+        );
+        return synchronizeGeneratorCarryover(updatedGen, selectedMonthKey);
       }),
     );
   };
 
-  const handleCarryCycle1EndToCycle2Start = (genId: string) => {
-    updateGeneratorList((prev) =>
-      prev.map((g) => {
-        if (g.id !== genId) return g;
-        const c1 = getGeneratorCycleEntryForMonth(g, '1-15', selectedMonthKey);
-        if (c1.endReading === null) return g;
-        const c2 = getGeneratorCycleEntryForMonth(g, '16-30', selectedMonthKey);
-        const nextC2 = {
-          ...c2,
-          startReading: c1.endReading,
-          cycleMonth: selectedMonthKey,
-          updatedAt: new Date().toISOString(),
-          updatedBy: managerName,
-        };
-        nextC2.generationKwh = computeCycleGeneration(nextC2).generationKwh;
-        return setGeneratorCycleEntryForMonth(g, '16-30', selectedMonthKey, nextC2);
-      }),
+  const handleCloseCycle = async (genId: string, cycle: GeneratorCycleKey) => {
+    setNotice(null);
+    const listBase = isUsingVirtualMain
+      ? [
+          {
+            ...quickMainDraft,
+            assignedZones:
+              quickMainDraft.assignedZones.length > 0
+                ? quickMainDraft.assignedZones
+                : zones,
+          },
+        ]
+      : generatorsDraft;
+
+    let errorText: string | null = null;
+    const nowIso = new Date().toISOString();
+
+    const nextList = listBase.map((g) => {
+      if (g.id !== genId) return g;
+      const synced = synchronizeGeneratorCarryover(g, selectedMonthKey);
+      const startInfo = resolveGeneratorCycleStartInfo(synced, cycle, selectedMonthKey);
+      const entry = getGeneratorCycleEntryForMonth(synced, cycle, selectedMonthKey);
+      const effectiveStart =
+        startInfo.hasCarriedValue && startInfo.startReading !== null
+          ? startInfo.startReading
+          : entry.startReading;
+
+      if (entry.endReading === null) {
+        errorText = `لم يسجل توليد بعد في «${getCycleDisplayLabel(cycle)}» — أدخل القراءة النهائية أولاً ولا يمكن إقفال الدورة بدونها.`;
+        return g;
+      }
+      if (effectiveStart === null) {
+        errorText = `القراءة الابتدائية غير متوفرة بعد في «${getCycleDisplayLabel(cycle)}».`;
+        return g;
+      }
+      if (entry.endReading < effectiveStart) {
+        errorText = `في «${g.name}» (${getCycleDisplayLabel(cycle)}): القراءة النهائية أصغر من الابتدائية.`;
+        return g;
+      }
+
+      const closedEntry = {
+        ...entry,
+        startReading: effectiveStart,
+        generationKwh: roundKwh(entry.endReading - effectiveStart),
+        closed: true,
+        closedAt: nowIso,
+        closedBy: managerName,
+        updatedAt: nowIso,
+        updatedBy: managerName,
+      };
+      const updatedGen = setGeneratorCycleEntryForMonth(
+        { ...synced, initialStartLocked: true },
+        cycle,
+        selectedMonthKey,
+        closedEntry,
+      );
+      return synchronizeGeneratorCarryover(updatedGen, selectedMonthKey);
+    });
+
+    if (errorText) {
+      setNotice({ type: 'err', text: errorText });
+      return;
+    }
+
+    if (isUsingVirtualMain) {
+      setGeneratorsDraft(nextList);
+    } else {
+      setGeneratorsDraft(nextList);
+    }
+    await persistGenerators(
+      nextList,
+      `تم إقفال ${getCycleDisplayLabel(cycle)} لشهر ${formatBillingMonthLabelAr(selectedMonthKey)} ونقل القراءة النهائية تلقائياً للدورة التالية.`,
     );
   };
 
@@ -321,7 +407,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
   };
 
   const handleSaveAllGenerators = async () => {
-    const listToSave = isUsingVirtualMain
+    const rawList = isUsingVirtualMain
       ? [
           {
             ...quickMainDraft,
@@ -333,6 +419,21 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
         ]
       : generatorsDraft;
 
+    const listToSave = rawList.map((g) => {
+      let updated = synchronizeGeneratorCarryover(g, selectedMonthKey);
+      let shouldLockInitial = Boolean(updated.initialStartLocked);
+      for (const cKey of ['1-15', '16-30'] as GeneratorCycleKey[]) {
+        const entry = getGeneratorCycleEntryForMonth(updated, cKey, selectedMonthKey);
+        if (entry.startReading !== null && entry.endReading !== null) {
+          shouldLockInitial = true;
+        }
+      }
+      if (shouldLockInitial && !updated.initialStartLocked) {
+        updated = { ...updated, initialStartLocked: true };
+      }
+      return updated;
+    });
+
     for (const g of listToSave) {
       for (const cKey of ['1-15', '16-30'] as GeneratorCycleKey[]) {
         const entry = getGeneratorCycleEntryForMonth(g, cKey, selectedMonthKey);
@@ -343,68 +444,230 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
         ) {
           setNotice({
             type: 'err',
-            text: `في «${g.name}» (${cKey}): القراءة النهائية أصغر من الابتدائية.`,
+            text: `في «${g.name}» (${getCycleDisplayLabel(cKey)}): القراءة النهائية أصغر من الابتدائية.`,
           });
           return;
         }
       }
     }
 
-    if (isUsingVirtualMain) {
-      setGeneratorsDraft(listToSave);
-    }
+    setGeneratorsDraft(listToSave);
     await persistGenerators(
       listToSave,
       `تم حفظ قراءات عداد المولد لشهر ${formatBillingMonthLabelAr(selectedMonthKey)} وحساب التوليد والفاقد تلقائياً.`,
     );
   };
 
+  const renderCycleCard = (
+    gen: StationGenerator,
+    cycleKey: GeneratorCycleKey,
+    cycleStats: {
+      hasGeneration: boolean;
+      generationKwh: number;
+      soldKwh: number;
+      lossKwh: number;
+      lossPercent: number | null;
+    },
+  ) => {
+    const cycleTitle = cycleKey === '1-15' ? CYCLE_LABEL_MID : CYCLE_LABEL_END;
+    const entry = getGeneratorCycleEntryForMonth(gen, cycleKey, selectedMonthKey);
+    const startInfo = resolveGeneratorCycleStartInfo(gen, cycleKey, selectedMonthKey);
+    const effectiveStartVal =
+      startInfo.hasCarriedValue && startInfo.startReading !== null
+        ? startInfo.startReading
+        : entry.startReading;
+    const isClosed = entry.closed === true;
+    const canClose = entry.endReading !== null && effectiveStartVal !== null && !isClosed && !saving;
+
+    return (
+      <div className="rounded-xl bg-white border border-slate-200 p-3.5 sm:p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-xs sm:text-sm font-extrabold text-slate-900">
+              {cycleTitle}
+            </span>
+            {isClosed && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold rounded bg-slate-100 text-slate-700 border border-slate-300">
+                <Lock className="w-3 h-3" />
+                مقفلة
+              </span>
+            )}
+          </div>
+          <span
+            className={`px-2 py-0.5 text-[11px] font-bold rounded border ${
+              cycleStats.hasGeneration
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : 'bg-amber-50 text-amber-900 border-amber-200'
+            }`}
+          >
+            {cycleStats.hasGeneration
+              ? formatKwh(cycleStats.generationKwh)
+              : 'لم يسجل توليد بعد'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
+            <div className="flex items-center justify-between gap-1 mb-1">
+              <label className="text-[11px] font-bold text-slate-700">
+                القراءة الابتدائية {startInfo.isReadOnly ? '(تلقائية للقراءة فقط)' : '(أول تشغيل فقط)'}
+              </label>
+            </div>
+            <input
+              type="number"
+              min={0}
+              step="any"
+              dir="ltr"
+              readOnly={startInfo.isReadOnly}
+              value={effectiveStartVal ?? ''}
+              onChange={(e) =>
+                handleCycleReadingChange(
+                  gen.id,
+                  cycleKey,
+                  'startReading',
+                  e.target.value,
+                )
+              }
+              placeholder={startInfo.isFirstRunEditable ? 'أدخل الابتدائية الأولى' : 'تلقائية'}
+              className={`w-full min-h-[40px] px-2.5 py-1.5 text-sm font-bold font-mono-nums border rounded-lg ${
+                startInfo.isReadOnly
+                  ? 'border-slate-200 bg-slate-100 text-slate-700 cursor-not-allowed'
+                  : 'border-teal-400 bg-white text-slate-900'
+              }`}
+            />
+            {startInfo.carriedFromLabel && (
+              <div className="text-[10px] text-slate-500 mt-1 leading-snug">
+                {startInfo.carriedFromLabel}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+              القراءة النهائية {isClosed ? '' : '(أدخل هنا فقط)'}
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="any"
+              dir="ltr"
+              disabled={isClosed}
+              value={entry.endReading ?? ''}
+              onChange={(e) =>
+                handleCycleReadingChange(
+                  gen.id,
+                  cycleKey,
+                  'endReading',
+                  e.target.value,
+                )
+              }
+              placeholder="أدخل القراءة النهائية"
+              className={`w-full min-h-[40px] px-2.5 py-1.5 text-sm font-bold font-mono-nums border rounded-lg ${
+                isClosed
+                  ? 'border-slate-200 bg-slate-100 text-slate-600 cursor-not-allowed'
+                  : 'border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600'
+              }`}
+            />
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-slate-100 space-y-2">
+          <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-lg p-2">
+            <div>
+              <div className="text-[10px] text-slate-500">التوليد</div>
+              <div className="text-xs font-extrabold font-mono-nums text-slate-900">
+                {cycleStats.hasGeneration ? formatKwh(cycleStats.generationKwh) : 'لم يسجل توليد بعد'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">المباع</div>
+              <div className="text-xs font-extrabold font-mono-nums text-teal-800">
+                {formatKwh(cycleStats.soldKwh)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">فاقد {cycleTitle}</div>
+              <div
+                className={`text-xs font-extrabold font-mono-nums ${
+                  !cycleStats.hasGeneration
+                    ? 'text-slate-400'
+                    : (cycleStats.lossPercent ?? 0) > 20
+                      ? 'text-rose-700'
+                      : (cycleStats.lossPercent ?? 0) >= 10
+                        ? 'text-amber-700'
+                        : 'text-emerald-700'
+                }`}
+              >
+                {cycleStats.hasGeneration
+                  ? `${formatKwh(cycleStats.lossKwh)}${
+                      cycleStats.lossPercent !== null ? ` (${cycleStats.lossPercent.toFixed(1)}%)` : ''
+                    }`
+                  : '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            {entry.endReading === null ? (
+              <span className="text-[11px] font-bold text-amber-800">
+                لم يسجل توليد بعد — يجب إدخال النهائية قبل إقفال الدورة
+              </span>
+            ) : isClosed ? (
+              <span className="text-[11px] font-bold text-emerald-700">
+                تم إقفال الدورة وترحيل القراءة النهائية تلقائياً للدورة التالية
+              </span>
+            ) : (
+              <span className="text-[11px] text-slate-600">
+                جاهز لإقفال الدورة وترحيل النهائية
+              </span>
+            )}
+
+            <button
+              type="button"
+              disabled={!canClose}
+              onClick={() => void handleCloseCycle(gen.id, cycleKey)}
+              className="min-h-[36px] px-3 py-1.5 text-xs font-bold rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white transition-colors"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              {isClosed ? 'مقفلة' : 'إقفال الدورة'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-4">
-      {/* Manager-Only Generation Notifications */}
+      {/* Single Manager-Only Alert (only days 13-16 or 28-31) */}
       {managerAlerts.length > 0 && (
         <div className="space-y-2">
           {managerAlerts.map((al) => (
             <div
               key={al.id}
-              className={`rounded-xl border px-4 py-3 flex items-start gap-3 ${
-                al.level === 'critical'
-                  ? 'bg-rose-50 border-2 border-rose-500 text-rose-950'
-                  : al.level === 'warning'
-                    ? 'bg-amber-50 border-amber-300 text-amber-950'
-                    : 'bg-sky-50 border-sky-300 text-sky-950'
-              }`}
+              className="rounded-xl border px-4 py-3 flex items-start gap-3 bg-amber-50 border-amber-300 text-amber-950"
             >
-              {al.level === 'critical' ? (
-                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-              ) : (
-                <BellRing className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-              )}
+              <BellRing className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
               <div className="min-w-0 space-y-0.5">
                 <div className="text-xs sm:text-sm font-extrabold">{al.title}</div>
-                <div className="text-xs leading-relaxed opacity-90">{al.message}</div>
+                <div className="text-xs font-bold text-amber-900">{al.message}</div>
               </div>
             </div>
           ))}
         </div>
       )}
 
-      {/* Windows & Non-Blocking Rule Summary (Compact 2-Column Strip) */}
+      {/* Windows & Non-Blocking Rule Summary */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div className="rounded-xl bg-white border border-slate-200 p-3.5 space-y-1">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
               <Clock className="w-4 h-4 text-teal-700 shrink-0" />
-              قراءة عدادات المشتركين (مرنة ومفتوحة دائماً)
+              قراءة عدادات المشتركين (مستمرة بسلاسة)
             </span>
-            {windowStatus.isSubWindowOpen && (
-              <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-emerald-100 text-emerald-900 border border-emerald-200">
-                فترة الذروة
-              </span>
-            )}
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            لكل مشترك قراءتان شهرياً (منتصف الشهر ~15 ونهايته ~30 — ويمكن الرفع قبلها بسلاسة)، باستثناء من يفضلون قراءة واحدة شهرياً (1-30).
+            للمشتركين حقل «القراءة الحالية» فقط وتصبح سابقة تلقائياً. في احتساب الفاقد، تُوزع قراءة المشترك ذي القراءة الواحدة شهرياً بالتساوي 50% لـ {CYCLE_LABEL_MID} و 50% لـ {CYCLE_LABEL_END} مع بقاء فاتورته كاملة في {CYCLE_LABEL_END}.
           </p>
         </div>
 
@@ -412,7 +675,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
               <Zap className="w-4 h-4 text-teal-700 shrink-0" />
-              إدخال قراءة عداد المولد للمدير (بلا تعطيل للعمل)
+              قراءة عداد المولد (الابتدائية منقولة تلقائياً)
             </span>
             {windowStatus.isMgrWindowOpen && (
               <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-teal-100 text-teal-900 border border-teal-200">
@@ -421,7 +684,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
             )}
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            التنبيه: منتصف الشهر (15–19) ونهاية الشهر (29–4). اعتماد القراءات والسداد يعمل بانسيابية تامة دائماً ويُحسب الفاقد بأثر رجعي فور إدخال المولد.
+            {windowStatus.managerWindowLabel}. القراءة الابتدائية للقراءة فقط وتنقل تلقائياً من نهائية الدورة السابقة.
           </p>
         </div>
       </div>
@@ -437,9 +700,9 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
             <p className="text-xs text-slate-600 mt-0.5">
               إجمالي توليد الشهر المحدد:{' '}
               <strong className="font-mono-nums text-teal-800">
-                {totalMonthlyKwh > 0 ? formatKwh(totalMonthlyKwh) : 'لم يُدخل بعد'}
+                {totalMonthlyKwh > 0 ? formatKwh(totalMonthlyKwh) : 'لم يسجل توليد بعد'}
               </strong>{' '}
-              (يُجمع من قراءة منتصف الشهر 1-15 + قراءة نهاية الشهر 16-30)
+              ({CYCLE_LABEL_MID} + {CYCLE_LABEL_END})
             </p>
           </div>
 
@@ -533,7 +796,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
             {zones.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-bold text-slate-700">
-                  الحارات / الشوارع المغذاة من هذا المولد (لعزل الفاقد بدقة):
+                  الحارات / الشوارع المغذاة من هذا المولد:
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {zones.map((z) => {
@@ -582,13 +845,10 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
           </form>
         )}
 
-        {/* Generators List (Direct Main Generator Card shown immediately even before first save) */}
+        {/* Generators List */}
         <div className="space-y-4">
           {displayedGenerators.map((gen) => {
             const summary = lossSummaryById.get(gen.id);
-            const c1Entry = getGeneratorCycleEntryForMonth(gen, '1-15', selectedMonthKey);
-            const c2Entry = getGeneratorCycleEntryForMonth(gen, '16-30', selectedMonthKey);
-
             const c1 = summary?.cycle1 ?? {
               hasGeneration: false,
               generationKwh: 0,
@@ -643,7 +903,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
                       <span className="text-[11px] font-bold text-teal-800">
                         · {summary?.subscribersCount ?? 0} مشترك
                         {summary && summary.monthlySubscribersCount > 0
-                          ? ` (${summary.semiSubscribersCount} مرتين/شهر · ${summary.monthlySubscribersCount} شهري)`
+                          ? ` (${summary.semiSubscribersCount} مرتين بالشهر · ${summary.monthlySubscribersCount} شهري)`
                           : ''}
                       </span>
                     </div>
@@ -700,7 +960,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
                   </div>
                 </div>
 
-                {/* Edit Meta / Zone Mapping Panel */}
+                {/* Edit Meta Panel */}
                 {isEditingMeta && (
                   <div className="rounded-xl bg-white border border-slate-200 p-3 space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -756,262 +1016,65 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
                   </div>
                 )}
 
-                {/* 3 Cycles Cards */}
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-                  {/* Cycle 1: 1-15 */}
-                  <div className="rounded-xl bg-white border border-slate-200 p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-slate-900">
-                        منتصف الشهر (1 - 15)
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 text-[11px] font-bold rounded border ${
-                          c1.hasGeneration
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            : 'bg-amber-50 text-amber-900 border-amber-200'
-                        }`}
-                      >
-                        {c1.hasGeneration
-                          ? formatKwh(c1.generationKwh)
-                          : 'لم يسجل توليد بعد'}
-                      </span>
-                    </div>
+                {/* Cycle 1 (Mid-Month) and Cycle 2 (End-of-Month) Side by Side */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {renderCycleCard(gen, '1-15', c1)}
+                  {renderCycleCard(gen, '16-30', c2)}
+                </div>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">
-                          القراءة الابتدائية
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          dir="ltr"
-                          value={c1Entry.startReading ?? ''}
-                          onChange={(e) =>
-                            handleCycleReadingChange(
-                              gen.id,
-                              '1-15',
-                              'startReading',
-                              e.target.value,
-                            )
-                          }
-                          placeholder="0"
-                          className="w-full min-h-[38px] px-2.5 py-1.5 text-sm font-bold font-mono-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">
-                          القراءة النهائية
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          dir="ltr"
-                          value={c1Entry.endReading ?? ''}
-                          onChange={(e) =>
-                            handleCycleReadingChange(
-                              gen.id,
-                              '1-15',
-                              'endReading',
-                              e.target.value,
-                            )
-                          }
-                          placeholder="0"
-                          className="w-full min-h-[38px] px-2.5 py-1.5 text-sm font-bold font-mono-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="pt-1 border-t border-slate-100 space-y-1">
-                      <div className="flex items-center justify-between text-xs font-mono-nums">
-                        <span className="text-slate-600">
-                          المباع (1-15): <strong>{formatKwh(c1.soldKwh)}</strong>
-                        </span>
-                        {c1.hasGeneration && c1.lossPercent !== null ? (
-                          <span
-                            className={`font-extrabold ${
-                              c1.lossPercent > 20
-                                ? 'text-rose-700'
-                                : c1.lossPercent >= 10
-                                  ? 'text-amber-700'
-                                  : 'text-emerald-700'
-                            }`}
-                          >
-                            الفاقد: {formatKwh(c1.lossKwh)} ({c1.lossPercent.toFixed(1)}%)
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-sans">الفاقد: —</span>
-                        )}
-                      </div>
-                      {c1.isProvisional && c1.hasGeneration && (
-                        <div className="text-[10px] text-amber-800">
-                          تقديري — يتضمن سحب المشتركين الشهريين قبل قراءة يوم 30
-                        </div>
-                      )}
-                    </div>
+                {/* Bottom Full-Width Summary: فاقد الشهر في الأسفل */}
+                <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs sm:text-sm font-extrabold text-teal-950">
+                      فاقد الشهر ({formatBillingMonthLabelAr(selectedMonthKey)})
+                    </span>
+                    <span className="px-2.5 py-0.5 text-[11px] font-bold rounded bg-white text-teal-900 border border-teal-300">
+                      {cm.hasGeneration
+                        ? cm.isComplete
+                          ? 'الدورتان مكتملتان'
+                          : 'إجمالي المتاح حالياً'
+                        : 'لم يسجل توليد بعد'}
+                    </span>
                   </div>
 
-                  {/* Cycle 2: 16-30 */}
-                  <div className="rounded-xl bg-white border border-slate-200 p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-slate-900">
-                        نهاية الشهر (16 - 30)
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 text-[11px] font-bold rounded border ${
-                          c2.hasGeneration
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            : 'bg-amber-50 text-amber-900 border-amber-200'
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
+                    <div className="rounded-lg bg-white border border-teal-200/80 p-2.5">
+                      <div className="text-[10px] text-slate-500">توليد الشهر</div>
+                      <div className="text-sm font-extrabold font-mono-nums text-slate-900 mt-0.5">
+                        {cm.hasGeneration ? formatKwh(cm.generationKwh) : 'لم يسجل توليد بعد'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white border border-teal-200/80 p-2.5">
+                      <div className="text-[10px] text-slate-500">إجمالي المباع</div>
+                      <div className="text-sm font-extrabold font-mono-nums text-teal-800 mt-0.5">
+                        {formatKwh(roundKwh(c1.soldKwh + c2.soldKwh))}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white border border-teal-200/80 p-2.5">
+                      <div className="text-[10px] text-slate-500">فاقد منتصف + نهاية الشهر</div>
+                      <div className="text-xs font-bold font-mono-nums text-slate-700 mt-1">
+                        {formatKwh(c1.lossKwh)} + {formatKwh(c2.lossKwh)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white border border-teal-300 p-2.5">
+                      <div className="text-[10px] text-teal-900 font-bold">فاقد الشهر</div>
+                      <div
+                        className={`text-sm font-extrabold font-mono-nums mt-0.5 ${
+                          !cm.hasGeneration
+                            ? 'text-slate-400'
+                            : (cm.lossPercent ?? 0) > 20
+                              ? 'text-rose-700'
+                              : (cm.lossPercent ?? 0) >= 10
+                                ? 'text-amber-700'
+                                : 'text-emerald-800'
                         }`}
                       >
-                        {c2.hasGeneration
-                          ? formatKwh(c2.generationKwh)
-                          : 'لم يسجل توليد بعد'}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <div className="flex items-center justify-between mb-1 gap-1">
-                          <label className="text-[10px] font-bold text-slate-600">
-                            القراءة الابتدائية
-                          </label>
-                          {c1Entry.endReading !== null && c2Entry.startReading === null && (
-                            <button
-                              type="button"
-                              onClick={() => handleCarryCycle1EndToCycle2Start(gen.id)}
-                              className="text-[10px] font-bold text-teal-700 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-                            >
-                              <ArrowDown className="w-2.5 h-2.5" />
-                              من نهاية 15
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          dir="ltr"
-                          value={c2Entry.startReading ?? ''}
-                          onChange={(e) =>
-                            handleCycleReadingChange(
-                              gen.id,
-                              '16-30',
-                              'startReading',
-                              e.target.value,
-                            )
-                          }
-                          placeholder={
-                            c1Entry.endReading !== null
-                              ? String(c1Entry.endReading)
-                              : '0'
-                          }
-                          className="w-full min-h-[38px] px-2.5 py-1.5 text-sm font-bold font-mono-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-600 mb-1">
-                          القراءة النهائية
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          dir="ltr"
-                          value={c2Entry.endReading ?? ''}
-                          onChange={(e) =>
-                            handleCycleReadingChange(
-                              gen.id,
-                              '16-30',
-                              'endReading',
-                              e.target.value,
-                            )
-                          }
-                          placeholder="0"
-                          className="w-full min-h-[38px] px-2.5 py-1.5 text-sm font-bold font-mono-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="pt-1 border-t border-slate-100 space-y-1">
-                      <div className="flex items-center justify-between text-xs font-mono-nums">
-                        <span className="text-slate-600">
-                          المباع (16-30): <strong>{formatKwh(c2.soldKwh)}</strong>
-                        </span>
-                        {c2.hasGeneration && c2.lossPercent !== null ? (
-                          <span
-                            className={`font-extrabold ${
-                              c2.lossPercent > 20
-                                ? 'text-rose-700'
-                                : c2.lossPercent >= 10
-                                  ? 'text-amber-700'
-                                  : 'text-emerald-700'
-                            }`}
-                          >
-                            الفاقد: {formatKwh(c2.lossKwh)} ({c2.lossPercent.toFixed(1)}%)
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-sans">الفاقد: —</span>
-                        )}
-                      </div>
-                      {c2.isProvisional && c2.hasGeneration && (
-                        <div className="text-[10px] text-amber-800">
-                          تقديري — قراءات الشهريين مدمجة في الإجمالي الشهري أدناه
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Cycle 3: Monthly 1-30 Total (Combined Semi-Monthly + Monthly Subscribers) */}
-                  <div className="rounded-xl bg-teal-50/70 border border-teal-200 p-3.5 space-y-2.5 flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-teal-950">
-                        الإجمالي الشهري الشامل (1 - 30)
-                      </span>
-                      <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-white text-teal-900 border border-teal-300">
-                        {cm.hasGeneration && !cm.isComplete ? 'جزئي (نصف شهر)' : 'شامل الكل'}
-                      </span>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-teal-900">
-                        مجموع توليد المولد ({formatBillingMonthLabelAr(selectedMonthKey)}):
-                      </div>
-                      <div className="text-lg font-extrabold font-mono-nums text-teal-950">
                         {cm.hasGeneration
-                          ? formatKwh(cm.generationKwh)
-                          : 'لم يسجل توليد بعد'}
+                          ? `${formatKwh(cm.lossKwh)}${
+                              cm.lossPercent !== null ? ` (${cm.lossPercent.toFixed(1)}%)` : ''
+                            }`
+                          : '—'}
                       </div>
-                    </div>
-
-                    <div className="pt-1 border-t border-teal-200/70 space-y-1">
-                      <div className="flex items-center justify-between text-xs font-mono-nums">
-                        <span className="text-teal-900">
-                          إجمالي المباع: <strong>{formatKwh(cm.soldKwh)}</strong>
-                        </span>
-                        {cm.hasGeneration && cm.lossPercent !== null ? (
-                          <span
-                            className={`font-extrabold ${
-                              cm.lossPercent > 20
-                                ? 'text-rose-700'
-                                : cm.lossPercent >= 10
-                                  ? 'text-amber-700'
-                                  : 'text-emerald-800'
-                            }`}
-                          >
-                            الفاقد: {formatKwh(cm.lossKwh)} ({cm.lossPercent.toFixed(1)}%)
-                          </span>
-                        ) : (
-                          <span className="text-slate-500 font-sans">الفاقد: —</span>
-                        )}
-                      </div>
-                      {cm.hasGeneration && !cm.isComplete && (
-                        <div className="text-[10px] text-teal-900">
-                          يظهر الفاقد الشهري الشامل بعد تسجيل قراءة الدورة الثانية أيضاً
-                        </div>
-                      )}
                     </div>
                   </div>
                 </div>

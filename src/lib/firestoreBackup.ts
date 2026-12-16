@@ -1495,12 +1495,20 @@ export async function loadStaffVaultFromFirestore(
   }
 }
 
-function timestampToIso(val: unknown): string {
+function timestampToIsoOrEmpty(val: unknown): string {
   if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate?: unknown }).toDate === 'function') {
-    return (val as Timestamp).toDate().toISOString();
+    try {
+      return (val as Timestamp).toDate().toISOString();
+    } catch {
+      return '';
+    }
   }
-  if (typeof val === 'string' && val) return val;
-  return new Date().toISOString();
+  if (typeof val === 'string' && val.trim()) return val.trim();
+  return '';
+}
+
+function timestampToIso(val: unknown): string {
+  return timestampToIsoOrEmpty(val) || new Date().toISOString();
 }
 
 function resolveFirestoreCollectorUid(raw: string): string {
@@ -1873,7 +1881,7 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
         : {}),
       collectorUid: String(x.collectorUid ?? ''),
       collectorName: String(x.collectorName ?? 'المحصّل'),
-      recordedAt: timestampToIso(x.recordedAt ?? x.createdAt),
+      recordedAt: timestampToIsoOrEmpty(x.recordedAt ?? x.createdAt),
       syncStatus: 'synced',
     });
   });
@@ -1902,7 +1910,7 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
       ...(typeof x.receiptProvisional === 'boolean'
         ? { receiptProvisional: x.receiptProvisional }
         : {}),
-      paidAt: timestampToIso(x.paidAt ?? x.createdAt),
+      paidAt: timestampToIsoOrEmpty(x.paidAt ?? x.createdAt),
       syncStatus: 'synced',
     });
   });
@@ -1945,7 +1953,7 @@ export async function loadStationCloudActivityFromFirestore(stationId: string): 
         ? { noPhotoReason: x.noPhotoReason }
         : {}),
       photoUrl: '',
-      createdAt: timestampToIso(x.createdAt),
+      createdAt: timestampToIsoOrEmpty(x.createdAt),
       syncStatus: 'synced',
     });
   });
@@ -2191,12 +2199,20 @@ export async function mergeCloudActivityIntoAdminBackup(
           subscribersMap[s.id] = s;
         }
 
+        const expensesMap: typeof rawBucket.expenses = {};
+        for (const [k, e] of Object.entries(rawBucket.expenses ?? {})) {
+          if (e && isPostBackupClear(e.date || e.createdAt)) {
+            expensesMap[k] = e;
+          }
+        }
+
         nextStationData[stationId] = {
           ...rawBucket,
           subscribers: subscribersMap,
           readings: readingsMap,
           receipts: receiptsMap,
           alerts: alertsMap,
+          expenses: expensesMap,
           collectorLocations: locsMap,
           payments: paymentsMap,
           ledger: ledgerMap,
@@ -2249,7 +2265,7 @@ function mapSnapshotReading(id: string, x: Record<string, unknown>): MeterReadin
       : {}),
     collectorUid: String(x.collectorUid ?? ''),
     collectorName: String(x.collectorName ?? 'المحصّل'),
-    recordedAt: timestampToIso(x.recordedAt ?? x.createdAt),
+    recordedAt: timestampToIsoOrEmpty(x.recordedAt ?? x.createdAt),
     syncStatus: 'synced',
     firestoreSynced: true,
   };
@@ -2277,7 +2293,7 @@ function mapSnapshotReceipt(id: string, x: Record<string, unknown>): PaymentRece
     ...(typeof x.receiptProvisional === 'boolean'
       ? { receiptProvisional: x.receiptProvisional }
       : {}),
-    paidAt: timestampToIso(x.paidAt ?? x.createdAt),
+    paidAt: timestampToIsoOrEmpty(x.paidAt ?? x.createdAt),
     syncStatus: 'synced',
     firestoreSynced: true,
   };
@@ -2321,7 +2337,7 @@ function mapSnapshotAlert(
       ? { noPhotoReason: x.noPhotoReason }
       : {}),
     photoUrl: '',
-    createdAt: timestampToIso(x.createdAt),
+    createdAt: timestampToIsoOrEmpty(x.createdAt),
     syncStatus: 'synced',
     firestoreSynced: true,
   };
@@ -2394,15 +2410,24 @@ function sanitizeZoneCycleMap(raw: unknown): Record<string, Record<string, numbe
   return out;
 }
 
-function mapSnapshotTariffSettings(x: Record<string, unknown>): StationTariffSettings {
-  const zoneGen: Record<string, number> = {};
-  if (x.zoneGeneratorKwh && typeof x.zoneGeneratorKwh === 'object' && !Array.isArray(x.zoneGeneratorKwh)) {
-    for (const [k, v] of Object.entries(x.zoneGeneratorKwh as Record<string, unknown>)) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n >= 0) zoneGen[k] = n;
+function sanitizeNumericMap(raw: unknown, maxVal = 100000000): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = k.trim().slice(0, 60);
+    const n = Number(v);
+    if (cleanKey && Number.isFinite(n) && n >= 0 && n <= maxVal) {
+      out[cleanKey] = Math.round(n * 100) / 100;
     }
   }
+  return out;
+}
+
+function mapSnapshotTariffSettings(x: Record<string, unknown>): StationTariffSettings {
+  const zoneGen = sanitizeNumericMap(x.zoneGeneratorKwh);
   const zoneCycleGen = sanitizeZoneCycleMap(x.zoneCycleGeneratorKwh);
+  const zoneQuotaPercents = sanitizeNumericMap(x.zoneQuotaPercents, 100);
+  const zoneCycleTotalGenKwh = sanitizeNumericMap(x.zoneCycleTotalGenKwh);
   const generators = sanitizeGeneratorList(x.generators);
   return {
     pricePerKwh: Math.max(0, Number(x.pricePerKwh ?? 0)),
@@ -2411,6 +2436,11 @@ function mapSnapshotTariffSettings(x: Record<string, unknown>): StationTariffSet
     mainGeneratorKwh: Math.max(0, Number(x.mainGeneratorKwh ?? 0)),
     ...(Object.keys(zoneGen).length > 0 ? { zoneGeneratorKwh: zoneGen } : {}),
     ...(Object.keys(zoneCycleGen).length > 0 ? { zoneCycleGeneratorKwh: zoneCycleGen } : {}),
+    ...(Object.keys(zoneQuotaPercents).length > 0 ? { zoneQuotaPercents } : {}),
+    ...(typeof x.zoneQuotaPercentsLocked === 'boolean'
+      ? { zoneQuotaPercentsLocked: x.zoneQuotaPercentsLocked }
+      : {}),
+    ...(Object.keys(zoneCycleTotalGenKwh).length > 0 ? { zoneCycleTotalGenKwh } : {}),
     ...(generators.length > 0 ? { generators } : {}),
     updatedAt: timestampToIso(x.updatedAt),
     updatedBy: String(x.updatedBy ?? 'manager'),
@@ -2438,6 +2468,8 @@ export async function saveStationTariffSettingsToFirestore(params: {
       }
     }
     const cleanZoneCycleGen = sanitizeZoneCycleMap(params.station.zoneCycleGeneratorKwh);
+    const cleanZoneQuotaPercents = sanitizeNumericMap(params.station.zoneQuotaPercents, 100);
+    const cleanZoneCycleTotalGen = sanitizeNumericMap(params.station.zoneCycleTotalGenKwh);
     const cleanGenerators = sanitizeGeneratorList(params.station.generators).slice(0, 50);
 
     const legacyPayload: Record<string, unknown> = {
@@ -2456,12 +2488,25 @@ export async function saveStationTariffSettingsToFirestore(params: {
       legacyPayload.managerCode = normalizeCodeForHash(params.managerCode);
     }
 
-    const payload: Record<string, unknown> = {
-      ...legacyPayload,
+    const extraQuotaFields: Record<string, unknown> = {
       ...(Object.keys(cleanZoneCycleGen).length > 0
         ? { zoneCycleGeneratorKwh: cleanZoneCycleGen }
         : {}),
+      ...(Object.keys(cleanZoneQuotaPercents).length > 0
+        ? { zoneQuotaPercents: cleanZoneQuotaPercents }
+        : {}),
+      ...(typeof params.station.zoneQuotaPercentsLocked === 'boolean'
+        ? { zoneQuotaPercentsLocked: params.station.zoneQuotaPercentsLocked }
+        : {}),
+      ...(Object.keys(cleanZoneCycleTotalGen).length > 0
+        ? { zoneCycleTotalGenKwh: cleanZoneCycleTotalGen }
+        : {}),
       ...(cleanGenerators.length > 0 ? { generators: cleanGenerators } : {}),
+    };
+
+    const payload: Record<string, unknown> = {
+      ...legacyPayload,
+      ...extraQuotaFields,
     };
 
     const tariffRef = doc(db, 'stations', safeStationId, 'settings', 'tariff');
@@ -2492,10 +2537,7 @@ export async function saveStationTariffSettingsToFirestore(params: {
       };
       const extendedStationPatch: Record<string, unknown> = {
         ...legacyStationPatch,
-        ...(Object.keys(cleanZoneCycleGen).length > 0
-          ? { zoneCycleGeneratorKwh: cleanZoneCycleGen }
-          : {}),
-        ...(cleanGenerators.length > 0 ? { generators: cleanGenerators } : {}),
+        ...extraQuotaFields,
       };
       await updateDoc(stationRef, extendedStationPatch).catch(() =>
         updateDoc(stationRef, legacyStationPatch).catch(() => {}),
@@ -2523,10 +2565,7 @@ export async function saveStationTariffSettingsToFirestore(params: {
       };
       const extendedDoc: Record<string, unknown> = {
         ...legacyDoc,
-        ...(Object.keys(cleanZoneCycleGen).length > 0
-          ? { zoneCycleGeneratorKwh: cleanZoneCycleGen }
-          : {}),
-        ...(cleanGenerators.length > 0 ? { generators: cleanGenerators } : {}),
+        ...extraQuotaFields,
       };
       await setDoc(stationRef, extendedDoc).catch(() =>
         setDoc(stationRef, legacyDoc).catch(() => {}),
@@ -2707,6 +2746,26 @@ export async function saveStationSubscriberToFirestore(params: {
         updatedAt: serverTimestamp(),
       });
       return true;
+    }
+
+    // Never allow a balance/meter repair patch to resurrect a deleted subscriber
+    if (
+      params.subscriber.pendingAction === 'balance' ||
+      params.subscriber.pendingAction === 'meter'
+    ) {
+      return false;
+    }
+    if (params.subscriber.pendingAction === 'reading') {
+      const stationSnap = await loadStationDocFromFirestore(safeStationId).catch(() => null);
+      if (
+        stationSnap &&
+        stationSnap.foundationalExcelUploaded === false &&
+        stationSnap.foundationalClearedAt &&
+        (!stationSnap.foundationalExcelUploadedAt ||
+          String(stationSnap.foundationalClearedAt) >= String(stationSnap.foundationalExcelUploadedAt))
+      ) {
+        return false;
+      }
     }
 
     const explicitAssignedId = String(params.subscriber.assignedCollectorId ?? '')
@@ -2978,6 +3037,17 @@ export function mapSnapshotStationDoc(
       return Object.keys(zc).length > 0 ? { zoneCycleGeneratorKwh: zc } : {};
     })(),
     ...(() => {
+      const zp = sanitizeNumericMap(x.zoneQuotaPercents, 100);
+      return Object.keys(zp).length > 0 ? { zoneQuotaPercents: zp } : {};
+    })(),
+    ...(typeof x.zoneQuotaPercentsLocked === 'boolean'
+      ? { zoneQuotaPercentsLocked: x.zoneQuotaPercentsLocked }
+      : {}),
+    ...(() => {
+      const zt = sanitizeNumericMap(x.zoneCycleTotalGenKwh);
+      return Object.keys(zt).length > 0 ? { zoneCycleTotalGenKwh: zt } : {};
+    })(),
+    ...(() => {
       const gens = sanitizeGeneratorList(x.generators);
       return gens.length > 0 ? { generators: gens } : {};
     })(),
@@ -3058,7 +3128,7 @@ export function mapSnapshotSubscriberDoc(
       ? { billingCycle: x.billingCycle }
       : {}),
     syncStatus: 'synced',
-    updatedAt: timestampToIso(x.updatedAt),
+    updatedAt: timestampToIsoOrEmpty(x.updatedAt),
   };
 }
 
@@ -3189,6 +3259,13 @@ export function subscribeRoleRealtimeSync(
     unsubscribers.push(
       onSnapshot(
         collection(db, 'codes'),
+        () => triggerAdminChange(),
+        () => {},
+      ),
+    );
+    unsubscribers.push(
+      onSnapshot(
+        collection(db, 'stations'),
         () => triggerAdminChange(),
         () => {},
       ),

@@ -227,13 +227,16 @@ service cloud.firestore {
 
     function isValidStation(data) {
       return data.keys().hasAll(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'licenseCode', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'ownerUid', 'updatedAt'])
-        && data.keys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'zoneCycleGeneratorKwh', 'generators', 'licenseCode', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'ownerUid', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'foundationalClearedAt', 'testModeCleared', 'managerCode', 'updatedAt'])
+        && data.keys().hasOnly(['stationName', 'kwhPriceYer', 'minimumFeeYer', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'zoneCycleGeneratorKwh', 'zoneQuotaPercents', 'zoneQuotaPercentsLocked', 'zoneCycleTotalGenKwh', 'generators', 'licenseCode', 'licenseStatus', 'maxCollectors', 'maxSubscribers', 'ownerUid', 'aiPhotoVerificationEnabled', 'aiPhotoVerificationSealed', 'aiPhotoVerificationSealedAt', 'officialModeStarted', 'officialModeStartedAt', 'foundationalExcelUploaded', 'foundationalExcelUploadedAt', 'foundationalClearedAt', 'testModeCleared', 'managerCode', 'updatedAt'])
         && data.stationName is string && data.stationName.size() >= 2 && data.stationName.size() <= 120
         && data.kwhPriceYer is number && data.kwhPriceYer >= 0 && data.kwhPriceYer <= 100000
         && data.minimumFeeYer is number && data.minimumFeeYer >= 0 && data.minimumFeeYer <= 500000
         && data.mainGeneratorKwh is number && data.mainGeneratorKwh >= 0
         && (!('zoneGeneratorKwh' in data) || (data.zoneGeneratorKwh is map && data.zoneGeneratorKwh.size() <= 200))
         && (!('zoneCycleGeneratorKwh' in data) || (data.zoneCycleGeneratorKwh is map && data.zoneCycleGeneratorKwh.size() <= 200))
+        && (!('zoneQuotaPercents' in data) || (data.zoneQuotaPercents is map && data.zoneQuotaPercents.size() <= 200))
+        && (!('zoneQuotaPercentsLocked' in data) || data.zoneQuotaPercentsLocked is bool)
+        && (!('zoneCycleTotalGenKwh' in data) || (data.zoneCycleTotalGenKwh is map && data.zoneCycleTotalGenKwh.size() <= 100))
         && (!('generators' in data) || (data.generators is list && data.generators.size() <= 50))
         && isValidCode(data.licenseCode)
         && data.licenseStatus in ['active', 'suspended']
@@ -273,13 +276,16 @@ service cloud.firestore {
 
     function isValidStationTariff(data) {
       return data.keys().hasAll(['pricePerKwh', 'minCharge', 'stationName', 'mainGeneratorKwh', 'updatedAt', 'updatedBy', 'version'])
-        && data.keys().hasOnly(['pricePerKwh', 'minCharge', 'stationName', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'zoneCycleGeneratorKwh', 'generators', 'updatedAt', 'updatedBy', 'version', 'managerCode'])
+        && data.keys().hasOnly(['pricePerKwh', 'minCharge', 'stationName', 'mainGeneratorKwh', 'zoneGeneratorKwh', 'zoneCycleGeneratorKwh', 'zoneQuotaPercents', 'zoneQuotaPercentsLocked', 'zoneCycleTotalGenKwh', 'generators', 'updatedAt', 'updatedBy', 'version', 'managerCode'])
         && data.pricePerKwh is number && data.pricePerKwh >= 0 && data.pricePerKwh <= 100000
         && data.minCharge is number && data.minCharge >= 0 && data.minCharge <= 500000
         && data.stationName is string && data.stationName.size() >= 2 && data.stationName.size() <= 120
         && data.mainGeneratorKwh is number && data.mainGeneratorKwh >= 0
         && (!('zoneGeneratorKwh' in data) || (data.zoneGeneratorKwh is map && data.zoneGeneratorKwh.size() <= 200))
         && (!('zoneCycleGeneratorKwh' in data) || (data.zoneCycleGeneratorKwh is map && data.zoneCycleGeneratorKwh.size() <= 200))
+        && (!('zoneQuotaPercents' in data) || (data.zoneQuotaPercents is map && data.zoneQuotaPercents.size() <= 200))
+        && (!('zoneQuotaPercentsLocked' in data) || data.zoneQuotaPercentsLocked is bool)
+        && (!('zoneCycleTotalGenKwh' in data) || (data.zoneCycleTotalGenKwh is map && data.zoneCycleTotalGenKwh.size() <= 100))
         && (!('generators' in data) || (data.generators is list && data.generators.size() <= 50))
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 120
         && data.version is number && data.version >= 1

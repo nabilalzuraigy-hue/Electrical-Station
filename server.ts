@@ -57,6 +57,9 @@ interface StationRecord {
   maxSubscribers: number;
   zoneGeneratorKwh?: Record<string, number>;
   zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
+  zoneQuotaPercents?: Record<string, number>;
+  zoneQuotaPercentsLocked?: boolean;
+  zoneCycleTotalGenKwh?: Record<string, number>;
   generators?: unknown[];
   tariffVersion?: number;
   tariffUpdatedBy?: string;
@@ -1352,6 +1355,22 @@ function findBucketSubscriber(
   );
 }
 
+function getStationClearCutoffServer(st?: StationRecord | null): string {
+  if (!st || st.foundationalExcelUploaded !== false || !st.foundationalClearedAt) {
+    return '';
+  }
+  const clr = String(st.foundationalClearedAt);
+  const up = String(st.foundationalExcelUploadedAt ?? '');
+  if (up && up > clr) return '';
+  return clr;
+}
+
+function isAfterClearServer(ts: unknown, cutoff: string): boolean {
+  if (!cutoff) return true;
+  if (typeof ts !== 'string' || !ts) return false;
+  return ts > cutoff;
+}
+
 function mergeBucketDataIntoStore(
   stationId: string,
   bucketIn: Partial<StationDataBucket>,
@@ -1367,9 +1386,11 @@ function mergeBucketDataIntoStore(
     ledger: bucketIn.ledger ?? {},
   });
   const target = getBucket(stationId);
+  const clearCutoff = getStationClearCutoffServer(store.stations[stationId]);
 
   for (const [subKey, incomingSub] of Object.entries(cleanBucket.subscribers)) {
     if (!incomingSub) continue;
+    if (!isAfterClearServer(incomingSub.updatedAt, clearCutoff)) continue;
     target.subscribers[subKey] = mergeSubscriberRecordsServer(
       target.subscribers[subKey],
       incomingSub,
@@ -1377,7 +1398,7 @@ function mergeBucketDataIntoStore(
   }
 
   for (const [rdKey, incomingRd] of Object.entries(cleanBucket.readings)) {
-    if (!incomingRd) continue;
+    if (!incomingRd || !isAfterClearServer(incomingRd.recordedAt, clearCutoff)) continue;
     const existing = target.readings[rdKey];
     if (!existing) {
       target.readings[rdKey] = incomingRd;
@@ -1396,14 +1417,14 @@ function mergeBucketDataIntoStore(
   }
 
   for (const [rcKey, incomingRc] of Object.entries(cleanBucket.receipts)) {
-    if (!incomingRc) continue;
+    if (!incomingRc || !isAfterClearServer(incomingRc.paidAt, clearCutoff)) continue;
     if (!target.receipts[rcKey]) {
       target.receipts[rcKey] = incomingRc;
     }
   }
 
   for (const [alKey, incomingAl] of Object.entries(cleanBucket.alerts)) {
-    if (!incomingAl) continue;
+    if (!incomingAl || !isAfterClearServer(incomingAl.createdAt, clearCutoff)) continue;
     const existing = target.alerts[alKey];
     if (!existing || (existing.status === 'pending' && incomingAl.status !== 'pending')) {
       target.alerts[alKey] = incomingAl;
@@ -1412,7 +1433,7 @@ function mergeBucketDataIntoStore(
 
   if (!target.payments) target.payments = {};
   for (const [payKey, incomingPay] of Object.entries(cleanBucket.payments ?? {})) {
-    if (!incomingPay) continue;
+    if (!incomingPay || !isAfterClearServer(incomingPay.paidAt, clearCutoff)) continue;
     if (!target.payments[payKey]) {
       target.payments[payKey] = incomingPay;
     }
@@ -1420,13 +1441,21 @@ function mergeBucketDataIntoStore(
 
   if (!target.ledger) target.ledger = {};
   for (const [ledKey, incomingLed] of Object.entries(cleanBucket.ledger ?? {})) {
-    if (!incomingLed) continue;
+    if (!incomingLed || !isAfterClearServer(incomingLed.createdAt || incomingLed.date, clearCutoff)) {
+      continue;
+    }
     if (!target.ledger[ledKey]) {
       target.ledger[ledKey] = incomingLed;
     }
   }
 
-  Object.assign(target.expenses ?? {}, cleanBucket.expenses ?? {});
+  for (const [exKey, incomingEx] of Object.entries(cleanBucket.expenses ?? {})) {
+    if (!incomingEx || !isAfterClearServer(incomingEx.createdAt || incomingEx.date, clearCutoff)) {
+      continue;
+    }
+    if (!target.expenses) target.expenses = {};
+    target.expenses[exKey] = incomingEx;
+  }
   for (const [locKey, incomingLoc] of Object.entries(
     cleanBucket.collectorLocations ?? {},
   )) {
@@ -1459,6 +1488,12 @@ function readRestTs(v?: FirestoreRestValue): string {
   if (typeof v?.timestampValue === 'string') return v.timestampValue;
   if (typeof v?.stringValue === 'string') return v.stringValue;
   return new Date().toISOString();
+}
+
+function readRestTsOrEmpty(v?: FirestoreRestValue): string {
+  if (typeof v?.timestampValue === 'string') return v.timestampValue;
+  if (typeof v?.stringValue === 'string') return v.stringValue;
+  return '';
 }
 
 async function fetchFirestoreSubcollectionDocs(
@@ -1538,7 +1573,7 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
           : {}),
         collectorCode: readRestStr(f.collectorUid),
         collectorName: readRestStr(f.collectorName) || 'المحصّل',
-        recordedAt: readRestTs(f.recordedAt ?? f.createdAt),
+        recordedAt: readRestTsOrEmpty(f.recordedAt ?? f.createdAt),
       };
     }
 
@@ -1564,7 +1599,7 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
         remainingBalanceYer: readRestNum(f.remainingBalanceYer),
         collectorCode: readRestStr(f.collectorUid),
         collectorName: readRestStr(f.collectorName) || 'المحصّل',
-        paidAt: readRestTs(f.paidAt ?? f.createdAt),
+        paidAt: readRestTsOrEmpty(f.paidAt ?? f.createdAt),
       };
     }
 
@@ -1594,7 +1629,7 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
         editedReading: readRestNum(f.editedReading),
         previousReading: readRestNum(f.previousReading),
         photoUrl: '',
-        createdAt: readRestTs(f.createdAt),
+        createdAt: readRestTsOrEmpty(f.createdAt),
       };
     }
 
@@ -1637,7 +1672,7 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
         recordedByRole:
           roleRaw === 'collector' || roleRaw === 'manager' ? roleRaw : 'accountant',
         recordedByName: readRestStr(f.recordedByName) || 'المحاسب',
-        paidAt: readRestTs(f.paidAt ?? f.createdAt),
+        paidAt: readRestTsOrEmpty(f.paidAt ?? f.createdAt),
         balanceBeforeYer: readRestNum(f.balanceBeforeYer),
         balanceAfterYer: readRestNum(f.balanceAfterYer),
         ...(f.creditAddedYer ? { creditAddedYer: readRestNum(f.creditAddedYer) } : {}),
@@ -1667,7 +1702,7 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
           entryTypeRaw === 'opening_balance'
             ? entryTypeRaw
             : 'payment',
-        date: readRestTs(f.date ?? f.createdAt),
+        date: readRestTsOrEmpty(f.date ?? f.createdAt),
         description: readRestStr(f.description),
         debitYer: readRestNum(f.debitYer),
         creditYer: readRestNum(f.creditYer),
@@ -1688,7 +1723,7 @@ async function hydrateStationActivityFromFirestore(stationId: string): Promise<v
           ? { transactionRef: readRestStr(f.transactionRef) }
           : {}),
         createdBy: readRestStr(f.createdBy) || 'المحاسب',
-        createdAt: readRestTs(f.createdAt),
+        createdAt: readRestTsOrEmpty(f.createdAt),
         ...(f.isTest?.booleanValue === true ? { isTest: true } : {}),
       };
     }
@@ -2913,10 +2948,75 @@ async function startServer() {
         }
       }
     } else {
+      const prevStationSnapshots: Record<string, StationRecord | undefined> = {};
       if (incomingStations) {
         for (const [k, v] of Object.entries(incomingStations)) {
           if (v && typeof v === 'object' && v.stationId) {
-            store.stations[k] = v;
+            const existingSt = store.stations[k];
+            prevStationSnapshots[k] = existingSt;
+            if (!existingSt) {
+              store.stations[k] = v;
+              continue;
+            }
+            const curUp = String(existingSt.foundationalExcelUploadedAt ?? '');
+            const incUp = String(v.foundationalExcelUploadedAt ?? '');
+            const latestUp = incUp >= curUp ? incUp : curUp;
+            const curClr = String(existingSt.foundationalClearedAt ?? '');
+            const incClr = String(v.foundationalClearedAt ?? '');
+            const latestClr = incClr >= curClr ? incClr : curClr;
+            const existingTs = String(existingSt.updatedAt || curClr || curUp || '');
+            const incomingTs = String(v.updatedAt || incClr || incUp || '');
+            const basePicked =
+              incomingTs && (!existingTs || incomingTs >= existingTs)
+                ? { ...existingSt, ...v }
+                : { ...v, ...existingSt };
+            if (latestClr && latestClr >= latestUp) {
+              const cleanedSt: StationRecord = {
+                ...basePicked,
+                foundationalExcelUploaded: false,
+                foundationalClearedAt: latestClr,
+              };
+              delete cleanedSt.foundationalExcelUploadedAt;
+              store.stations[k] = cleanedSt;
+              const target = getBucket(k);
+              const filterAfter = <T extends object>(
+                rec: Record<string, T> | undefined,
+                pickTs: (item: T) => unknown,
+              ): Record<string, T> => {
+                const out: Record<string, T> = {};
+                for (const [rk, rv] of Object.entries(rec ?? {})) {
+                  if (rv && isAfterClearServer(pickTs(rv), latestClr)) out[rk] = rv;
+                }
+                return out;
+              };
+              target.subscribers = filterAfter(target.subscribers, (s) => s.updatedAt);
+              target.readings = filterAfter(target.readings, (r) => r.recordedAt);
+              target.receipts = filterAfter(target.receipts, (rc) => rc.paidAt);
+              target.alerts = filterAfter(target.alerts, (al) => al.createdAt);
+              target.payments = filterAfter(target.payments ?? {}, (p) => p.paidAt);
+              target.ledger = filterAfter(target.ledger ?? {}, (l) => l.createdAt || l.date);
+              target.expenses = filterAfter(target.expenses ?? {}, (ex) => ex.createdAt || ex.date);
+              if (
+                Object.keys(target.receipts).length === 0 &&
+                Object.keys(target.payments ?? {}).length === 0
+              ) {
+                target.receiptCounter = 0;
+              }
+            } else if (latestUp) {
+              const uploadedSt: StationRecord = {
+                ...basePicked,
+                foundationalExcelUploaded: true,
+                foundationalExcelUploadedAt: latestUp,
+              };
+              delete uploadedSt.foundationalClearedAt;
+              store.stations[k] = uploadedSt;
+              if (v.foundationalExcelUploaded && incUp > curUp) {
+                const target = getBucket(k);
+                target.subscribers = {};
+              }
+            } else {
+              store.stations[k] = basePicked;
+            }
           }
         }
       }
@@ -2939,6 +3039,19 @@ async function startServer() {
       if (incomingStationData) {
         for (const [stId, bucketIn] of Object.entries(incomingStationData)) {
           if (!bucketIn || typeof bucketIn !== 'object') continue;
+          const prevSt = prevStationSnapshots[stId];
+          const incSt = incomingStations?.[stId];
+          const prevUp = String(prevSt?.foundationalExcelUploadedAt ?? '');
+          const incUp = String(incSt?.foundationalExcelUploadedAt ?? '');
+          if (
+            incSt?.foundationalExcelUploaded &&
+            incUp &&
+            incUp > prevUp &&
+            !getStationClearCutoffServer(store.stations[stId])
+          ) {
+            const target = getBucket(stId);
+            target.subscribers = {};
+          }
           mergeBucketDataIntoStore(stId, bucketIn);
         }
       }
@@ -3488,6 +3601,39 @@ async function startServer() {
         }
       }
       station.zoneCycleGeneratorKwh = sanitizedCycle;
+    }
+    if (
+      req.body?.zoneQuotaPercents &&
+      typeof req.body.zoneQuotaPercents === 'object' &&
+      !Array.isArray(req.body.zoneQuotaPercents)
+    ) {
+      const sanitizedPercents: Record<string, number> = {};
+      for (const [k, v] of Object.entries(req.body.zoneQuotaPercents)) {
+        const zoneName = String(k ?? '').trim().slice(0, 120);
+        const val = Number(v);
+        if (zoneName && Number.isFinite(val) && val >= 0 && val <= 100) {
+          sanitizedPercents[zoneName] = Math.round(val * 100) / 100;
+        }
+      }
+      station.zoneQuotaPercents = sanitizedPercents;
+    }
+    if (typeof req.body?.zoneQuotaPercentsLocked === 'boolean') {
+      station.zoneQuotaPercentsLocked = req.body.zoneQuotaPercentsLocked;
+    }
+    if (
+      req.body?.zoneCycleTotalGenKwh &&
+      typeof req.body.zoneCycleTotalGenKwh === 'object' &&
+      !Array.isArray(req.body.zoneCycleTotalGenKwh)
+    ) {
+      const sanitizedTotals: Record<string, number> = {};
+      for (const [k, v] of Object.entries(req.body.zoneCycleTotalGenKwh)) {
+        const key = String(k ?? '').trim().slice(0, 60);
+        const val = Number(v);
+        if (key && Number.isFinite(val) && val >= 0) {
+          sanitizedTotals[key] = Math.round(val * 100) / 100;
+        }
+      }
+      station.zoneCycleTotalGenKwh = sanitizedTotals;
     }
     if (Array.isArray(req.body?.generators)) {
       station.generators = req.body.generators.slice(0, 50);
@@ -5786,6 +5932,7 @@ Return JSON with:
     bucket.payments = {};
     bucket.ledger = {};
     bucket.alerts = {};
+    bucket.expenses = {};
     bucket.receiptCounter = 0;
     station.foundationalExcelUploaded = false;
     delete station.foundationalExcelUploadedAt;

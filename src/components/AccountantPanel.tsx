@@ -419,10 +419,25 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
     onTriggerSilentSync?.();
   };
 
-  const computedSubscribers = useMemo(
-    () => sortSubscribersByRule0(withComputedMeterFlags(state.subscribers)),
-    [state.subscribers],
-  );
+  const clearCutoff = useMemo(() => {
+    const st = state.station;
+    if (st.foundationalExcelUploaded !== false || !st.foundationalClearedAt) return '';
+    const clr = String(st.foundationalClearedAt);
+    const up = String(st.foundationalExcelUploadedAt ?? '');
+    if (up && up > clr) return '';
+    return clr;
+  }, [
+    state.station.foundationalExcelUploaded,
+    state.station.foundationalClearedAt,
+    state.station.foundationalExcelUploadedAt,
+  ]);
+
+  const computedSubscribers = useMemo(() => {
+    const active = clearCutoff
+      ? state.subscribers.filter((s) => Boolean(s.updatedAt) && String(s.updatedAt) > clearCutoff)
+      : state.subscribers;
+    return sortSubscribersByRule0(withComputedMeterFlags(active));
+  }, [state.subscribers, clearCutoff]);
 
   const activeSubscribersSource = useMemo<(Subscriber | TestSubscriberRecord)[]>(() => {
     if (useTestLedger && !officialStarted) {
@@ -559,6 +574,7 @@ export const AccountantPanel: React.FC<AccountantPanelProps> = ({
 
   useEffect(() => {
     if (useTestLedger && !officialStarted) return;
+    if (clearCutoff) return;
     const current = accStateRef.current;
     const changedParts: string[] = [];
     const nextSubscribers = current.subscribers.map((sub) => {

@@ -59,6 +59,16 @@ import {
   setLocalReceiptCounterFloor,
 } from './receiptSequence';
 import {
+  clearPendingFoundationalLifecycle,
+  getPendingLifecycleMirror,
+  loadPendingFoundationalLifecycle,
+  savePendingFoundationalLifecycle,
+} from './foundationalLifecycleQueue';
+import {
+  syncFoundationalDeleteToCloud,
+  syncFoundationalUploadToCloud,
+} from './testMode';
+import {
   clearCloudVaultLocalCache,
   CLOUD_ADMIN_TOKEN,
   canUseCloudAdminFallback,
@@ -630,12 +640,10 @@ export async function fetchStationSubscribersAdmin(
         ...s,
         syncStatus: 'synced' as const,
       }));
-      const fsCleared =
-        fsStation?.foundationalExcelUploaded === false &&
-        Boolean(fsStation?.foundationalClearedAt);
+      const fsClearCutoff = getStationClearCutoff(fsStation);
       let baseSubs: Subscriber[] = serverSubs;
-      if (fsCleared) {
-        baseSubs = fsSubs;
+      if (fsClearCutoff) {
+        baseSubs = fsSubs.filter((s) => isPostClearTimestamp(s.updatedAt, fsClearCutoff));
       } else if (fsSubs.length > 0) {
         const subMap = new Map<string, Subscriber>();
         serverSubs.forEach((s) => subMap.set(s.id, s));
@@ -647,10 +655,14 @@ export async function fetchStationSubscribersAdmin(
       }
       return reconcileSubscribersWithFullLedger({
         subscribers: baseSubs,
-        readings: activity?.readings ?? [],
-        receipts: activity?.receipts ?? [],
-        payments: mergePaymentLists(activity?.payments ?? [], localAcc.payments).filter((p) => !p.isTest),
-        ledgerEntries: mergeLedgerLists(activity?.ledger ?? [], localAcc.ledger).filter((l) => !l.isTest),
+        readings: (activity?.readings ?? []).filter((r) => isPostClearTimestamp(r.recordedAt, fsClearCutoff)),
+        receipts: (activity?.receipts ?? []).filter((rc) => isPostClearTimestamp(rc.paidAt, fsClearCutoff)),
+        payments: mergePaymentLists(activity?.payments ?? [], localAcc.payments).filter(
+          (p) => !p.isTest && isPostClearTimestamp(p.paidAt, fsClearCutoff),
+        ),
+        ledgerEntries: mergeLedgerLists(activity?.ledger ?? [], localAcc.ledger).filter(
+          (l) => !l.isTest && isPostClearTimestamp(l.date || l.createdAt, fsClearCutoff),
+        ),
       });
     },
   );
@@ -1130,6 +1142,7 @@ function mergeCloudActivityIntoState(
     readings,
     receipts,
     alerts,
+    expenses: (state.expenses ?? []).filter((e) => isAfterClear(e.date || e.createdAt)),
     collectorLocations,
     payments,
     ledger,
@@ -1170,6 +1183,21 @@ export function applyTariffSettingsToState(
         ? { zoneCycleGeneratorKwh: tariff.zoneCycleGeneratorKwh }
         : state.station.zoneCycleGeneratorKwh
           ? { zoneCycleGeneratorKwh: state.station.zoneCycleGeneratorKwh }
+          : {}),
+      ...(tariff.zoneQuotaPercents
+        ? { zoneQuotaPercents: tariff.zoneQuotaPercents }
+        : state.station.zoneQuotaPercents
+          ? { zoneQuotaPercents: state.station.zoneQuotaPercents }
+          : {}),
+      ...(typeof tariff.zoneQuotaPercentsLocked === 'boolean'
+        ? { zoneQuotaPercentsLocked: tariff.zoneQuotaPercentsLocked }
+        : typeof state.station.zoneQuotaPercentsLocked === 'boolean'
+          ? { zoneQuotaPercentsLocked: state.station.zoneQuotaPercentsLocked }
+          : {}),
+      ...(tariff.zoneCycleTotalGenKwh
+        ? { zoneCycleTotalGenKwh: tariff.zoneCycleTotalGenKwh }
+        : state.station.zoneCycleTotalGenKwh
+          ? { zoneCycleTotalGenKwh: state.station.zoneCycleTotalGenKwh }
           : {}),
       ...(tariff.generators
         ? { generators: tariff.generators }
@@ -1236,6 +1264,15 @@ function mergeStationConfigSafely(
           ...(currentStation.zoneCycleGeneratorKwh
             ? { zoneCycleGeneratorKwh: currentStation.zoneCycleGeneratorKwh }
             : {}),
+          ...(currentStation.zoneQuotaPercents
+            ? { zoneQuotaPercents: currentStation.zoneQuotaPercents }
+            : {}),
+          ...(typeof currentStation.zoneQuotaPercentsLocked === 'boolean'
+            ? { zoneQuotaPercentsLocked: currentStation.zoneQuotaPercentsLocked }
+            : {}),
+          ...(currentStation.zoneCycleTotalGenKwh
+            ? { zoneCycleTotalGenKwh: currentStation.zoneCycleTotalGenKwh }
+            : {}),
           ...(currentStation.generators
             ? { generators: currentStation.generators }
             : {}),
@@ -1255,6 +1292,21 @@ function mergeStationConfigSafely(
             ? { zoneCycleGeneratorKwh: incomingStation.zoneCycleGeneratorKwh }
             : currentStation.zoneCycleGeneratorKwh
               ? { zoneCycleGeneratorKwh: currentStation.zoneCycleGeneratorKwh }
+              : {}),
+          ...(incomingStation.zoneQuotaPercents
+            ? { zoneQuotaPercents: incomingStation.zoneQuotaPercents }
+            : currentStation.zoneQuotaPercents
+              ? { zoneQuotaPercents: currentStation.zoneQuotaPercents }
+              : {}),
+          ...(typeof incomingStation.zoneQuotaPercentsLocked === 'boolean'
+            ? { zoneQuotaPercentsLocked: incomingStation.zoneQuotaPercentsLocked }
+            : typeof currentStation.zoneQuotaPercentsLocked === 'boolean'
+              ? { zoneQuotaPercentsLocked: currentStation.zoneQuotaPercentsLocked }
+              : {}),
+          ...(incomingStation.zoneCycleTotalGenKwh
+            ? { zoneCycleTotalGenKwh: incomingStation.zoneCycleTotalGenKwh }
+            : currentStation.zoneCycleTotalGenKwh
+              ? { zoneCycleTotalGenKwh: currentStation.zoneCycleTotalGenKwh }
               : {}),
           ...(incomingStation.generators
             ? { generators: incomingStation.generators }
@@ -1314,14 +1366,45 @@ export function mergeRealtimeActivityIntoState(
     ledger?: LedgerEntry[];
   },
 ): StationLocalState {
+  const pendingLifecycle = getPendingLifecycleMirror(local.station.stationId);
   let nextStation = local.station;
   if (activity.station && activity.station.stationId === local.station.stationId) {
     nextStation = mergeStationConfigSafely(local.station, activity.station);
   }
 
+  // Respect pending local foundational delete/upload if remote hasn't superseded it
+  if (pendingLifecycle?.action === 'delete') {
+    const incUp = String(activity.station?.foundationalExcelUploadedAt ?? '');
+    if (!incUp || incUp <= pendingLifecycle.timestamp) {
+      nextStation = {
+        ...nextStation,
+        foundationalExcelUploaded: false,
+        foundationalExcelUploadedAt: undefined,
+        foundationalClearedAt:
+          nextStation.foundationalClearedAt &&
+          String(nextStation.foundationalClearedAt) >= pendingLifecycle.timestamp
+            ? nextStation.foundationalClearedAt
+            : pendingLifecycle.timestamp,
+      };
+    }
+  } else if (pendingLifecycle?.action === 'upload') {
+    const incClr = String(activity.station?.foundationalClearedAt ?? '');
+    if (!incClr || pendingLifecycle.timestamp > incClr) {
+      nextStation = {
+        ...nextStation,
+        foundationalExcelUploaded: true,
+        foundationalExcelUploadedAt: pendingLifecycle.timestamp,
+        foundationalClearedAt: undefined,
+      };
+    }
+  }
+
   let baseSubscribers = local.subscribers;
   const clearCutoff = getStationClearCutoff(nextStation);
   const isPostClear = (ts?: string) => isPostClearTimestamp(ts, clearCutoff);
+  const hasPendingUpload =
+    pendingLifecycle?.action === 'upload' ||
+    local.subscribers.some((s) => Boolean(s.importedLocally));
 
   if (activity.subscribers !== undefined) {
     const incomingSubs = clearCutoff
@@ -1332,6 +1415,10 @@ export function mergeRealtimeActivityIntoState(
       if (clearCutoff) {
         baseSubscribers = local.subscribers.filter(
           (s) => s.syncStatus === 'pending' && isPostClear(s.updatedAt),
+        );
+      } else if (hasPendingUpload) {
+        baseSubscribers = local.subscribers.filter(
+          (s) => s.syncStatus === 'pending' || Boolean(s.importedLocally),
         );
       }
     } else {
@@ -1347,14 +1434,14 @@ export function mergeRealtimeActivityIntoState(
           .forEach((s) => subMap.set(s.id, s));
       } else if (freshReupload) {
         local.subscribers
-          .filter((s) => s.syncStatus === 'pending')
+          .filter((s) => s.syncStatus === 'pending' || Boolean(s.importedLocally))
           .forEach((s) => subMap.set(s.id, s));
       } else {
         local.subscribers
           .filter(
             (s) =>
               s.syncStatus === 'pending' ||
-              s.importedLocally ||
+              Boolean(s.importedLocally) ||
               liveIds.has(s.id),
           )
           .forEach((s) => subMap.set(s.id, s));
@@ -1367,7 +1454,7 @@ export function mergeRealtimeActivityIntoState(
           if (incHasName) {
             subMap.set(inc.id, inc);
           }
-        } else if (existing.syncStatus === 'pending') {
+        } else if (existing.syncStatus === 'pending' || existing.importedLocally) {
           subMap.set(inc.id, mergeSubscriberRecords(inc, existing));
         } else {
           const incNewer =
@@ -1411,6 +1498,9 @@ export function mergeRealtimeActivityIntoState(
     alerts: clearCutoff
       ? (local.alerts ?? []).filter((al) => isPostClear(al.createdAt))
       : local.alerts,
+    expenses: clearCutoff
+      ? (local.expenses ?? []).filter((e) => isPostClear(e.date || e.createdAt))
+      : local.expenses,
     payments: clearCutoff
       ? (local.payments ?? []).filter((p) => isPostClear(p.paidAt))
       : local.payments,
@@ -1462,6 +1552,7 @@ function mergeLocalPendingWithCloud(
 ): StationLocalState {
   const cloudPayments = (cloud.payments ?? []).filter((p) => !p.isTest);
   const cloudLedger = (cloud.ledger ?? []).filter((l) => !l.isTest);
+  const pendingLifecycle = getPendingLifecycleMirror(cloud.station.stationId);
 
   if (!local || local.station.stationId !== cloud.station.stationId) {
     return {
@@ -1479,7 +1570,34 @@ function mergeLocalPendingWithCloud(
   }
 
   const subMap = new Map<string, Subscriber>();
-  const rawCloudCutoff = getStationClearCutoff(cloud.station);
+  let effectiveStation = mergeStationConfigSafely(local.station, cloud.station);
+  if (pendingLifecycle?.action === 'delete') {
+    const cloudUp = String(cloud.station.foundationalExcelUploadedAt ?? '');
+    if (!cloudUp || cloudUp <= pendingLifecycle.timestamp) {
+      effectiveStation = {
+        ...effectiveStation,
+        foundationalExcelUploaded: false,
+        foundationalExcelUploadedAt: undefined,
+        foundationalClearedAt:
+          effectiveStation.foundationalClearedAt &&
+          String(effectiveStation.foundationalClearedAt) >= pendingLifecycle.timestamp
+            ? effectiveStation.foundationalClearedAt
+            : pendingLifecycle.timestamp,
+      };
+    }
+  } else if (pendingLifecycle?.action === 'upload') {
+    const cloudClr = String(cloud.station.foundationalClearedAt ?? '');
+    if (!cloudClr || pendingLifecycle.timestamp > cloudClr) {
+      effectiveStation = {
+        ...effectiveStation,
+        foundationalExcelUploaded: true,
+        foundationalExcelUploadedAt: pendingLifecycle.timestamp,
+        foundationalClearedAt: undefined,
+      };
+    }
+  }
+
+  const rawCloudCutoff = getStationClearCutoff(effectiveStation);
   const localUploadedNewer = Boolean(
     rawCloudCutoff &&
       local.station.foundationalExcelUploaded &&
@@ -1598,11 +1716,12 @@ function mergeLocalPendingWithCloud(
 
   return {
     ...cloud,
-    station: mergeStationConfigSafely(local.station, cloud.station),
+    station: effectiveStation,
     subscribers: reconciledSubscribers,
     readings: mergedReadings,
     receipts: mergedReceipts,
     alerts: mergedAlerts,
+    expenses: (cloud.expenses ?? []).filter((e) => isPostClear(e.date || e.createdAt)),
     payments: mergedPayments,
     ledger: mergedLedger,
   };
@@ -1791,7 +1910,9 @@ export async function loginUnified(
           readings: staffVault.readings.filter((r) => isPostClearTimestamp(r.recordedAt, clearCutoff)),
           receipts: staffVault.receipts.filter((rc) => isPostClearTimestamp(rc.paidAt, clearCutoff)),
           alerts: staffVault.alerts.filter((al) => isPostClearTimestamp(al.createdAt, clearCutoff)),
-          expenses: staffVault.expenses,
+          expenses: staffVault.expenses.filter((e) =>
+            isPostClearTimestamp(e.date || e.createdAt, clearCutoff),
+          ),
           collectorLocations: staffVault.collectorLocations,
           payments: (staffVault.payments ?? []).filter((p) => isPostClearTimestamp(p.paidAt, clearCutoff)),
           ledger: (staffVault.ledger ?? []).filter((l) =>
@@ -1885,7 +2006,9 @@ export async function loginUnified(
           alerts: Object.values(localVaultMatch.bucket.alerts).filter((al) =>
             isPostClearTimestamp(al.createdAt, clearCutoff),
           ),
-          expenses: Object.values(localVaultMatch.bucket.expenses),
+          expenses: Object.values(localVaultMatch.bucket.expenses).filter((e) =>
+            isPostClearTimestamp(e.date || e.createdAt, clearCutoff),
+          ),
           collectorLocations: Object.values(localVaultMatch.bucket.collectorLocations),
           payments: mergePaymentLists(
             Object.values(localVaultMatch.bucket.payments).filter((p) =>
@@ -2144,7 +2267,9 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         readings: staffVault.readings.filter((r) => isPostClearTimestamp(r.recordedAt, clearCutoff)),
         receipts: staffVault.receipts.filter((rc) => isPostClearTimestamp(rc.paidAt, clearCutoff)),
         alerts: staffVault.alerts.filter((al) => isPostClearTimestamp(al.createdAt, clearCutoff)),
-        expenses: staffVault.expenses,
+        expenses: staffVault.expenses.filter((e) =>
+          isPostClearTimestamp(e.date || e.createdAt, clearCutoff),
+        ),
         collectorLocations: staffVault.collectorLocations,
         payments: (staffVault.payments ?? []).filter((p) => isPostClearTimestamp(p.paidAt, clearCutoff)),
         ledger: (staffVault.ledger ?? []).filter((l) =>
@@ -2249,7 +2374,9 @@ export async function loginWithAccessCode(codeInput: string): Promise<{
         alerts: Object.values(localVaultMatch.bucket.alerts).filter((al) =>
           isPostClearTimestamp(al.createdAt, clearCutoff),
         ),
-        expenses: Object.values(localVaultMatch.bucket.expenses),
+        expenses: Object.values(localVaultMatch.bucket.expenses).filter((e) =>
+          isPostClearTimestamp(e.date || e.createdAt, clearCutoff),
+        ),
         collectorLocations: Object.values(localVaultMatch.bucket.collectorLocations),
         payments: mergePaymentLists(
           Object.values(localVaultMatch.bucket.payments).filter((p) =>
@@ -2464,7 +2591,9 @@ export async function refreshStationState(
         readings: staffVault.readings,
         receipts: staffVault.receipts,
         alerts: staffVault.alerts,
-        expenses: staffVault.expenses,
+        expenses: staffVault.expenses.filter((e) =>
+          isPostClearTimestamp(e.date || e.createdAt, clearCutoff),
+        ),
         collectorLocations: staffVault.collectorLocations,
         payments: staffVault.payments,
         ledger: staffVault.ledger,
@@ -2721,6 +2850,15 @@ export async function saveStationTariffInCloud(
               : {}),
             ...(station.zoneCycleGeneratorKwh
               ? { zoneCycleGeneratorKwh: station.zoneCycleGeneratorKwh }
+              : {}),
+            ...(station.zoneQuotaPercents
+              ? { zoneQuotaPercents: station.zoneQuotaPercents }
+              : {}),
+            ...(typeof station.zoneQuotaPercentsLocked === 'boolean'
+              ? { zoneQuotaPercentsLocked: station.zoneQuotaPercentsLocked }
+              : {}),
+            ...(station.zoneCycleTotalGenKwh
+              ? { zoneCycleTotalGenKwh: station.zoneCycleTotalGenKwh }
               : {}),
             ...(station.generators
               ? { generators: station.generators }
@@ -4384,7 +4522,8 @@ export function countPendingQueueItems(state: StationLocalState | null): number 
   const als = (state.alerts ?? []).filter(
     (al) => al.syncStatus === 'pending' || al.firestoreSynced === false,
   ).length;
-  return subs + rds + rcs + als;
+  const lifecyclePending = getPendingLifecycleMirror(state.station.stationId) ? 1 : 0;
+  return subs + rds + rcs + als + lifecyclePending;
 }
 
 let _queueSyncing = false;
@@ -4424,51 +4563,163 @@ export async function runSilentQueueSync(params: {
 
   _queueSyncing = true;
   try {
-    const [latestLocal, remoteStation] = await Promise.all([
+    const [latestLocal, remoteStation, initialPendingLifecycle] = await Promise.all([
       loadStationLocalState(params.stationId),
       loadStationDocFromFirestore(params.stationId).catch(() => null),
+      loadPendingFoundationalLifecycle(params.stationId).catch(() => null),
     ]);
     if (!latestLocal) return;
 
     let currentState = latestLocal;
-    if (remoteStation && remoteStation.stationId === latestLocal.station.stationId) {
-      const mergedStation = mergeStationConfigSafely(latestLocal.station, remoteStation);
+    let pendingLifecycle = initialPendingLifecycle;
+
+    // Resolve conflicts between a pending offline lifecycle action and a newer remote lifecycle event
+    if (pendingLifecycle && remoteStation && remoteStation.stationId === latestLocal.station.stationId) {
+      const remUp = String(remoteStation.foundationalExcelUploadedAt ?? '');
+      const remClr = String(remoteStation.foundationalClearedAt ?? '');
+      if (
+        pendingLifecycle.action === 'delete' &&
+        remoteStation.foundationalExcelUploaded &&
+        remUp > pendingLifecycle.clearedAt
+      ) {
+        await clearPendingFoundationalLifecycle(params.stationId);
+        pendingLifecycle = null;
+      } else if (
+        pendingLifecycle.action === 'upload' &&
+        remoteStation.foundationalExcelUploaded === false &&
+        remClr > pendingLifecycle.uploadedAt
+      ) {
+        await clearPendingFoundationalLifecycle(params.stationId);
+        pendingLifecycle = null;
+      }
+    }
+
+    // 1. Execute queued offline foundational delete or re-upload BEFORE regular item batches
+    if (pendingLifecycle?.action === 'delete' && params.role === 'manager') {
+      const delRes = await syncFoundationalDeleteToCloud({
+        station: currentState.station,
+        clearedAt: pendingLifecycle.clearedAt,
+        managerCode:
+          pendingLifecycle.managerCode || params.managerCode || currentState.station.licenseCode,
+        staffToken: params.staffToken,
+        skipExpress: pendingLifecycle.expressDone,
+        skipFirestore: pendingLifecycle.firestoreDone,
+      });
+      if (delRes.expressDone && delRes.firestoreDone) {
+        await clearPendingFoundationalLifecycle(params.stationId);
+        pendingLifecycle = null;
+      } else {
+        pendingLifecycle = {
+          ...pendingLifecycle,
+          expressDone: delRes.expressDone,
+          firestoreDone: delRes.firestoreDone,
+          updatedAt: new Date().toISOString(),
+        };
+        await savePendingFoundationalLifecycle(pendingLifecycle);
+      }
+    } else if (pendingLifecycle?.action === 'upload' && params.role === 'manager') {
+      const subsToSync = currentState.subscribers;
+      if (subsToSync.length === 0) {
+        await clearPendingFoundationalLifecycle(params.stationId);
+        pendingLifecycle = null;
+      } else {
+        const upRes = await syncFoundationalUploadToCloud({
+          station: currentState.station,
+          subscribers: subsToSync,
+          uploadedAt: pendingLifecycle.uploadedAt,
+          managerCode:
+            pendingLifecycle.managerCode || params.managerCode || currentState.station.licenseCode,
+          staffToken: params.staffToken,
+          skipExpress: pendingLifecycle.expressDone,
+          skipFirestore: pendingLifecycle.firestoreDone,
+        });
+        if (upRes.expressDone && upRes.firestoreDone) {
+          const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
+          currentState = {
+            ...currentState,
+            station: {
+              ...currentState.station,
+              foundationalExcelUploaded: true,
+              foundationalExcelUploadedAt: pendingLifecycle.uploadedAt,
+              foundationalClearedAt: undefined,
+            },
+            subscribers: currentState.subscribers.map((s) => ({
+              ...s,
+              syncStatus: 'synced',
+              importedLocally: false,
+              ...(isCloudOnly ? {} : { serverSynced: true }),
+              firestoreSynced: true,
+            })),
+          };
+          await saveStationLocalState(currentState);
+          await clearPendingFoundationalLifecycle(params.stationId);
+          pendingLifecycle = null;
+          params.onStateSynced?.(currentState);
+        } else {
+          pendingLifecycle = {
+            ...pendingLifecycle,
+            expressDone: upRes.expressDone,
+            firestoreDone: upRes.firestoreDone,
+            updatedAt: new Date().toISOString(),
+          };
+          await savePendingFoundationalLifecycle(pendingLifecycle);
+        }
+      }
+    }
+
+    const skipRemoteClearBecauseLocalUploadNewer = Boolean(
+      pendingLifecycle?.action === 'upload' &&
+        (!remoteStation?.foundationalClearedAt ||
+          pendingLifecycle.uploadedAt > String(remoteStation.foundationalClearedAt)),
+    );
+
+    if (
+      !skipRemoteClearBecauseLocalUploadNewer &&
+      remoteStation &&
+      remoteStation.stationId === latestLocal.station.stationId
+    ) {
+      const mergedStation = mergeStationConfigSafely(currentState.station, remoteStation);
       const remoteClearCutoff = getStationClearCutoff(mergedStation);
       if (remoteClearCutoff) {
-        const purgedSubs = latestLocal.subscribers.filter((s) =>
+        const purgedSubs = currentState.subscribers.filter((s) =>
           isPostClearTimestamp(s.updatedAt, remoteClearCutoff),
         );
-        const purgedReadings = latestLocal.readings.filter((r) =>
+        const purgedReadings = currentState.readings.filter((r) =>
           isPostClearTimestamp(r.recordedAt, remoteClearCutoff),
         );
-        const purgedReceipts = latestLocal.receipts.filter((rc) =>
+        const purgedReceipts = currentState.receipts.filter((rc) =>
           isPostClearTimestamp(rc.paidAt, remoteClearCutoff),
         );
-        const purgedAlerts = (latestLocal.alerts ?? []).filter((al) =>
+        const purgedAlerts = (currentState.alerts ?? []).filter((al) =>
           isPostClearTimestamp(al.createdAt, remoteClearCutoff),
         );
-        const purgedPayments = (latestLocal.payments ?? []).filter((p) =>
+        const purgedExpenses = (currentState.expenses ?? []).filter((e) =>
+          isPostClearTimestamp(e.date || e.createdAt, remoteClearCutoff),
+        );
+        const purgedPayments = (currentState.payments ?? []).filter((p) =>
           isPostClearTimestamp(p.paidAt, remoteClearCutoff),
         );
-        const purgedLedger = (latestLocal.ledger ?? []).filter((l) =>
+        const purgedLedger = (currentState.ledger ?? []).filter((l) =>
           isPostClearTimestamp(l.date || l.createdAt, remoteClearCutoff),
         );
         const hadPreClearItems =
-          purgedSubs.length !== latestLocal.subscribers.length ||
-          purgedReadings.length !== latestLocal.readings.length ||
-          purgedReceipts.length !== latestLocal.receipts.length ||
-          purgedAlerts.length !== (latestLocal.alerts ?? []).length ||
-          purgedPayments.length !== (latestLocal.payments ?? []).length ||
-          purgedLedger.length !== (latestLocal.ledger ?? []).length ||
-          mergedStation.foundationalClearedAt !== latestLocal.station.foundationalClearedAt;
+          purgedSubs.length !== currentState.subscribers.length ||
+          purgedReadings.length !== currentState.readings.length ||
+          purgedReceipts.length !== currentState.receipts.length ||
+          purgedAlerts.length !== (currentState.alerts ?? []).length ||
+          purgedExpenses.length !== (currentState.expenses ?? []).length ||
+          purgedPayments.length !== (currentState.payments ?? []).length ||
+          purgedLedger.length !== (currentState.ledger ?? []).length ||
+          mergedStation.foundationalClearedAt !== currentState.station.foundationalClearedAt;
         if (hadPreClearItems) {
           currentState = {
-            ...latestLocal,
+            ...currentState,
             station: mergedStation,
             subscribers: purgedSubs,
             readings: purgedReadings,
             receipts: purgedReceipts,
             alerts: purgedAlerts,
+            expenses: purgedExpenses,
             payments: purgedPayments,
             ledger: purgedLedger,
           };
@@ -4510,8 +4761,13 @@ export async function runSilentQueueSync(params: {
       );
     };
 
-    const pendingStateCount = countPendingQueueItems(currentState);
-    if (pendingStateCount > 0) {
+    const hasPendingRowItems =
+      currentState.subscribers.some((s) => s.syncStatus === 'pending') ||
+      currentState.readings.some((r) => r.syncStatus === 'pending' || r.firestoreSynced === false) ||
+      currentState.receipts.some((rc) => rc.syncStatus === 'pending' || rc.firestoreSynced === false) ||
+      (currentState.alerts ?? []).some((al) => al.syncStatus === 'pending' || al.firestoreSynced === false);
+
+    if (hasPendingRowItems && (!pendingLifecycle || pendingLifecycle.action !== 'upload')) {
       const result = await syncStationPendingBatches({
         state: currentState,
         staffToken: params.staffToken,

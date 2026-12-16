@@ -275,7 +275,13 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
       try {
         const list = await fetchStationSubscribersAdmin(adminToken, stationId);
         setStationSubscribers(list);
-        if (list.length > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        const stRec = stations.find((st) => st.stationId === stationId);
+        const stCleared =
+          stRec?.foundationalExcelUploaded === false &&
+          Boolean(stRec?.foundationalClearedAt) &&
+          (!stRec?.foundationalExcelUploadedAt ||
+            String(stRec.foundationalClearedAt) >= String(stRec.foundationalExcelUploadedAt));
+        if (list.length > 0 && !stCleared && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
           void loadStationSubscribersFromFirestore(stationId)
             .then(async (fsList) => {
               const fsById = new Map(fsList.map((s) => [s.id, s]));
@@ -302,7 +308,7 @@ export const AdminLicensingPanel: React.FC<AdminLicensingPanelProps> = ({
         setLoadingSubscribers(false);
       }
     },
-    [adminToken],
+    [adminToken, stations],
   );
 
   const loadStationDetails = useCallback(

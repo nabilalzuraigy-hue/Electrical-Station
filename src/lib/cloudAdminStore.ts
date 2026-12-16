@@ -8,6 +8,7 @@ import {
   loadAdminStoreFromFirestore,
   loadDeletedCodeTombstones,
   loadStationCloudActivityFromFirestore,
+  loadStationDocFromFirestore,
   loadStationSubscribersFromFirestore,
   mergeCloudActivityIntoAdminBackup,
   recordDeletedCodeTombstone,
@@ -185,6 +186,46 @@ function normalizeId(raw: string): string {
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 120);
   return clean || `id_${Date.now()}`;
+}
+
+function getClearCutoff(st?: StationConfig | null): string {
+  if (!st || st.foundationalExcelUploaded !== false || !st.foundationalClearedAt) {
+    return '';
+  }
+  const clr = String(st.foundationalClearedAt);
+  const up = String(st.foundationalExcelUploadedAt ?? '');
+  if (up && up > clr) return '';
+  return clr;
+}
+
+function isAfterClear(ts: unknown, cutoff: string): boolean {
+  if (!cutoff) return true;
+  if (typeof ts !== 'string' || !ts) return false;
+  return ts > cutoff;
+}
+
+function pickNewerStationConfig(
+  base?: StationConfig | null,
+  incoming?: StationConfig | null,
+): StationConfig | undefined {
+  if (!base) return incoming ?? undefined;
+  if (!incoming) return base;
+  const baseTs = String(
+    base.updatedAt ||
+      base.foundationalClearedAt ||
+      base.foundationalExcelUploadedAt ||
+      '',
+  );
+  const incTs = String(
+    incoming.updatedAt ||
+      incoming.foundationalClearedAt ||
+      incoming.foundationalExcelUploadedAt ||
+      '',
+  );
+  if (incTs && (!baseTs || incTs >= baseTs)) {
+    return { ...base, ...incoming };
+  }
+  return base;
 }
 
 function generateSecureCode(
@@ -626,27 +667,55 @@ export async function cloudAdminFetchStationSubscribers(
   const bucket = vault.stationData[stationId] ?? emptyBucket();
   let liveSubs: Subscriber[] = [];
   let liveActivity: Awaited<ReturnType<typeof loadStationCloudActivityFromFirestore>> | null = null;
+  let fsStation: StationConfig | null = null;
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    [liveSubs, liveActivity] = await Promise.all([
+    [liveSubs, liveActivity, fsStation] = await Promise.all([
       loadStationSubscribersFromFirestore(stationId).catch(() => []),
       loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+      loadStationDocFromFirestore(stationId).catch(() => null),
     ]);
   }
-  const mergedMap: Record<string, Subscriber> = { ...bucket.subscribers };
+  const effectiveStation = pickNewerStationConfig(vault.stations[stationId], fsStation);
+  const clearCutoff = getClearCutoff(effectiveStation);
+
+  const mergedMap: Record<string, Subscriber> = {};
+  for (const [id, s] of Object.entries(bucket.subscribers)) {
+    if (s && isAfterClear(s.updatedAt, clearCutoff)) {
+      mergedMap[id] = s;
+    }
+  }
   for (const s of liveSubs) {
-    mergedMap[s.id] = mergeSubscriberRecords(mergedMap[s.id], s);
+    if (isAfterClear(s.updatedAt, clearCutoff)) {
+      mergedMap[s.id] = mergeSubscriberRecords(mergedMap[s.id], s);
+    }
   }
-  const readingsMap: Record<string, MeterReading> = { ...bucket.readings };
-  for (const r of liveActivity?.readings ?? []) readingsMap[r.id] = r;
-  const receiptsMap: Record<string, PaymentReceipt> = { ...bucket.receipts };
-  for (const rc of liveActivity?.receipts ?? []) receiptsMap[rc.id] = rc;
-  const paymentsMap: Record<string, StationPaymentRecord> = { ...bucket.payments };
+  const readingsMap: Record<string, MeterReading> = {};
+  for (const [id, r] of Object.entries(bucket.readings)) {
+    if (r && isAfterClear(r.recordedAt, clearCutoff)) readingsMap[id] = r;
+  }
+  for (const r of liveActivity?.readings ?? []) {
+    if (isAfterClear(r.recordedAt, clearCutoff)) readingsMap[r.id] = r;
+  }
+  const receiptsMap: Record<string, PaymentReceipt> = {};
+  for (const [id, rc] of Object.entries(bucket.receipts)) {
+    if (rc && isAfterClear(rc.paidAt, clearCutoff)) receiptsMap[id] = rc;
+  }
+  for (const rc of liveActivity?.receipts ?? []) {
+    if (isAfterClear(rc.paidAt, clearCutoff)) receiptsMap[rc.id] = rc;
+  }
+  const paymentsMap: Record<string, StationPaymentRecord> = {};
+  for (const [id, p] of Object.entries(bucket.payments)) {
+    if (p && !p.isTest && isAfterClear(p.paidAt, clearCutoff)) paymentsMap[id] = p;
+  }
   for (const p of liveActivity?.payments ?? []) {
-    if (!p.isTest) paymentsMap[p.id] = p;
+    if (!p.isTest && isAfterClear(p.paidAt, clearCutoff)) paymentsMap[p.id] = p;
   }
-  const ledgerMap: Record<string, LedgerEntry> = { ...bucket.ledger };
+  const ledgerMap: Record<string, LedgerEntry> = {};
+  for (const [id, l] of Object.entries(bucket.ledger)) {
+    if (l && !l.isTest && isAfterClear(l.createdAt || l.date, clearCutoff)) ledgerMap[id] = l;
+  }
   for (const l of liveActivity?.ledger ?? []) {
-    if (!l.isTest) ledgerMap[l.id] = l;
+    if (!l.isTest && isAfterClear(l.createdAt || l.date, clearCutoff)) ledgerMap[l.id] = l;
   }
 
   return reconcileSubscribersWithFullLedger({
@@ -798,24 +867,73 @@ export async function cloudAdminFetchStationDetails(stationId: string): Promise<
   expenses: DieselExpenseEntry[];
   alerts: ManagerAlert[];
 }> {
-  const vault = await loadCloudVault();
+  const vault = await loadCloudVault(true);
   const st = vault.stations[stationId];
   if (!st) throw new Error('المحطة غير موجودة.');
   const bucket = vault.stationData[stationId] ?? emptyBucket();
+  let fsStation: StationConfig | null = null;
+  let liveActivity: Awaited<ReturnType<typeof loadStationCloudActivityFromFirestore>> | null = null;
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    [fsStation, liveActivity] = await Promise.all([
+      loadStationDocFromFirestore(stationId).catch(() => null),
+      loadStationCloudActivityFromFirestore(stationId).catch(() => null),
+    ]);
+  }
+  const effectiveStation = pickNewerStationConfig(st, fsStation) ?? st;
+  const clearCutoff = getClearCutoff(effectiveStation);
+
+  const readingsMap: Record<string, MeterReading> = {};
+  for (const [id, r] of Object.entries(bucket.readings)) {
+    if (r && isAfterClear(r.recordedAt, clearCutoff)) readingsMap[id] = r;
+  }
+  for (const r of liveActivity?.readings ?? []) {
+    if (isAfterClear(r.recordedAt, clearCutoff)) readingsMap[r.id] = r;
+  }
+
+  const receiptsMap: Record<string, PaymentReceipt> = {};
+  for (const [id, rc] of Object.entries(bucket.receipts)) {
+    if (rc && isAfterClear(rc.paidAt, clearCutoff)) receiptsMap[id] = rc;
+  }
+  for (const rc of liveActivity?.receipts ?? []) {
+    if (isAfterClear(rc.paidAt, clearCutoff)) receiptsMap[rc.id] = rc;
+  }
+
+  const expensesMap: Record<string, DieselExpenseEntry> = {};
+  for (const [id, ex] of Object.entries(bucket.expenses)) {
+    if (ex && isAfterClear(ex.createdAt || ex.date, clearCutoff)) expensesMap[id] = ex;
+  }
+
+  const alertsMap: Record<string, ManagerAlert> = {};
+  for (const [id, al] of Object.entries(bucket.alerts)) {
+    if (al && isAfterClear(al.createdAt, clearCutoff)) alertsMap[id] = al;
+  }
+  for (const al of liveActivity?.alerts ?? []) {
+    if (isAfterClear(al.createdAt, clearCutoff)) alertsMap[al.id] = al;
+  }
+
+  const subsCount = clearCutoff
+    ? Object.values(bucket.subscribers).filter((s) => isAfterClear(s.updatedAt, clearCutoff)).length
+    : Object.keys(bucket.subscribers).length;
+
   return {
-    station: enrichStationCounts(st, bucket),
-    readings: Object.values(bucket.readings).sort((a, b) =>
+    station: {
+      ...effectiveStation,
+      subscriberCount: subsCount,
+      readingCount: Object.keys(readingsMap).length,
+      receiptCount: Object.keys(receiptsMap).length,
+    },
+    readings: Object.values(readingsMap).sort((a, b) =>
       String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')),
     ),
-    receipts: Object.values(bucket.receipts).sort((a, b) =>
+    receipts: Object.values(receiptsMap).sort((a, b) =>
       String(a.paidAt ?? '').localeCompare(String(b.paidAt ?? '')),
     ),
-    expenses: Object.values(bucket.expenses).sort((a, b) =>
+    expenses: Object.values(expensesMap).sort((a, b) =>
       String(a.date || a.createdAt || '').localeCompare(
         String(b.date || b.createdAt || ''),
       ),
     ),
-    alerts: Object.values(bucket.alerts).sort((a, b) =>
+    alerts: Object.values(alertsMap).sort((a, b) =>
       String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')),
     ),
   };
@@ -861,33 +979,110 @@ export async function cloudAdminRestoreBackup(
   const incoming = normalizeVault(backup);
   const tombstones = await loadDeletedCodeTombstones();
 
+  const mergedStations: Record<string, StationConfig> = { ...current.stations };
+  for (const [sid, incSt] of Object.entries(incoming.stations)) {
+    const curSt = mergedStations[sid];
+    if (!curSt) {
+      mergedStations[sid] = incSt;
+      continue;
+    }
+    const picked = pickNewerStationConfig(curSt, incSt) ?? incSt;
+    const latestUp = [
+      String(curSt.foundationalExcelUploadedAt ?? ''),
+      String(incSt.foundationalExcelUploadedAt ?? ''),
+    ]
+      .sort()
+      .pop() ?? '';
+    const latestClr = [
+      String(curSt.foundationalClearedAt ?? ''),
+      String(incSt.foundationalClearedAt ?? ''),
+    ]
+      .sort()
+      .pop() ?? '';
+    if (latestClr && latestClr >= latestUp) {
+      mergedStations[sid] = {
+        ...picked,
+        foundationalExcelUploaded: false,
+        foundationalClearedAt: latestClr,
+        foundationalExcelUploadedAt: undefined,
+      };
+    } else if (latestUp) {
+      mergedStations[sid] = {
+        ...picked,
+        foundationalExcelUploaded: true,
+        foundationalExcelUploadedAt: latestUp,
+        foundationalClearedAt: undefined,
+      };
+    } else {
+      mergedStations[sid] = picked;
+    }
+  }
+
   const merged: CloudAdminVault = {
-    stations: { ...current.stations, ...incoming.stations },
+    stations: mergedStations,
     codes: filterCodesByTombstones(
       { ...current.codes, ...incoming.codes },
       tombstones,
     ),
     stationData: { ...current.stationData },
   };
-  for (const [sid, b] of Object.entries(incoming.stationData)) {
+  const allStationIds = new Set([
+    ...Object.keys(merged.stationData),
+    ...Object.keys(incoming.stationData),
+  ]);
+  for (const sid of allStationIds) {
+    const curSt = current.stations[sid];
+    const incSt = incoming.stations[sid];
+    const effSt = merged.stations[sid];
+    const clearCutoff = getClearCutoff(effSt);
+    const curUp = String(curSt?.foundationalExcelUploadedAt ?? '');
+    const incUp = String(incSt?.foundationalExcelUploadedAt ?? '');
+    const incomingUploadedNewer = Boolean(
+      !clearCutoff && incSt?.foundationalExcelUploaded && incUp && incUp > curUp,
+    );
+
     const cur = merged.stationData[sid] ?? emptyBucket();
-    const mergedSubs: Record<string, Subscriber> = { ...cur.subscribers };
+    const b = incoming.stationData[sid] ?? emptyBucket();
+
+    const baseSubs = incomingUploadedNewer ? {} : cur.subscribers;
+    const mergedSubs: Record<string, Subscriber> = {};
+    for (const [subId, sub] of Object.entries(baseSubs)) {
+      if (sub && isAfterClear(sub.updatedAt, clearCutoff)) {
+        mergedSubs[subId] = sub;
+      }
+    }
     for (const [subId, sub] of Object.entries(b.subscribers)) {
-      if (sub) {
+      if (sub && isAfterClear(sub.updatedAt, clearCutoff)) {
         mergedSubs[subId] = mergeSubscriberRecords(mergedSubs[subId], sub);
       }
     }
-    const mergedReadings = { ...cur.readings, ...b.readings };
-    const mergedReceipts = { ...cur.receipts, ...b.receipts };
+    const mergedReadings: Record<string, MeterReading> = {};
+    for (const [k, r] of Object.entries({ ...cur.readings, ...b.readings })) {
+      if (r && isAfterClear(r.recordedAt, clearCutoff)) mergedReadings[k] = r;
+    }
+    const mergedReceipts: Record<string, PaymentReceipt> = {};
+    for (const [k, rc] of Object.entries({ ...cur.receipts, ...b.receipts })) {
+      if (rc && isAfterClear(rc.paidAt, clearCutoff)) mergedReceipts[k] = rc;
+    }
     const mergedAlertsArr = mergeAlertLists(
-      Object.values(cur.alerts),
-      Object.values(b.alerts),
+      Object.values(cur.alerts).filter((al) => isAfterClear(al.createdAt, clearCutoff)),
+      Object.values(b.alerts).filter((al) => isAfterClear(al.createdAt, clearCutoff)),
     );
     const mergedAlerts: Record<string, ManagerAlert> = {};
     for (const al of mergedAlertsArr) mergedAlerts[al.id] = al;
 
-    const mergedPayments = { ...cur.payments, ...b.payments };
-    const mergedLedger = { ...cur.ledger, ...b.ledger };
+    const mergedPayments: Record<string, StationPaymentRecord> = {};
+    for (const [k, p] of Object.entries({ ...cur.payments, ...b.payments })) {
+      if (p && isAfterClear(p.paidAt, clearCutoff)) mergedPayments[k] = p;
+    }
+    const mergedLedger: Record<string, LedgerEntry> = {};
+    for (const [k, l] of Object.entries({ ...cur.ledger, ...b.ledger })) {
+      if (l && isAfterClear(l.createdAt || l.date, clearCutoff)) mergedLedger[k] = l;
+    }
+    const mergedExpenses: Record<string, DieselExpenseEntry> = {};
+    for (const [k, ex] of Object.entries({ ...cur.expenses, ...b.expenses })) {
+      if (ex && isAfterClear(ex.createdAt || ex.date, clearCutoff)) mergedExpenses[k] = ex;
+    }
 
     const reconciledSubsList = reconcileSubscribersWithFullLedger({
       subscribers: Object.values(mergedSubs),
@@ -904,7 +1099,7 @@ export async function cloudAdminRestoreBackup(
       readings: mergedReadings,
       receipts: mergedReceipts,
       alerts: mergedAlerts,
-      expenses: { ...cur.expenses, ...b.expenses },
+      expenses: mergedExpenses,
       collectorLocations: { ...cur.collectorLocations, ...b.collectorLocations },
       payments: mergedPayments,
       ledger: mergedLedger,

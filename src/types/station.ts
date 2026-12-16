@@ -131,6 +131,9 @@ export interface GeneratorCycleEntry {
   endReading: number | null;
   generationKwh: number;
   cycleMonth?: string; // e.g. '2026-12'
+  closed?: boolean;
+  closedAt?: string;
+  closedBy?: string;
   updatedAt: string;
   updatedBy?: string;
 }
@@ -141,6 +144,7 @@ export interface StationGenerator {
   meterNumber: string;
   assignedZones: string[];
   assignedSubscriberIds?: string[];
+  initialStartLocked?: boolean;
   cycles: Record<GeneratorCycleKey, GeneratorCycleEntry>;
   history?: Record<string, Record<GeneratorCycleKey, GeneratorCycleEntry>>;
   createdAt: string;
@@ -154,6 +158,9 @@ export interface StationTariffSettings {
   mainGeneratorKwh: number;
   zoneGeneratorKwh?: Record<string, number>;
   zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
+  zoneQuotaPercents?: Record<string, number>;
+  zoneQuotaPercentsLocked?: boolean;
+  zoneCycleTotalGenKwh?: Record<string, number>;
   generators?: StationGenerator[];
   updatedAt: string;
   updatedBy: string;
@@ -180,6 +187,9 @@ export interface StationConfig {
   tariffUpdatedBy?: string;
   zoneGeneratorKwh?: Record<string, number>;
   zoneCycleGeneratorKwh?: Record<string, Record<string, number>>;
+  zoneQuotaPercents?: Record<string, number>;
+  zoneQuotaPercentsLocked?: boolean;
+  zoneCycleTotalGenKwh?: Record<string, number>;
   zoneMeterReadings?: Record<string, { prev: number; new: number }>;
   generators?: StationGenerator[];
   aiPhotoVerificationEnabled?: boolean;

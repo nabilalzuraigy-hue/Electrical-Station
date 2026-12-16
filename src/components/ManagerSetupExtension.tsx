@@ -504,7 +504,7 @@ export const ManagerFoundationalExcelCard: React.FC<ManagerFoundationalExcelCard
     setBusyAction('upload_excel');
     const safetyTimer = setTimeout(() => {
       setBusyAction((cur) => (cur === 'upload_excel' ? null : cur));
-    }, 18000);
+    }, 45000);
     try {
       const parsed = await parseFoundationalSubscribersExcelFile(file);
       const currentState = latestStateRef.current;
@@ -519,11 +519,16 @@ export const ManagerFoundationalExcelCard: React.FC<ManagerFoundationalExcelCard
         station: uploaded.station,
         subscribers: uploaded.subscribers,
       });
+      const hasPendingSync = uploaded.subscribers.some((s) => s.syncStatus === 'pending');
       setExcelStats(
-        `تم رفع ${uploaded.subscribers.length} مشترك بنجاح (${parsed.missingMeterCount} بدون عداد، ${parsed.duplicateMeterCount} عداد مكرر للمراجعة).`,
+        `تم حفظ ${uploaded.subscribers.length} مشترك (${parsed.missingMeterCount} بدون عداد، ${parsed.duplicateMeterCount} عداد مكرر للمراجعة).`,
       );
       setConfirmDeleteFoundational(false);
-      setSuccessMsg('تم رفع واعتماد كشف المشتركين التأسيسي بنجاح وتحديث بيانات المحطة.');
+      setSuccessMsg(
+        hasPendingSync
+          ? 'تم حفظ كشف المشتركين التأسيسي محلياً بجميع أسمائه وسيُرفع سحابياً تلقائياً فور توفر الإنترنت.'
+          : 'تم رفع واعتماد كشف المشتركين التأسيسي بنجاح وتحديث بيانات المحطة سحابياً.',
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر استيراد ملف الإكسل الأساسي.');
     } finally {
@@ -539,7 +544,7 @@ export const ManagerFoundationalExcelCard: React.FC<ManagerFoundationalExcelCard
     setBusyAction('delete_excel');
     const safetyTimer = setTimeout(() => {
       setBusyAction((cur) => (cur === 'delete_excel' ? null : cur));
-    }, 15000);
+    }, 45000);
     try {
       const currentState = latestStateRef.current;
       const nextStation = await deleteFoundationalSubscribersFromStation({
@@ -556,9 +561,14 @@ export const ManagerFoundationalExcelCard: React.FC<ManagerFoundationalExcelCard
         payments: [],
         ledger: [],
         alerts: [],
+        expenses: [],
       });
       setConfirmDeleteFoundational(false);
-      setSuccessMsg('تم حذف كشف المشتركين التأسيسي وتصفير كافة البيانات بنجاح. يمكنك الآن تعديل الملف وإعادة رفعه في أي وقت.');
+      setSuccessMsg(
+        typeof navigator !== 'undefined' && navigator.onLine === false
+          ? 'تم حذف كشف المشتركين التأسيسي وتصفير كافة البيانات محلياً، وستُحذف البيانات السحابية تلقائياً وتُصفّر جميع اللوحات فور عودة الإنترنت.'
+          : 'تم حذف كشف المشتركين التأسيسي وتصفير كافة البيانات بنجاح. يمكنك الآن تعديل الملف وإعادة رفعه في أي وقت.',
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر حذف كشف المشتركين التأسيسي.');
     } finally {

@@ -5,6 +5,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   onSnapshot,
@@ -27,6 +28,10 @@ import { resetLocalReceiptCounter } from './receiptSequence';
 import { clearStationAlertsHistory } from './alertsHistory';
 import { clearLocalMeterPhotos } from './localMeterPhotos';
 import { clearStationMatchCaches } from './silentMatchQueue';
+import {
+  clearPendingFoundationalLifecycle,
+  savePendingFoundationalLifecycle,
+} from './foundationalLifecycleQueue';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise((resolve) => {
@@ -1490,6 +1495,384 @@ export function exportStationSubscribersExcelOnly(
   );
 }
 
+const FIRESTORE_CODE_REGEX = /^[A-Z0-9-]{4,40}$/;
+
+function sanitizeFirestoreCode(raw?: string): string {
+  if (!raw) return '';
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  return FIRESTORE_CODE_REGEX.test(cleaned) ? cleaned : '';
+}
+
+export async function syncFoundationalUploadToCloud(params: {
+  station: StationConfig;
+  subscribers: Subscriber[];
+  uploadedAt: string;
+  managerCode?: string;
+  staffToken?: string;
+  skipExpress?: boolean;
+  skipFirestore?: boolean;
+}): Promise<{ expressDone: boolean; firestoreDone: boolean }> {
+  const safeStationId = getSafeDocId(params.station.stationId);
+  const mgrCode =
+    sanitizeFirestoreCode(params.managerCode) ||
+    sanitizeFirestoreCode(params.station.licenseCode);
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+
+  let expressDone = Boolean(params.skipExpress || isCloudOnly);
+  if (!expressDone && online) {
+    try {
+      let allExpressOk = true;
+      const BACKEND_CHUNK = 300;
+      for (let i = 0; i < params.subscribers.length; i += BACKEND_CHUNK) {
+        const batch = params.subscribers.slice(i, i + BACKEND_CHUNK);
+        const isLast = i + BACKEND_CHUNK >= params.subscribers.length;
+        const resp = await fetchWithTimeout(
+          `/api/stations/${encodeURIComponent(safeStationId)}/foundational-upload`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${params.staffToken}`,
+            },
+            body: JSON.stringify({
+              subscribers: batch,
+              replaceExisting: i === 0,
+              finalize: isLast,
+              foundationalExcelUploadedAt: params.uploadedAt,
+            }),
+          },
+          7000,
+        );
+        if (!resp) {
+          allExpressOk = false;
+          break;
+        }
+        const ct = resp.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) {
+          // Static hosting without Express backend
+          allExpressOk = true;
+          break;
+        }
+        if (!resp.ok) {
+          if (resp.status >= 500) {
+            allExpressOk = false;
+            break;
+          }
+          const data = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(data.error || 'تعذر حفظ كشف التأسيس في الخادم.');
+        }
+      }
+      expressDone = allExpressOk;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('تعذر حفظ كشف التأسيس')) {
+        throw err;
+      }
+      expressDone = false;
+    }
+  }
+
+  let firestoreDone = Boolean(params.skipFirestore);
+  if (!firestoreDone && online) {
+    try {
+      const flagsSaved = await writeManagerStationLifecycleFlags({
+        station: {
+          ...params.station,
+          officialModeStarted: true,
+          officialModeStartedAt: params.station.officialModeStartedAt || params.uploadedAt,
+          testModeCleared: true,
+          foundationalExcelUploaded: true,
+          foundationalExcelUploadedAt: params.uploadedAt,
+          foundationalClearedAt: undefined,
+        },
+        managerCode: mgrCode,
+        flags: {
+          officialModeStarted: true,
+          testModeCleared: true,
+          foundationalExcelUploaded: true,
+          foundationalExcelUploadedAt: params.uploadedAt,
+          clearFoundationalClearedAt: true,
+        },
+        throwOnError: false,
+      });
+
+      const subsCol = collection(db, 'stations', safeStationId, 'subscribers');
+      const existingSnap = await withTimeout(
+        getDocsFromServer(subsCol),
+        7000,
+        null,
+      );
+      if (existingSnap && !existingSnap.empty) {
+        const newIdSet = new Set(params.subscribers.map((s) => getSafeDocId(s.id)));
+        const staleRefs = existingSnap.docs
+          .filter((d) => !newIdSet.has(d.id))
+          .map((d) => d.ref);
+        const DEL_BATCH = 300;
+        for (let i = 0; i < staleRefs.length; i += DEL_BATCH) {
+          const slice = staleRefs.slice(i, i + DEL_BATCH);
+          const batch = writeBatch(db);
+          slice.forEach((ref) => batch.delete(ref));
+          const delOk = await withTimeout(batch.commit().then(() => true), 10000, false);
+          if (!delOk) {
+            await Promise.all(
+              slice.map((ref) => deleteDoc(ref).catch(() => {})),
+            );
+          }
+        }
+      }
+
+      let allBatchesCommitted = true;
+      const WRITE_BATCH = 250;
+      for (let i = 0; i < params.subscribers.length; i += WRITE_BATCH) {
+        const chunk = params.subscribers.slice(i, i + WRITE_BATCH);
+        const batch = writeBatch(db);
+        chunk.forEach((sub) => {
+          const cleanName = String(sub.subscriberName ?? '').trim().slice(0, 120);
+          const safeName =
+            cleanName.length >= 2
+              ? cleanName
+              : (cleanName || `مشترك ${sub.subscriberNumber || ''}`).padEnd(2, '.');
+          const prevRd = Math.max(0, Number(sub.previousReading) || 0);
+          const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
+          const assignedId = String(sub.assignedCollectorId ?? '').trim().slice(0, 128);
+          const colCode = sanitizeFirestoreCode(sub.collectorCode || assignedId);
+          const subRef = doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id));
+          batch.set(
+            subRef,
+            {
+              subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
+              meterNumber: String(sub.meterNumber ?? '').slice(0, 40),
+              needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
+              needsMeterReview: Boolean(sub.needsMeterReview),
+              subscriberName: safeName,
+              phone: String(sub.phone ?? '').slice(0, 25),
+              previousReading: prevRd,
+              currentReading: curRd,
+              ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
+              previousDebtYer: Math.max(0, Number(sub.previousDebtYer) || 0),
+              creditBalanceYer: Math.max(0, Number(sub.creditBalanceYer) || 0),
+              zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
+              sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
+              ...(assignedId ? { assignedCollectorId: assignedId } : {}),
+              ...(colCode ? { collectorCode: colCode } : {}),
+              ...(sub.subscriberType === 'monthly' || sub.subscriberType === 'semi_monthly'
+                ? { subscriberType: sub.subscriberType }
+                : {}),
+              ...(sub.billingCycle === '1-30' ||
+              sub.billingCycle === '1-15' ||
+              sub.billingCycle === '16-30'
+                ? { billingCycle: sub.billingCycle }
+                : {}),
+              updatedAt: serverTimestamp(),
+              ...(mgrCode ? { managerCode: mgrCode } : {}),
+            },
+            { merge: true },
+          );
+        });
+        const ok = await withTimeout(batch.commit().then(() => true), 12000, false);
+        if (!ok) {
+          allBatchesCommitted = false;
+        }
+      }
+
+      if (flagsSaved && allBatchesCommitted) {
+        const verifySnap = await withTimeout(getDocsFromServer(subsCol), 7000, null);
+        const expectedIds = new Set(params.subscribers.map((s) => getSafeDocId(s.id)));
+        const serverIds = new Set<string>();
+        verifySnap?.forEach((d) => serverIds.add(d.id));
+        const allPresent =
+          Boolean(verifySnap) &&
+          Array.from(expectedIds).every((id) => serverIds.has(id));
+        firestoreDone = allPresent;
+      } else {
+        firestoreDone = false;
+      }
+    } catch {
+      firestoreDone = false;
+    }
+  }
+
+  return { expressDone, firestoreDone };
+}
+
+export async function syncFoundationalDeleteToCloud(params: {
+  station: StationConfig;
+  clearedAt: string;
+  managerCode?: string;
+  staffToken?: string;
+  skipExpress?: boolean;
+  skipFirestore?: boolean;
+}): Promise<{ expressDone: boolean; firestoreDone: boolean }> {
+  const safeStationId = getSafeDocId(params.station.stationId);
+  const mgrCode =
+    sanitizeFirestoreCode(params.managerCode) ||
+    sanitizeFirestoreCode(params.station.licenseCode);
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+
+  let expressDone = Boolean(params.skipExpress || isCloudOnly);
+  if (!expressDone && online) {
+    try {
+      const resp = await fetchWithTimeout(
+        `/api/stations/${encodeURIComponent(safeStationId)}/foundational-subscribers`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${params.staffToken}`,
+          },
+        },
+        6000,
+      );
+      if (!resp) {
+        expressDone = false;
+      } else {
+        const ct = resp.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) {
+          expressDone = true;
+        } else if (resp.ok || resp.status === 404) {
+          expressDone = true;
+        } else if (resp.status >= 500) {
+          expressDone = false;
+        } else {
+          const data = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(data.error || 'تعذر حذف كشف المشتركين من الخادم.');
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('تعذر حذف كشف المشتركين')) {
+        throw err;
+      }
+      expressDone = false;
+    }
+  }
+
+  let firestoreDone = Boolean(params.skipFirestore);
+  if (!firestoreDone && online) {
+    try {
+      const clearedStationPayload: StationConfig = {
+        ...params.station,
+        foundationalExcelUploaded: false,
+        foundationalExcelUploadedAt: undefined,
+        foundationalClearedAt: params.clearedAt,
+      };
+      let flagsSaved = await writeManagerStationLifecycleFlags({
+        station: clearedStationPayload,
+        managerCode: mgrCode,
+        flags: {
+          officialModeStarted: Boolean(params.station.officialModeStarted),
+          testModeCleared: Boolean(params.station.testModeCleared),
+          foundationalExcelUploaded: false,
+          clearFoundationalUploadedAt: true,
+          foundationalClearedAt: params.clearedAt,
+        },
+        throwOnError: false,
+      });
+      if (!flagsSaved) {
+        flagsSaved = await writeManagerStationLifecycleFlags({
+          station: clearedStationPayload,
+          managerCode: mgrCode,
+          flags: {
+            officialModeStarted: Boolean(params.station.officialModeStarted),
+            testModeCleared: Boolean(params.station.testModeCleared),
+            foundationalExcelUploaded: false,
+            clearFoundationalUploadedAt: true,
+            foundationalClearedAt: params.clearedAt,
+          },
+          throwOnError: false,
+        });
+      }
+
+      if (!flagsSaved) {
+        return { expressDone, firestoreDone: false };
+      }
+
+      const stRef = doc(db, 'stations', safeStationId);
+      const verifyStationSnap = await withTimeout(getDocFromServer(stRef), 5000, null);
+      const stationClearedInServer = Boolean(
+        verifyStationSnap &&
+          verifyStationSnap.exists() &&
+          verifyStationSnap.data()?.foundationalExcelUploaded === false,
+      );
+      if (!stationClearedInServer) {
+        return { expressDone, firestoreDone: false };
+      }
+
+      await withTimeout(
+        setDoc(
+          doc(db, 'stations', safeStationId, 'settings', 'receiptCounter'),
+          {
+            stationId: safeStationId,
+            lastSeq: 0,
+            ...(mgrCode ? { managerCode: mgrCode } : {}),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        ).catch(() => {}),
+        5000,
+        undefined,
+      );
+
+      const subCols = [
+        'subscribers',
+        'readings',
+        'receipts',
+        'payments',
+        'ledger',
+        'alerts',
+        'expenses',
+        'meterMatches',
+      ];
+      const wipeResults = await Promise.all(
+        subCols.map(async (colName) => {
+          const colRef = collection(db, 'stations', safeStationId, colName);
+          for (let pass = 0; pass < 5; pass++) {
+            const serverSnap = await withTimeout(getDocsFromServer(colRef), 7000, null);
+            const snap = serverSnap ?? (await withTimeout(getDocs(colRef), 4500, null));
+            if (!snap) return false;
+            if (snap.empty) return true;
+
+            let anyDeleted = false;
+            const DEL_BATCH = 300;
+            for (let i = 0; i < snap.docs.length; i += DEL_BATCH) {
+              const slice = snap.docs.slice(i, i + DEL_BATCH);
+              const batch = writeBatch(db);
+              slice.forEach((d) => batch.delete(d.ref));
+              const ok = await withTimeout(batch.commit().then(() => true), 8000, false);
+              if (ok) {
+                anyDeleted = true;
+              } else {
+                const individualResults = await withTimeout(
+                  Promise.all(
+                    slice.map((d) =>
+                      deleteDoc(d.ref)
+                        .then(() => true)
+                        .catch(() => false),
+                    ),
+                  ),
+                  7000,
+                  [] as boolean[],
+                );
+                if (individualResults.some(Boolean)) {
+                  anyDeleted = true;
+                }
+              }
+            }
+            if (!anyDeleted) return false;
+          }
+          const finalCheck = await withTimeout(getDocsFromServer(colRef), 5000, null);
+          return Boolean(finalCheck && finalCheck.empty);
+        }),
+      );
+
+      firestoreDone = wipeResults.every(Boolean);
+    } catch {
+      firestoreDone = false;
+    }
+  }
+
+  return { expressDone, firestoreDone };
+}
+
 export async function uploadFoundationalSubscribersToStation(params: {
   station: StationConfig;
   subscribers: Subscriber[];
@@ -1505,10 +1888,17 @@ export async function uploadFoundationalSubscribersToStation(params: {
 
   const safeStationId = getSafeDocId(params.station.stationId);
   const nowIso = new Date().toISOString();
-  const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
-  const syncedSubs: Subscriber[] = params.subscribers.map((s) => ({
+  const mgrCode =
+    sanitizeFirestoreCode(params.managerCode) ||
+    sanitizeFirestoreCode(params.station.licenseCode);
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
+
+  const pendingSubs: Subscriber[] = params.subscribers.map((s) => ({
     ...s,
-    syncStatus: 'synced',
+    syncStatus: 'pending',
+    importedLocally: true,
+    ...(isCloudOnly ? {} : { serverSynced: false }),
+    firestoreSynced: false,
     updatedAt: nowIso,
   }));
 
@@ -1523,41 +1913,18 @@ export async function uploadFoundationalSubscribersToStation(params: {
     updatedAt: nowIso,
   };
 
-  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
-    const BACKEND_CHUNK = 300;
-    for (let i = 0; i < syncedSubs.length; i += BACKEND_CHUNK) {
-      const batch = syncedSubs.slice(i, i + BACKEND_CHUNK);
-      const isLast = i + BACKEND_CHUNK >= syncedSubs.length;
-      const resp = await fetchWithTimeout(
-        `/api/stations/${encodeURIComponent(safeStationId)}/foundational-upload`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${params.staffToken}`,
-          },
-          body: JSON.stringify({
-            subscribers: batch,
-            replaceExisting: i === 0,
-            finalize: isLast,
-            foundationalExcelUploadedAt: nowIso,
-          }),
-        },
-        5000,
-      );
-      if (resp && resp.headers.get('content-type')?.includes('application/json') && !resp.ok) {
-        const data = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(data.error || 'تعذر حفظ كشف التأسيس في الخادم.');
-      }
-    }
-  }
+  // Persist pending upload action + local state FIRST so a mid-upload failure or offline upload NEVER drops rows
+  await savePendingFoundationalLifecycle({
+    action: 'upload',
+    stationId: safeStationId,
+    uploadedAt: nowIso,
+    updatedAt: nowIso,
+    ...(mgrCode ? { managerCode: mgrCode } : {}),
+    subscriberCount: pendingSubs.length,
+    expressDone: isCloudOnly,
+    firestoreDone: false,
+  });
 
-  // Always sync local cloud vault & IDB cache immediately (bounded timeout so UI never hangs)
-  await withTimeout(
-    cloudAdminSyncStationState({ station: nextStation, subscribers: syncedSubs }).catch(() => {}),
-    3000,
-    undefined,
-  );
   try {
     const cached = await withTimeout(
       idbGet<{
@@ -1573,7 +1940,7 @@ export async function uploadFoundationalSubscribersToStation(params: {
         idbSet(`station_state_v3_${safeStationId}`, {
           ...cached,
           station: nextStation,
-          subscribers: syncedSubs,
+          subscribers: pendingSubs,
         }),
         2500,
         undefined,
@@ -1582,93 +1949,78 @@ export async function uploadFoundationalSubscribersToStation(params: {
   } catch {
     // Non-blocking
   }
+  await withTimeout(
+    cloudAdminSyncStationState({ station: nextStation, subscribers: pendingSubs }).catch(() => {}),
+    3000,
+    undefined,
+  );
 
-  // Sync station lifecycle flags & subscribers to Firestore with bounded timeouts and writeBatch
-  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+  const syncRes = await syncFoundationalUploadToCloud({
+    station: nextStation,
+    subscribers: pendingSubs,
+    uploadedAt: nowIso,
+    managerCode: mgrCode,
+    staffToken: params.staffToken,
+  });
+
+  if (syncRes.expressDone && syncRes.firestoreDone) {
+    const confirmedSubs: Subscriber[] = pendingSubs.map((s) => ({
+      ...s,
+      syncStatus: 'synced',
+      importedLocally: false,
+      ...(isCloudOnly ? {} : { serverSynced: true }),
+      firestoreSynced: true,
+    }));
+    await clearPendingFoundationalLifecycle(safeStationId);
     try {
-      await withTimeout(
-        (async () => {
-          await writeManagerStationLifecycleFlags({
-            station: nextStation,
-            managerCode: mgrCode,
-            flags: {
-              officialModeStarted: true,
-              testModeCleared: true,
-              foundationalExcelUploaded: true,
-              foundationalExcelUploadedAt: nowIso,
-              clearFoundationalClearedAt: true,
-            },
-            throwOnError: false,
-          });
-
-          const existingSnap = await withTimeout(
-            getDocs(collection(db, 'stations', safeStationId, 'subscribers')),
-            4000,
-            null,
-          );
-          if (existingSnap && !existingSnap.empty) {
-            const newIdSet = new Set(syncedSubs.map((s) => getSafeDocId(s.id)));
-            const staleRefs = existingSnap.docs
-              .filter((d) => !newIdSet.has(d.id))
-              .map((d) => d.ref);
-            const DEL_BATCH = 350;
-            for (let i = 0; i < staleRefs.length; i += DEL_BATCH) {
-              const slice = staleRefs.slice(i, i + DEL_BATCH);
-              const batch = writeBatch(db);
-              slice.forEach((ref) => batch.delete(ref));
-              await withTimeout(batch.commit().then(() => true), 4500, false);
-            }
-          }
-
-          const WRITE_BATCH = 350;
-          for (let i = 0; i < syncedSubs.length; i += WRITE_BATCH) {
-            const chunk = syncedSubs.slice(i, i + WRITE_BATCH);
-            const batch = writeBatch(db);
-            chunk.forEach((sub) => {
-              const cleanName = String(sub.subscriberName ?? '').trim().slice(0, 120);
-              const safeName =
-                cleanName.length >= 2
-                  ? cleanName
-                  : (cleanName || `مشترك ${sub.subscriberNumber || ''}`).padEnd(2, '.');
-              const prevRd = Math.max(0, Number(sub.previousReading) || 0);
-              const curRd = Math.max(prevRd, Number(sub.currentReading) || prevRd);
-              const subRef = doc(db, 'stations', safeStationId, 'subscribers', getSafeDocId(sub.id));
-              batch.set(
-                subRef,
-                {
-                  subscriberNumber: sub.subscriberNumber || sub.id.replace(/^sub_/, ''),
-                  meterNumber: String(sub.meterNumber ?? '').slice(0, 40),
-                  needsMeterNumberCompletion: Boolean(sub.needsMeterNumberCompletion),
-                  needsMeterReview: Boolean(sub.needsMeterReview),
-                  subscriberName: safeName,
-                  phone: String(sub.phone ?? '').slice(0, 25),
-                  previousReading: prevRd,
-                  currentReading: curRd,
-                  ...(sub.previousReadingDate ? { previousReadingDate: sub.previousReadingDate } : {}),
-                  previousDebtYer: Math.max(0, Number(sub.previousDebtYer) || 0),
-                  creditBalanceYer: Math.max(0, Number(sub.creditBalanceYer) || 0),
-                  zoneStreet: String(sub.zoneStreet ?? '').trim().slice(0, 120) || 'شارع عام',
-                  sequenceOrder: Math.max(1, Math.min(100000, Math.round(Number(sub.sequenceOrder) || 1))),
-                  updatedAt: serverTimestamp(),
-                  ...(mgrCode ? { managerCode: mgrCode } : {}),
-                },
-                { merge: true },
-              );
-            });
-            await withTimeout(batch.commit().then(() => true), 5000, false);
-          }
-        })(),
-        9000,
-        undefined,
+      const cached = await withTimeout(
+        idbGet<{
+          station: StationConfig;
+          subscribers: Subscriber[];
+          [key: string]: unknown;
+        }>(`station_state_v3_${safeStationId}`),
+        2500,
+        null,
       );
+      if (cached) {
+        await withTimeout(
+          idbSet(`station_state_v3_${safeStationId}`, {
+            ...cached,
+            station: nextStation,
+            subscribers: confirmedSubs,
+          }),
+          2500,
+          undefined,
+        );
+      }
     } catch {
-      // ignore non-critical Firestore sync errors if local/server vault saved
+      // Non-blocking
     }
+    await withTimeout(
+      cloudAdminSyncStationState({ station: nextStation, subscribers: confirmedSubs }).catch(() => {}),
+      3000,
+      undefined,
+    );
+    return {
+      station: nextStation,
+      subscribers: confirmedSubs,
+    };
   }
+
+  await savePendingFoundationalLifecycle({
+    action: 'upload',
+    stationId: safeStationId,
+    uploadedAt: nowIso,
+    updatedAt: new Date().toISOString(),
+    ...(mgrCode ? { managerCode: mgrCode } : {}),
+    subscriberCount: pendingSubs.length,
+    expressDone: syncRes.expressDone,
+    firestoreDone: syncRes.firestoreDone,
+  });
 
   return {
     station: nextStation,
-    subscribers: syncedSubs,
+    subscribers: pendingSubs,
   };
 }
 
@@ -1679,7 +2031,10 @@ export async function deleteFoundationalSubscribersFromStation(params: {
 }): Promise<StationConfig> {
   const safeStationId = getSafeDocId(params.station.stationId);
   const nowIso = new Date().toISOString();
-  const mgrCode = params.managerCode ? params.managerCode.trim().toUpperCase() : '';
+  const mgrCode =
+    sanitizeFirestoreCode(params.managerCode) ||
+    sanitizeFirestoreCode(params.station.licenseCode);
+  const isCloudOnly = !params.staffToken || params.staffToken.startsWith('cloud_');
 
   const nextStation: StationConfig = {
     ...params.station,
@@ -1689,25 +2044,18 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     updatedAt: nowIso,
   };
 
-  // 1. Delete from backend Express server if active (bounded timeout)
-  if (params.staffToken && !params.staffToken.startsWith('cloud_')) {
-    const resp = await fetchWithTimeout(
-      `/api/stations/${encodeURIComponent(safeStationId)}/foundational-subscribers`,
-      {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${params.staffToken}`,
-        },
-      },
-      4500,
-    );
-    if (resp && resp.headers.get('content-type')?.includes('application/json') && !resp.ok) {
-      const data = (await resp.json().catch(() => ({}))) as { error?: string };
-      throw new Error(data.error || 'تعذر حذف كشف المشتركين من الخادم.');
-    }
-  }
+  // 1. Persist pending delete marker FIRST so offline delete is queued and survives reloads/reconnects
+  await savePendingFoundationalLifecycle({
+    action: 'delete',
+    stationId: safeStationId,
+    clearedAt: nowIso,
+    updatedAt: nowIso,
+    ...(mgrCode ? { managerCode: mgrCode } : {}),
+    expressDone: isCloudOnly,
+    firestoreDone: false,
+  });
 
-  // 2. Update local cloud vault, receipt counter, station IDB state, photos, match caches, alerts history, and accounting IDB cache immediately
+  // 2. Zero all local caches immediately (receipt counter, cloud vault, IDB station state, photos, match caches, alerts history, accounting)
   resetLocalReceiptCounter(safeStationId);
   await withTimeout(
     cloudAdminSyncStationState({ station: nextStation, subscribers: [], clearAllActivity: true }).catch(() => {}),
@@ -1743,6 +2091,7 @@ export async function deleteFoundationalSubscribersFromStation(params: {
         payments: [],
         ledger: [],
         alerts: [],
+        expenses: [],
       }),
       2500,
       undefined,
@@ -1759,118 +2108,30 @@ export async function deleteFoundationalSubscribersFromStation(params: {
     // Non-blocking
   }
 
-  // 3. Firestore cleanup: MUST flip foundationalExcelUploaded=false BEFORE subcollection deletes
-  // so Firestore rules `isStationFoundationalCleared(stationId)` evaluates true, then wipe all
-  // 7 subcollections in multi-pass server loops until completely empty.
-  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    try {
-      await withTimeout(
-        (async () => {
-          const flagsSaved = await writeManagerStationLifecycleFlags({
-            station: nextStation,
-            managerCode: mgrCode,
-            flags: {
-              officialModeStarted: Boolean(nextStation.officialModeStarted),
-              testModeCleared: Boolean(nextStation.testModeCleared),
-              foundationalExcelUploaded: false,
-              clearFoundationalUploadedAt: true,
-              foundationalClearedAt: nowIso,
-            },
-            throwOnError: false,
-          });
-          if (!flagsSaved) {
-            await writeManagerStationLifecycleFlags({
-              station: nextStation,
-              managerCode: mgrCode,
-              flags: {
-                officialModeStarted: Boolean(nextStation.officialModeStarted),
-                testModeCleared: Boolean(nextStation.testModeCleared),
-                foundationalExcelUploaded: false,
-                clearFoundationalUploadedAt: true,
-                foundationalClearedAt: nowIso,
-              },
-              throwOnError: false,
-            });
-          }
+  // 3. Execute remote Express + Firestore cleanup if online; keep marker pending until ALL 8 subcollections + Express succeed
+  const syncRes = await syncFoundationalDeleteToCloud({
+    station: nextStation,
+    clearedAt: nowIso,
+    managerCode: mgrCode,
+    staffToken: params.staffToken,
+  });
 
-          await setDoc(
-            doc(db, 'stations', safeStationId, 'settings', 'receiptCounter'),
-            {
-              stationId: safeStationId,
-              lastSeq: 0,
-              ...(mgrCode ? { managerCode: mgrCode } : {}),
-              updatedAt: serverTimestamp(),
-            },
-            { merge: true },
-          ).catch(() => {});
-
-          const subCols = [
-            'subscribers',
-            'readings',
-            'receipts',
-            'payments',
-            'ledger',
-            'alerts',
-            'meterMatches',
-          ];
-          await Promise.all(
-            subCols.map(async (colName) => {
-              const colRef = collection(db, 'stations', safeStationId, colName);
-              for (let pass = 0; pass < 5; pass++) {
-                const serverSnap = await withTimeout(
-                  getDocsFromServer(colRef),
-                  6000,
-                  null,
-                );
-                const snap =
-                  serverSnap ??
-                  (await withTimeout(getDocs(colRef), 4000, null));
-                if (!snap || snap.empty) break;
-
-                let anyDeleted = false;
-                const DEL_BATCH = 350;
-                for (let i = 0; i < snap.docs.length; i += DEL_BATCH) {
-                  const slice = snap.docs.slice(i, i + DEL_BATCH);
-                  const batch = writeBatch(db);
-                  slice.forEach((d) => batch.delete(d.ref));
-                  const ok = await withTimeout(
-                    batch.commit().then(() => true),
-                    6000,
-                    false,
-                  );
-                  if (ok) {
-                    anyDeleted = true;
-                  } else {
-                    const individualResults = await withTimeout(
-                      Promise.all(
-                        slice.map((d) =>
-                          deleteDoc(d.ref)
-                            .then(() => true)
-                            .catch(() => false),
-                        ),
-                      ),
-                      5000,
-                      [] as boolean[],
-                    );
-                    if (individualResults.some(Boolean)) {
-                      anyDeleted = true;
-                    }
-                  }
-                }
-                if (!anyDeleted) break;
-              }
-            }),
-          );
-        })(),
-        35000,
-        undefined,
-      );
-    } catch {
-      // Non-blocking permission or transient network errors
-    }
+  if (syncRes.expressDone && syncRes.firestoreDone) {
+    await clearPendingFoundationalLifecycle(safeStationId);
+  } else {
+    await savePendingFoundationalLifecycle({
+      action: 'delete',
+      stationId: safeStationId,
+      clearedAt: nowIso,
+      updatedAt: new Date().toISOString(),
+      ...(mgrCode ? { managerCode: mgrCode } : {}),
+      expressDone: syncRes.expressDone,
+      firestoreDone: syncRes.firestoreDone,
+    });
   }
 
   return nextStation;
 }
+
 
 

@@ -78,7 +78,7 @@ const GUIDE_SCENES: GuideScene[] = [
     title: 'التأسيس، توزيع المحصّلين، وضبط التعرفة',
     subtitle: 'انطلاقة منظمة للمحطة من اليوم الأول',
     narration:
-      'يبدأ مدير المحطة برفع كشف Excel التأسيسي (أرقام 1–8999) وتحديد نوع كل مشترك (شهري 1-30 أو نصف شهري 1-15 / 16-30)، ثم يوزّع المشتركين على 5 محصّلين (منهم حميد عداعد رقم 1) ويعتمد التعرفة وحصص المولد.',
+      'يبدأ مدير المحطة برفع كشف Excel التأسيسي (أرقام 1–8999) وتحديد نوع كل مشترك (قراءة واحدة شهرياً أو قراءتان في دورة منتصف الشهر ودورة نهاية الشهر)، ثم يوزّع المشتركين على 5 محصّلين (منهم حميد عداعد رقم 1) ويعتمد التعرفة ونسب حصص المولد.',
     durationMs: 6500,
     keyRules: [
       'أرقام المشتركين ثابتة 1–8999 بدون إعادة ترقيم',
@@ -134,7 +134,7 @@ const GUIDE_SCENES: GuideScene[] = [
     title: 'فاقد الحارات والدورات وفصل الإيراد عن الديزل',
     subtitle: 'كشف الفاقد >20% وحساب صافي الربح الحقيقي',
     narration:
-      'يرتفع فاقد الحارات التي تتجاوز 20% للأعلى تلقائياً مع فصل الدورات (1-15 / 16-30 / 1-30)، وتُفصل وحدة الإيرادات تماماً عن الديزل والمصاريف حتى لا تظهر أرباح 100% وهمية عند عدم تسجيل الديزل.',
+      'يرتفع فاقد الحارات التي تتجاوز 20% للأعلى تلقائياً مع فصل دورة منتصف الشهر ودورة نهاية الشهر وحساب فاقد الشهر مجموعاً لهما، وتُفصل وحدة الإيرادات تماماً عن الديزل والمصاريف حتى لا تظهر أرباح 100% وهمية عند عدم تسجيل الديزل.',
     durationMs: 7200,
     keyRules: [
       'الفاقد = حصة المولد - المباع (الطبيعي 10%–15%)',
@@ -356,7 +356,7 @@ const ROLE_DUTIES: Record<
         category: 'التأسيس والإطلاق',
         title: 'استيراد كشف التأسيس Excel والبدء الرسمي',
         detail:
-          'تحميل قالب Excel التأسيسي، رفع المشتركين (1–8999) مع تحديد نوع المشترك (شهري / نصف شهري) والدورة (1-30 / 1-15 / 16-30)، وتفعيل التشغيل الرسمي للمحطة مباشرة.',
+          'تحميل قالب Excel التأسيسي، رفع المشتركين (1–8999) مع تحديد نوع المشترك (شهري / نصف شهري) والدورة (دورة منتصف الشهر / دورة نهاية الشهر)، وتفعيل التشغيل الرسمي للمحطة مباشرة.',
       },
       {
         id: 'mgr-2',
@@ -377,7 +377,7 @@ const ROLE_DUTIES: Record<
         category: 'التعرفة والمولد',
         title: 'تحديد سعر الكيلووات والحد الأدنى وحصص المولد للدورات',
         detail:
-          'تحديث تعرفة الكيلووات والحد الأدنى وقراءة المولد الرئيسي، وإدخال حصة المولد لكل حارة ولكل دورة (1-15 / 16-30 / 1-30) بشكل مستقل دون مسح الدورات القديمة، وتفعيل مطابقة صور العدادات.',
+          'تحديث تعرفة الكيلووات والحد الأدنى وقراءة المولد الرئيسي (الابتدائية منقولة تلقائياً)، وتوزيع توليد المولد الكلي للدورة تلقائياً على الأركان حسب نسب الحصص المعتمدة.',
       },
       {
         id: 'mgr-5',
@@ -883,7 +883,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                                 استيراد كشف التأسيس Excel (1 – 8999)
                               </div>
                               <div className="text-xs text-emerald-100/80 leading-snug">
-                                تحديد النوع: شهري (1-30) / نصف شهري (1-15 و 16-30)
+                                تحديد النوع: قراءة واحدة شهرياً / قراءتان (دورة منتصف الشهر ونهاية الشهر)
                               </div>
                             </div>
                           </div>
@@ -1050,7 +1050,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                         <div className="rounded-2xl bg-white/10 border border-white/15 p-3.5 space-y-2">
                           <div className="text-xs font-bold text-rose-300 flex items-center justify-between">
-                            <span>جدول الفاقد (حارة السلام · 1-15)</span>
+                            <span>جدول الفاقد (حارة السلام · دورة منتصف الشهر)</span>
                             <span className="font-mono-nums">23.0% حرج</span>
                           </div>
                           <div className="h-2.5 rounded-full bg-white/10 overflow-hidden">
@@ -1759,7 +1759,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                       <span>محاكي الفاقد حسب الحارة والدورة</span>
                     </h3>
                     <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold">
-                      {(['1-15', '16-30', '1-30'] as const).map((c) => (
+                      {(['1-15', '16-30'] as const).map((c) => (
                         <button
                           key={c}
                           type="button"
@@ -1768,7 +1768,7 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                             simLossCycle === c ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600'
                           }`}
                         >
-                          {c}
+                          {c === '1-15' ? 'دورة منتصف الشهر' : 'دورة نهاية الشهر'}
                         </button>
                       ))}
                     </div>
@@ -1777,7 +1777,9 @@ export const UserGuideExperience: React.FC<UserGuideExperienceProps> = ({
                   <div className="space-y-3 text-xs">
                     <div>
                       <div className="flex justify-between font-bold mb-1">
-                        <span>حصة المولد ({simLossCycle}):</span>
+                        <span>
+                          حصة المولد ({simLossCycle === '1-15' ? 'دورة منتصف الشهر' : 'دورة نهاية الشهر'}):
+                        </span>
                         <span className="font-mono-nums text-slate-900">
                           {simGenShareKwh.toLocaleString()} ك.و.س
                         </span>

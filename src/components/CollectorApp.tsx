@@ -402,12 +402,30 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     [collectorLedger, state.ledger],
   );
 
+  const collectorClearCutoff = useMemo(() => {
+    const st = state.station;
+    if (st.foundationalExcelUploaded !== false || !st.foundationalClearedAt) return '';
+    const clr = String(st.foundationalClearedAt);
+    const up = String(st.foundationalExcelUploadedAt ?? '');
+    if (up && up > clr) return '';
+    return clr;
+  }, [
+    state.station.foundationalExcelUploaded,
+    state.station.foundationalClearedAt,
+    state.station.foundationalExcelUploadedAt,
+  ]);
+
   const effectiveSubscribers = useMemo(() => {
+    const activeSubs = collectorClearCutoff
+      ? state.subscribers.filter(
+          (s) => Boolean(s.updatedAt) && String(s.updatedAt) > collectorClearCutoff,
+        )
+      : state.subscribers;
     if (mergedCollectorPayments.length === 0 && mergedCollectorLedger.length === 0) {
-      return state.subscribers;
+      return activeSubs;
     }
     return reconcileSubscribersWithFullLedger({
-      subscribers: state.subscribers,
+      subscribers: activeSubs,
       readings: state.readings,
       receipts: state.receipts,
       payments: mergedCollectorPayments,
@@ -419,6 +437,7 @@ export const CollectorApp: React.FC<CollectorAppProps> = ({
     state.receipts,
     mergedCollectorPayments,
     mergedCollectorLedger,
+    collectorClearCutoff,
   ]);
 
   stateRef.current = {
