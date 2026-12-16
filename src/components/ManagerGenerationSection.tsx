@@ -684,7 +684,7 @@ export const ManagerGenerationSection: React.FC<ManagerGenerationSectionProps> =
             )}
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            {windowStatus.managerWindowLabel}. القراءة الابتدائية للقراءة فقط وتنقل تلقائياً من نهائية الدورة السابقة.
+            {windowStatus.managerWindowLabel}. دورة منتصف الشهر: يوم 15 الساعة 11:59 ليلاً — دورة نهاية الشهر: يوم 30 (وإذا الشهر 31 يكون يوم 31، وإذا فبراير يكون يوم 28) الساعة 11:59 ليلاً، سجل العداد وهو شغال.
           </p>
         </div>
       </div>

@@ -1045,9 +1045,9 @@ export interface ManagerNotificationInput {
 /**
  * Single alert rule ONLY:
  * - Days 13..16: if mid-month endReading not entered ->
- *   "موعد إدخال قراءة المولد: دورة منتصف الشهر، أدخل القراءة النهائية فقط"
+ *   "موعد قراءة المولد: دورة منتصف الشهر، يوم 15 الساعة 11:59 ليلاً، سجل العداد وهو شغال"
  * - Days 28..31: if end-of-month endReading not entered ->
- *   "موعد إدخال قراءة المولد: دورة نهاية الشهر، أدخل القراءة النهائية فقط"
+ *   "موعد قراءة المولد: دورة نهاية الشهر، يوم 30 / 31 الساعة 11:59 ليلاً، سجل العداد وهو شغال"
  * - All other days of the month -> NO alert ([]).
  */
 export function evaluateManagerGenerationNotifications(
@@ -1090,7 +1090,7 @@ export function evaluateManagerGenerationNotifications(
           cycle: '1-15',
           targetMonthKey: currentMonthKey,
           level: 'warning',
-          title: 'موعد إدخال قراءة المولد: دورة منتصف الشهر، أدخل القراءة النهائية فقط',
+          title: 'موعد قراءة المولد: دورة منتصف الشهر، يوم 15 الساعة 11:59 ليلاً، سجل العداد وهو شغال',
           message: 'لم يسجل توليد بعد',
           missingGenerators: missingMid,
         },
@@ -1117,7 +1117,7 @@ export function evaluateManagerGenerationNotifications(
           cycle: '16-30',
           targetMonthKey: currentMonthKey,
           level: 'warning',
-          title: 'موعد إدخال قراءة المولد: دورة نهاية الشهر، أدخل القراءة النهائية فقط',
+          title: 'موعد قراءة المولد: دورة نهاية الشهر، يوم 30 / 31 الساعة 11:59 ليلاً، سجل العداد وهو شغال',
           message: 'لم يسجل توليد بعد',
           missingGenerators: missingEnd,
         },
@@ -1146,10 +1146,10 @@ export function getWindowStatusSummary(now = new Date()): {
         ? 'دورة نهاية الشهر والدورة الشهرية (القراءة الحالية تصبح سابقة تلقائياً)'
         : 'القراءات والتحصيل مفتوحة بسلاسة لجميع الدورات',
     managerWindowLabel: inMidAlert
-      ? 'موعد إدخال قراءة المولد: دورة منتصف الشهر، أدخل القراءة النهائية فقط'
+      ? 'موعد قراءة المولد: دورة منتصف الشهر، يوم 15 الساعة 11:59 ليلاً، سجل العداد وهو شغال'
       : inEndAlert
-        ? 'موعد إدخال قراءة المولد: دورة نهاية الشهر، أدخل القراءة النهائية فقط'
-        : 'تسجيل القراءة النهائية للمولد متاح في أي وقت',
+        ? 'موعد قراءة المولد: دورة نهاية الشهر، يوم 30 / 31 الساعة 11:59 ليلاً، سجل العداد وهو شغال'
+        : 'توقيت قراءة المولد: دورة منتصف الشهر يوم 15، ودورة نهاية الشهر يوم 30 (و31 إذا الشهر 31، وفبراير يوم 28)، الساعة 11:59 ليلاً، سجل العداد وهو شغال',
     isSubWindowOpen: inMidAlert || inEndAlert,
     isMgrWindowOpen: inMidAlert || inEndAlert,
   };
